@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+  <defs>
+    <mask id="sliders-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+      <rect width="16" height="16" fill="#fff"/>
+      <circle cx="5.4" cy="5.0" r="2.7" fill="#000"/>
+      <circle cx="10.6" cy="11.0" r="2.7" fill="#000"/>
+    </mask>
+  </defs>
+  <g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" mask="url(#sliders-cut)">
+    <path d="M1.7 5.0h12.6M1.7 11.0h12.6"/>
+  </g>
+  <circle cx="5.4" cy="5.0" r="1.95"/>
+  <circle cx="10.6" cy="11.0" r="1.95"/>
+</svg>

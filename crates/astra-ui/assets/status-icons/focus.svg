@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+  <defs>
+    <mask id="moon-cutout" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+      <rect width="16" height="16" fill="#fff"/>
+      <circle cx="10.25" cy="6.2" r="5.1" fill="#000"/>
+    </mask>
+  </defs>
+  <circle cx="8" cy="8.15" r="5.85" mask="url(#moon-cutout)"/>
+</svg>

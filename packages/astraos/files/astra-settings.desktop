@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Settings
+Name[uk]=Налаштування
+Name[ru]=Настройки
+Comment=Configure AstraOS appearance, language, display, network and sound
+Exec=/usr/bin/astra-settings
+Icon=astra-settings
+Categories=Settings;System;
+Keywords=settings;appearance;theme;wifi;network;sound;display;language;налаштування;настройки;

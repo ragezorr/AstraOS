@@ -1,0 +1,370 @@
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Condvar, Mutex},
+    time::{Duration, Instant},
+};
+
+use zbus::{
+    blocking::{Connection, Proxy, connection::Builder},
+    fdo::{self, RequestNameFlags},
+    object_server::SignalEmitter,
+    zvariant::OwnedValue,
+};
+
+use crate::sys::send_ctl;
+
+const NAME: &str = "org.freedesktop.Notifications";
+const PATH: &str = "/org/freedesktop/Notifications";
+const CENTER: &str = "org.astraos.NotificationCenter";
+const MAX_HISTORY: usize = 64;
+const BANNER_DURATION: Duration = Duration::from_secs(5);
+
+// Wire types shared by the panel service and the two layer-shell clients.
+pub type Notice = (u32, String, String, String);
+pub type Snapshot = (bool, Vec<Notice>, Vec<Notice>);
+
+struct Entry {
+    notice: Notice,
+    expires: Option<Instant>,
+    active: bool,
+    transient: bool,
+}
+
+#[derive(Default)]
+struct History {
+    entries: VecDeque<Entry>,
+    banner: Option<(u32, Instant)>,
+    dnd: bool,
+    next_id: u32,
+}
+
+impl History {
+    fn remove(&mut self, id: u32) -> Option<Entry> {
+        let index = self.entries.iter().position(|entry| entry.notice.0 == id)?;
+        if self.banner.is_some_and(|(shown, _)| shown == id) {
+            self.banner = None;
+        }
+        self.entries.remove(index)
+    }
+
+    fn close(&mut self, now: Instant) -> (bool, Vec<u32>) {
+        let mut expired = Vec::new();
+        self.entries.retain_mut(|entry| {
+            if entry.expires.is_some_and(|deadline| deadline <= now) {
+                entry.expires = None;
+                entry.active = false;
+                expired.push(entry.notice.0);
+                !entry.transient
+            } else {
+                true
+            }
+        });
+        let hide = self
+            .banner
+            .is_some_and(|(id, deadline)| deadline <= now || expired.contains(&id));
+        if hide {
+            self.banner = None;
+        }
+        (hide || !expired.is_empty(), expired)
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.expires)
+            .chain(self.banner.map(|(_, deadline)| deadline))
+            .min()
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    history: Mutex<History>,
+    timer: Condvar,
+}
+
+#[derive(Clone, Default)]
+struct Store(Arc<Shared>);
+
+impl Store {
+    fn update<R>(&self, f: impl FnOnce(&mut History) -> R) -> R {
+        let Shared { history, timer } = &*self.0;
+        let result = f(&mut history.lock().unwrap());
+        timer.notify_one();
+        result
+    }
+
+    fn run_timer(self, bus: Connection) {
+        let Shared { history, timer } = &*self.0;
+        let mut state = history.lock().unwrap();
+        loop {
+            let Some(deadline) = state.next_deadline() else {
+                state = timer.wait(state).unwrap();
+                continue;
+            };
+            let now = Instant::now();
+            if deadline > now {
+                state = timer.wait_timeout(state, deadline - now).unwrap().0;
+                continue;
+            }
+            let (changed, expired) = state.close(now);
+            drop(state);
+            for id in expired {
+                let _ =
+                    bus.emit_signal(None::<&str>, PATH, NAME, "NotificationClosed", &(id, 1u32));
+            }
+            if changed {
+                let _ = bus.emit_signal(None::<&str>, PATH, CENTER, "Changed", &());
+            }
+            state = history.lock().unwrap();
+        }
+    }
+}
+
+struct Notifications(Store);
+
+#[zbus::interface(name = "org.freedesktop.Notifications")]
+impl Notifications {
+    fn get_capabilities(&self) -> Vec<&str> {
+        vec!["body", "persistence"]
+    }
+
+    #[zbus(out_args("name", "vendor", "version", "spec_version"))]
+    fn get_server_information(&self) -> (&str, &str, &str, &str) {
+        ("AstraOS", "AstraOS", env!("CARGO_PKG_VERSION"), "1.2")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn notify(
+        &self,
+        app_name: &str,
+        replaces_id: u32,
+        _app_icon: &str,
+        summary: &str,
+        body: &str,
+        _actions: Vec<&str>,
+        hints: HashMap<&str, OwnedValue>,
+        expire_timeout: i32,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> u32 {
+        let transient = hints
+            .get("transient")
+            .and_then(|value| bool::try_from(value).ok())
+            .unwrap_or(false);
+        let now = Instant::now();
+        let (id, show, evicted) = self.0.update(|history| {
+            let id = if history
+                .entries
+                .iter()
+                .any(|entry| entry.active && entry.notice.0 == replaces_id)
+            {
+                history.remove(replaces_id);
+                replaces_id
+            } else {
+                loop {
+                    history.next_id = history.next_id.wrapping_add(1).max(1);
+                    if !history
+                        .entries
+                        .iter()
+                        .any(|entry| entry.notice.0 == history.next_id)
+                    {
+                        break history.next_id;
+                    }
+                }
+            };
+            let expires = match expire_timeout {
+                0 => None,
+                1.. => Some(now + Duration::from_millis(expire_timeout as u64)),
+                _ if transient => Some(now + BANNER_DURATION),
+                _ => None,
+            };
+            history.entries.push_front(Entry {
+                notice: (
+                    id,
+                    app_name
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(120)
+                        .collect(),
+                    summary
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(240)
+                        .collect(),
+                    body.chars()
+                        .filter(|&ch| ch == '\n' || !ch.is_control())
+                        .take(4096)
+                        .collect(),
+                ),
+                expires,
+                active: true,
+                transient,
+            });
+            let evicted = (history.entries.len() > MAX_HISTORY)
+                .then(|| history.entries.pop_back().unwrap())
+                .filter(|entry| entry.active)
+                .map(|entry| entry.notice.0);
+            if !history.dnd {
+                let until =
+                    expires.map_or(now + BANNER_DURATION, |at| at.min(now + BANNER_DURATION));
+                history.banner = Some((id, until));
+            }
+            (id, !history.dnd, evicted)
+        });
+        if let Some(evicted) = evicted {
+            let _ = Self::notification_closed(&emitter, evicted, 4).await;
+        }
+        if show {
+            send_ctl("notification-banner");
+        }
+        let _ = Center::changed(&emitter).await;
+        id
+    }
+
+    async fn close_notification(
+        &self,
+        id: u32,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        let removed = self.0.update(|history| {
+            if history
+                .entries
+                .iter()
+                .any(|entry| entry.active && entry.notice.0 == id)
+            {
+                history.remove(id)
+            } else {
+                None
+            }
+        });
+        if removed.is_none() {
+            return Err(fdo::Error::Failed(String::new()));
+        }
+        Self::notification_closed(&emitter, id, 3).await?;
+        Center::changed(&emitter).await?;
+        Ok(())
+    }
+
+    #[zbus(signal)]
+    async fn notification_closed(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        reason: u32,
+    ) -> zbus::Result<()>;
+}
+
+struct Center(Store);
+
+#[zbus::interface(name = "org.astraos.NotificationCenter")]
+impl Center {
+    fn do_not_disturb(&self) -> bool {
+        self.0.0.history.lock().unwrap().dnd
+    }
+
+    #[zbus(out_args("do_not_disturb", "history", "banner"))]
+    fn snapshot(&self) -> Snapshot {
+        let history = self.0.0.history.lock().unwrap();
+        let entries = history
+            .entries
+            .iter()
+            .map(|entry| entry.notice.clone())
+            .collect();
+        let banner = history
+            .banner
+            .filter(|&(_, until)| until > Instant::now())
+            .and_then(|(id, _)| history.entries.iter().find(|entry| entry.notice.0 == id))
+            .map(|entry| entry.notice.clone())
+            .into_iter()
+            .collect();
+        (history.dnd, entries, banner)
+    }
+
+    async fn toggle_do_not_disturb(
+        &self,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> bool {
+        let dnd = self.0.update(|history| {
+            history.dnd = !history.dnd;
+            if history.dnd {
+                history.banner = None;
+            }
+            history.dnd
+        });
+        let _ = Self::changed(&emitter).await;
+        dnd
+    }
+
+    async fn dismiss(
+        &self,
+        id: u32,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        if let Some(entry) = self.0.update(|history| history.remove(id)) {
+            if entry.active {
+                Notifications::notification_closed(&emitter, id, 2).await?;
+            }
+            Self::changed(&emitter).await?;
+        }
+        Ok(())
+    }
+
+    async fn clear(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> fdo::Result<()> {
+        let removed = self.0.update(|history| {
+            history.banner = None;
+            std::mem::take(&mut history.entries)
+        });
+        for entry in removed.into_iter().filter(|entry| entry.active) {
+            Notifications::notification_closed(&emitter, entry.notice.0, 2).await?;
+        }
+        Self::changed(&emitter).await?;
+        Ok(())
+    }
+
+    #[zbus(signal)]
+    async fn changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+}
+
+pub fn start() -> zbus::Result<Connection> {
+    let store = Store::default();
+    let connection = Builder::session()?
+        .serve_at(PATH, Notifications(store.clone()))?
+        .serve_at(PATH, Center(store.clone()))?
+        .build()?;
+    connection.request_name_with_flags(NAME, RequestNameFlags::DoNotQueue.into())?;
+    let bus = connection.clone();
+    std::thread::Builder::new()
+        .name("astra-notifications".into())
+        .spawn(move || store.run_timer(bus))?;
+    Ok(connection)
+}
+
+pub fn proxy() -> zbus::Result<Proxy<'static>> {
+    Proxy::new_owned(Connection::session()?, NAME, PATH, CENTER)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expiration_hides_banner_and_retains_only_nontransient_history() {
+        let now = Instant::now();
+        let mut history = History {
+            banner: Some((1, now)),
+            ..History::default()
+        };
+        for (id, transient) in [(1, false), (2, true)] {
+            history.entries.push_back(Entry {
+                notice: (id, String::new(), String::new(), String::new()),
+                expires: Some(now),
+                active: true,
+                transient,
+            });
+        }
+        assert_eq!(history.close(now), (true, vec![1, 2]));
+        assert_eq!(history.entries.len(), 1);
+        assert!(!history.entries[0].active);
+        assert!(history.banner.is_none());
+        assert!(history.next_deadline().is_none());
+    }
+}

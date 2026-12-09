@@ -1,0 +1,1 @@
+astra ALL=(root) NOPASSWD: /usr/bin/astra-install-worker

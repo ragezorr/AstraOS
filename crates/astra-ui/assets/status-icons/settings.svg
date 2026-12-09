@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor">
+  <defs>
+    <mask id="gear-hole" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="16">
+      <rect width="16" height="16" fill="#fff"/>
+      <circle cx="8" cy="8" r="2.25" fill="#000"/>
+    </mask>
+  </defs>
+  <g mask="url(#gear-hole)">
+    <circle cx="8" cy="8" r="4.85"/>
+    <g fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round">
+      <path d="M8 2.35v11.3M2.35 8h11.3M4.0 4.0l8.0 8.0M12.0 4.0l-8.0 8.0"/>
+    </g>
+  </g>
+</svg>

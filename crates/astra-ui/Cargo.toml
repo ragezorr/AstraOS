@@ -1,0 +1,25 @@
+[package]
+name = "astra-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+icon-loader = ["dep:png", "dep:resvg"]
+
+[dependencies]
+astra-i18n = { path = "../astra-i18n" }
+fontdue = "0.9.5"
+png = { version = "0.17", optional = true }
+resvg = { version = "0.45.1", default-features = false, optional = true }
+rustix = { version = "1", features = ["event", "fs"] }
+smithay-client-toolkit = "0.19.2"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+wayland-client = "0.31"
+
+[build-dependencies]
+resvg = { version = "0.45.1", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"

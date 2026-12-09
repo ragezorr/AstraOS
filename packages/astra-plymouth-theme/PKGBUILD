@@ -1,0 +1,31 @@
+# Maintainer: AstraOS
+pkgname=astra-plymouth-theme
+pkgver=0.6.0
+pkgrel=1
+pkgdesc='AstraOS Plymouth boot splash and matching minimal GRUB theme'
+arch=('any')
+license=('GPL-3.0-or-later')
+depends=('plymouth' 'inter-font' 'ttf-jetbrains-mono')
+optdepends=('grub: minimal matching AstraOS boot menu theme')
+install=astra-plymouth-theme.install
+
+package() {
+    local _pkgdir="$startdir"
+    local _branddir="$startdir/../../crates/astra-ui/assets/brand"
+
+    install -dm755 "$pkgdir/usr/share/plymouth/themes/astraos"
+    install -m644 "$_pkgdir/astraos/astraos.plymouth" "$pkgdir/usr/share/plymouth/themes/astraos/"
+    install -m644 "$_pkgdir/astraos/"*.png "$pkgdir/usr/share/plymouth/themes/astraos/"
+
+    install -dm755 "$pkgdir/usr/share/plymouth/themes/astraos-text"
+    install -m644 "$_pkgdir/astraos-text/astraos-text.plymouth" "$pkgdir/usr/share/plymouth/themes/astraos-text/"
+
+    install -dm755 "$pkgdir/usr/share/grub/themes/astraos"
+    install -m644 "$_pkgdir/grub/astraos/theme.txt" "$pkgdir/usr/share/grub/themes/astraos/"
+    install -m644 "$_pkgdir/grub/astraos/"*.png "$pkgdir/usr/share/grub/themes/astraos/"
+
+    install -Dm644 "$_branddir/astraos-icon.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/astraos.svg"
+    install -Dm644 "$_branddir/astraos-symbolic.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/astraos-symbolic.svg"
+    install -Dm644 "$_branddir/astraos-logo.svg" "$pkgdir/usr/share/pixmaps/astraos-logo.svg"
+    install -Dm644 "$_pkgdir/astraos/watermark.png" "$pkgdir/usr/share/pixmaps/astraos-logo.png"
+}

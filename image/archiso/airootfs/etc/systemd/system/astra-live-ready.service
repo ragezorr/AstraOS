@@ -1,0 +1,13 @@
+[Unit]
+Description=Report AstraOS live boot
+After=systemd-user-sessions.service plymouth-quit-wait.service
+ConditionKernelCommandLine=archisobasedir=astraos
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/astra-info
+DynamicUser=yes
+StandardOutput=journal+console
+
+[Install]
+WantedBy=multi-user.target

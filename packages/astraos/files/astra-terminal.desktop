@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Terminal
+Name[uk]=Термінал
+Name[ru]=Терминал
+Comment=Command line terminal
+Exec=/usr/bin/astra-terminal
+Icon=astra-terminal
+Categories=System;TerminalEmulator;
+Keywords=terminal;console;shell;термінал;терминал;

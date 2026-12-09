@@ -1,0 +1,18 @@
+# Maintainer: AstraOS
+pkgname=astra-cursor-theme
+pkgver=0.6.0
+pkgrel=1
+pkgdesc='AstraOS pointer cursor theme for Wayland and X11'
+arch=('any')
+license=('GPL-3.0-or-later')
+
+package() {
+    local _pkgdir="$startdir"
+
+    install -dm755 "$pkgdir/usr/share/icons/AstraOS/cursors"
+    install -m644 "$_pkgdir/AstraOS/index.theme" "$pkgdir/usr/share/icons/AstraOS/"
+    install -m644 "$_pkgdir/AstraOS/cursor.theme" "$pkgdir/usr/share/icons/AstraOS/"
+    cp -dR --preserve=mode,timestamps "$_pkgdir/AstraOS/cursors/." "$pkgdir/usr/share/icons/AstraOS/cursors/"
+    chmod 755 "$pkgdir/usr/share/icons/AstraOS/cursors"
+    find "$pkgdir/usr/share/icons/AstraOS/cursors" -type f -exec chmod 644 {} +
+}

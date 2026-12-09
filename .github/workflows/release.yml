@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      publish_rolling_repo:
+        description: 'Also update rolling pacman-x86_64 release assets'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  release-packages:
+    name: Build & Publish AstraOS Packages
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify version synchronization
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            ./scripts/bump-version.sh --check --tag "${GITHUB_REF_NAME}"
+          else
+            ./scripts/bump-version.sh --check
+          fi
+
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            rustup pkgconf libinput libxkbcommon mesa pixman seatd wayland gnupg
+
+      - name: Cache Cargo registry and release target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            out/rust
+          key: cargo-release-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            cargo-release-
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Import GPG signing key (if configured)
+        id: gpg
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.ASTRA_GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.ASTRA_GPG_PASSPHRASE }}
+          GPG_KEY_ID: ${{ secrets.ASTRA_GPG_KEY_ID }}
+        run: |
+          if [[ -n "$GPG_PRIVATE_KEY" ]]; then
+            printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
+            if [[ -n "$GPG_KEY_ID" ]]; then
+              key_id="$GPG_KEY_ID"
+            else
+              key_id=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ { print $5; exit }')
+            fi
+            if [[ -n "$GPG_PASSPHRASE" ]]; then
+              printf 'allow-loopback-pinentry\n' >> ~/.gnupg/gpg-agent.conf
+              gpgconf --reload gpg-agent || true
+            fi
+            printf 'key_id=%s\n' "$key_id" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build AstraOS pacman repository
+        env:
+          ASTRA_GPG_KEY: ${{ steps.gpg.outputs.key_id }}
+        run: |
+          ./packages/build-repo.sh --repo-name astraos out/repo
+          # Replace symlinks with concrete copies so GitHub Releases hosts both .db and .db.tar.gz.
+          for link in out/repo/astraos.db out/repo/astraos.files out/repo/astraos.db.sig out/repo/astraos.files.sig; do
+            if [[ -L "$link" ]]; then
+              target=$(readlink -f "$link")
+              rm -f "$link"
+              cp -- "$target" "$link"
+            fi
+          done
+          (cd out/repo && sha256sum -- *.pkg.tar.zst astraos.db.tar.gz astraos.files.tar.gz > SHA256SUMS)
+
+      - name: Upload release repository artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astraos-release-repo-${{ github.ref_name }}
+          path: out/repo
+
+      - name: Publish versioned GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            out/repo/*.pkg.tar.zst
+            out/repo/*.pkg.tar.zst.sig
+            out/repo/astraos.db
+            out/repo/astraos.db.tar.gz
+            out/repo/astraos.db.sig
+            out/repo/astraos.db.tar.gz.sig
+            out/repo/astraos.files
+            out/repo/astraos.files.tar.gz
+            out/repo/astraos.files.sig
+            out/repo/astraos.files.tar.gz.sig
+            out/repo/SHA256SUMS
+
+      - name: Update rolling pacman-x86_64 repository release
+        if: github.ref_type == 'tag' || inputs.publish_rolling_repo == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: pacman-x86_64
+          name: AstraOS pacman repository (x86_64)
+          prerelease: true
+          body: |
+            Rolling `pacman` repository for AstraOS (`x86_64`), updated from `${{ github.ref_name }}`.
+
+            Add to `/etc/pacman.conf`:
+            ```ini
+            [astraos]
+            Server = https://github.com/${{ github.repository }}/releases/download/pacman-x86_64
+            ```
+          files: |
+            out/repo/*.pkg.tar.zst
+            out/repo/*.pkg.tar.zst.sig
+            out/repo/astraos.db
+            out/repo/astraos.db.tar.gz
+            out/repo/astraos.db.sig
+            out/repo/astraos.db.tar.gz.sig
+            out/repo/astraos.files
+            out/repo/astraos.files.tar.gz
+            out/repo/astraos.files.sig
+            out/repo/astraos.files.tar.gz.sig
+            out/repo/SHA256SUMS

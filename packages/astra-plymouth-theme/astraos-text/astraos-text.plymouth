@@ -1,0 +1,13 @@
+[Plymouth Theme]
+Name=AstraOS Text
+Name[ru]=AstraOS (текст)
+Name[uk]=AstraOS (текст)
+Description=AstraOS text mode boot theme
+ModuleName=text
+
+[text]
+title=AstraOS
+black=0x090909
+white=0xF3F6FC
+brown=0x89AFFF
+blue=0x2357C7

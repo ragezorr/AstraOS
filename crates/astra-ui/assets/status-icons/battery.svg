@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16" viewBox="0 0 24 16" fill="currentColor">
+  <g id="shell">
+    <rect x="0.8" y="2.4" width="20.0" height="11.2" rx="3.1" opacity="0.40"/>
+    <path d="M21.85 5.95h.35c.65 0 1.15.52 1.15 1.15v1.8c0 .63-.5 1.15-1.15 1.15h-.35V5.95Z" opacity="0.48"/>
+  </g>
+  <g id="charge">
+    <rect x="0.8" y="2.4" width="20.0" height="11.2" rx="3.1"/>
+  </g>
+</svg>

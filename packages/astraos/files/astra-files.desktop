@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Name[uk]=Файли
+Name[ru]=Файлы
+Comment=Browse and manage local files
+Exec=/usr/bin/astra-files
+Icon=astra-files
+Categories=System;FileManager;
+Keywords=files;folders;manager;файли;файлы;

@@ -1,0 +1,954 @@
+use std::{cell::RefCell, path::PathBuf, process::ExitCode};
+
+use astra_i18n::Messages;
+use astra_ui::{
+    A11yTree, Action, Anchor, App, AppIconImage, Appearance, ButtonSpec, ButtonVariant, Canvas,
+    ControlSize, ControlState, Event, Face, KeyboardInteractivity, Keysym, Layer, LayerOptions,
+    MenuItem, MenuPlacement, MenuState, Metrics, PANEL_HEIGHT, Pointer, Rect, Theme, WidgetId,
+    WindowControlsLayout, WindowControlsSpec, WindowOptions, astraos_brand_icon, channel,
+    draw_button, draw_menu, draw_settings_card, draw_settings_divider, draw_window_controls,
+    render_offscreen, run, run_layer,
+};
+
+use crate::{
+    centers::{OverlayGlass, overlay_input_region},
+    dock::{self, pins},
+    sys::{
+        SystemInfo, dock_desktop_id, power_action, probe_system_info, send_ctl,
+        spawn_app,
+    },
+};
+
+const MENU_ABOUT: u32 = 1;
+const MENU_SETTINGS: u32 = 2;
+const MENU_LOCK: u32 = 3;
+const MENU_SLEEP: u32 = 4;
+const MENU_RESTART: u32 = 5;
+const MENU_SHUTDOWN: u32 = 6;
+const MENU_LOGOUT: u32 = 7;
+const DOCK_OPEN: u32 = 21;
+const DOCK_NEW: u32 = 22;
+const DOCK_CLOSE: u32 = 23;
+const DOCK_PIN: u32 = 24;
+const DOCK_MINIMIZE: u32 = 25;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DockWindows {
+    Closed,
+    Visible,
+    Minimized,
+}
+
+pub struct DockMenu {
+    pub app: String,
+    pub anchor: Rect,
+    pub placement: MenuPlacement,
+    windows: DockWindows,
+}
+
+struct DockMenuActions {
+    app: String,
+    locale: String,
+    pin: Option<(pins::DockPin, bool)>,
+}
+
+impl DockMenu {
+    pub fn parse(args: &[String]) -> Result<Self, String> {
+        let [app, side, x, y, width, height, state, ..] = args else {
+            return Err("expected --dock-menu APP SIDE X Y W H STATE".into());
+        };
+        let placement = match side.as_str() {
+            "above" => MenuPlacement::Above,
+            "left" => MenuPlacement::Left,
+            "right" => MenuPlacement::Right,
+            _ => return Err("invalid dock menu side".into()),
+        };
+        let number = |value: &str| value.parse().map_err(|_| "invalid dock menu anchor");
+        Ok(Self {
+            app: app.to_owned(),
+            anchor: Rect(number(x)?, number(y)?, number(width)?, number(height)?),
+            placement,
+            windows: match state.as_str() {
+                "visible" | "yes" => DockWindows::Visible,
+                "minimized" => DockWindows::Minimized,
+                _ => DockWindows::Closed,
+            },
+        })
+    }
+
+    fn pin_action(&self, locale: &str) -> Option<(pins::DockPin, bool)> {
+        if dock::is_builtin(&self.app) {
+            return None;
+        }
+        if let Some(pin) = pins::current().into_iter().find(|pin| pin.key == self.app) {
+            return Some((pin, true));
+        }
+        Some((
+            pins::DockPin {
+                key: self.app.clone(),
+                desktop_id: dock_desktop_id(&self.app, locale)?,
+            },
+            false,
+        ))
+    }
+
+    fn items(&self, messages: &Messages, pinned: Option<bool>) -> Vec<MenuItem> {
+        let mut items = Vec::new();
+        let item = |id, key, separator_before| MenuItem {
+            id,
+            label: messages.get(key),
+            shortcut: None,
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before,
+        };
+        items.push(item(
+            DOCK_OPEN,
+            match self.windows {
+                DockWindows::Closed => "shell-dock-open",
+                DockWindows::Visible => "shell-dock-show",
+                DockWindows::Minimized => "shell-dock-restore",
+            },
+            false,
+        ));
+        if self.windows != DockWindows::Closed {
+            if dock::is_builtin(&self.app) {
+                items.push(item(DOCK_NEW, "shell-dock-new-window", false));
+            }
+            if self.windows == DockWindows::Visible {
+                items.push(item(DOCK_MINIMIZE, "shell-dock-minimize", false));
+            }
+            items.push(item(DOCK_CLOSE, "shell-dock-close-windows", true));
+        }
+        if let Some(pinned) = pinned {
+            items.push(item(
+                DOCK_PIN,
+                if pinned {
+                    "shell-dock-unpin"
+                } else {
+                    "shell-dock-pin"
+                },
+                true,
+            ));
+        }
+        items
+    }
+}
+
+fn menu_anchor() -> Rect {
+    Rect(8, PANEL_HEIGHT, 28, 1)
+}
+
+fn system_menu_items(messages: &Messages) -> Vec<MenuItem> {
+    // Compact text-only menu-bar grouping: About | Settings | Sleep/Restart/Shut Down | Lock/Log Out.
+    vec![
+        MenuItem {
+            id: MENU_ABOUT,
+            label: messages.get("shell-menu-about"),
+            shortcut: None,
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before: false,
+        },
+        MenuItem {
+            id: MENU_SETTINGS,
+            label: messages.get("shell-menu-settings"),
+            shortcut: None,
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before: true,
+        },
+        MenuItem {
+            id: MENU_SLEEP,
+            label: messages.get("shell-menu-sleep"),
+            shortcut: None,
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before: true,
+        },
+        MenuItem {
+            id: MENU_RESTART,
+            label: messages.get("shell-menu-restart"),
+            shortcut: None,
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before: false,
+        },
+        MenuItem {
+            id: MENU_SHUTDOWN,
+            label: messages.get("shell-menu-shutdown"),
+            shortcut: None,
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before: false,
+        },
+        MenuItem {
+            id: MENU_LOCK,
+            label: messages.get("shell-menu-lock"),
+            shortcut: None,
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before: true,
+        },
+        MenuItem {
+            id: MENU_LOGOUT,
+            label: messages.get("shell-menu-logout"),
+            shortcut: None,
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before: false,
+        },
+    ]
+}
+
+#[derive(Default, Clone)]
+struct SystemMenuHits {
+    bounds: Rect,
+    rows: Vec<Rect>,
+}
+
+pub(super) struct SystemMenuApp {
+    size: (i32, i32),
+    appearance: Appearance,
+    theme: Theme,
+    menu: MenuState,
+    dock_app: Option<DockMenuActions>,
+    glass: OverlayGlass,
+    hits: RefCell<SystemMenuHits>,
+}
+
+impl SystemMenuApp {
+    pub(super) fn new(appearance: Appearance, locale: &str, instant: bool) -> Self {
+        let messages = Messages::new(locale);
+        let mut menu = MenuState::default();
+        menu.open_at_settled(menu_anchor(), system_menu_items(&messages));
+        Self::with_menu(appearance, menu, None, instant)
+    }
+
+    fn with_menu(
+        appearance: Appearance,
+        mut menu: MenuState,
+        dock_app: Option<DockMenuActions>,
+        instant: bool,
+    ) -> Self {
+        menu.highlighted = None;
+        let namespace = if dock_app.is_some() {
+            "astra-dock-menu"
+        } else {
+            "astra-system-menu"
+        };
+        Self {
+            size: (1280, 800),
+            theme: Theme::for_mode(appearance.mode),
+            appearance,
+            menu,
+            dock_app,
+            glass: OverlayGlass::new(namespace, !instant),
+            hits: RefCell::new(SystemMenuHits::default()),
+        }
+    }
+
+    fn namespace(&self) -> &'static str {
+        if self.dock_app.is_some() {
+            "astra-dock-menu"
+        } else {
+            "astra-system-menu"
+        }
+    }
+
+    fn begin_close(&mut self) -> Action {
+        self.glass.clear();
+        self.menu.close();
+        Action::Close
+    }
+
+    fn activate(&mut self, id: u32) -> Action {
+        if let Some(actions) = &self.dock_app {
+            match id {
+                DOCK_OPEN => dock::activate_app(
+                    &actions.app,
+                    actions
+                        .pin
+                        .as_ref()
+                        .filter(|(_, pinned)| *pinned)
+                        .map(|(pin, _)| pin.desktop_id.as_str()),
+                    &actions.locale,
+                ),
+                DOCK_NEW | DOCK_CLOSE | DOCK_MINIMIZE => {
+                    let command = match id {
+                        DOCK_NEW => "new-dock",
+                        DOCK_CLOSE => "close-dock",
+                        _ => "minimize-dock",
+                    };
+                    send_ctl(&format!("{command} {}", actions.app));
+                }
+                DOCK_PIN => {
+                    if let Some((pin, pinned)) = &actions.pin
+                        && let Err(error) = pins::set(pin, !pinned)
+                    {
+                        eprintln!("AstraOS Dock could not save the pin: {error}");
+                    }
+                }
+                _ => return Action::Ignore,
+            }
+            return self.begin_close();
+        }
+
+        match id {
+            MENU_ABOUT => {
+                send_ctl("about");
+                self.begin_close()
+            }
+            MENU_SETTINGS => {
+                spawn_app("astra-settings", &[]);
+                self.begin_close()
+            }
+            MENU_LOCK => {
+                send_ctl("lock");
+                Action::Close
+            }
+            MENU_SLEEP => {
+                power_action("suspend");
+                Action::Close
+            }
+            MENU_RESTART => {
+                power_action("reboot");
+                Action::Close
+            }
+            MENU_SHUTDOWN => {
+                power_action("poweroff");
+                Action::Close
+            }
+            MENU_LOGOUT => {
+                power_action("logout");
+                Action::Close
+            }
+            _ => self.begin_close(),
+        }
+    }
+}
+
+impl App for SystemMenuApp {
+    type Message = ();
+
+    fn event(&mut self, event: Event<Self::Message>) -> Action {
+        match event {
+            Event::Resize(w, h) => {
+                self.size = (w, h);
+                Action::Redraw
+            }
+            Event::AppearanceChanged(a) => {
+                self.appearance = a;
+                self.theme = Theme::for_mode(a.mode);
+                Action::Redraw
+            }
+            Event::Pointer(Pointer::Move, x, y) => {
+                if !self.menu.open {
+                    return Action::Ignore;
+                }
+                self.menu.pointer = Some((x, y));
+                let hits = self.hits.borrow();
+                let hovered = hits.rows.iter().position(|r| r.contains(x, y));
+                if self.menu.highlighted != hovered {
+                    self.menu
+                        .set_highlighted(hovered, self.appearance.reduced_motion);
+                    Action::Redraw
+                } else {
+                    Action::Ignore
+                }
+            }
+            Event::Pointer(Pointer::Leave, _, _) => {
+                if !self.menu.open {
+                    return Action::Ignore;
+                }
+                self.menu.pointer = None;
+                if self.menu.highlighted.is_some() {
+                    self.menu
+                        .set_highlighted(None, self.appearance.reduced_motion);
+                    Action::Redraw
+                } else {
+                    Action::Ignore
+                }
+            }
+            Event::Pointer(Pointer::Press | Pointer::SecondaryPress, x, y) => {
+                if !self.menu.open {
+                    return Action::Ignore;
+                }
+                let hits = self.hits.borrow().clone();
+                if !hits.bounds.contains(x, y) {
+                    return self.begin_close();
+                }
+                for (idx, rect) in hits.rows.iter().enumerate() {
+                    if rect.contains(x, y)
+                        && let Some(item) = self.menu.items.get(idx)
+                        && !item.disabled
+                    {
+                        let id = item.id;
+                        return self.activate(id);
+                    }
+                }
+                Action::Ignore
+            }
+            Event::Key(key, _) => {
+                if !self.menu.open {
+                    return Action::Ignore;
+                }
+                match key.keysym {
+                    Keysym::Escape => self.begin_close(),
+                    Keysym::Down | Keysym::Tab => {
+                        self.menu.move_down();
+                        Action::Redraw
+                    }
+                    Keysym::Up | Keysym::ISO_Left_Tab => {
+                        self.menu.move_up();
+                        Action::Redraw
+                    }
+                    Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                        if let Some(id) = self.menu.selected_item().map(|item| item.id) {
+                            self.activate(id)
+                        } else {
+                            Action::Ignore
+                        }
+                    }
+                    _ => Action::Ignore,
+                }
+            }
+            _ => Action::Ignore,
+        }
+    }
+
+    fn input_region(&self) -> Option<Rect> {
+        overlay_input_region(self.size)
+    }
+
+    fn draw(&self, canvas: &mut Canvas<'_>) {
+        let mut a11y = A11yTree::default();
+        if let Some((bounds, rows)) = draw_menu(
+            canvas,
+            &mut a11y,
+            WidgetId(90),
+            &self.menu,
+            self.theme,
+            self.appearance,
+        ) {
+            self.glass
+                .sync_radius(bounds, Metrics::RADIUS_MENU, self.appearance);
+            *self.hits.borrow_mut() = SystemMenuHits { bounds, rows };
+        } else {
+            self.glass.clear();
+            *self.hits.borrow_mut() = SystemMenuHits::default();
+        }
+    }
+}
+
+pub(super) fn run_system_menu(
+    appearance: Appearance,
+    locale: &str,
+    snapshot: Option<PathBuf>,
+) -> ExitCode {
+    let app = SystemMenuApp::new(appearance, locale, snapshot.is_some());
+    run_menu(app, snapshot)
+}
+
+pub(super) fn run_dock_menu(
+    request: DockMenu,
+    appearance: Appearance,
+    locale: &str,
+    snapshot: Option<PathBuf>,
+) -> ExitCode {
+    let instant = snapshot.is_some();
+    let pin = request.pin_action(locale);
+    let items = request.items(
+        &Messages::new(locale),
+        pin.as_ref().map(|(_, pinned)| *pinned),
+    );
+    let mut menu = MenuState::default();
+    menu.open_context_at(
+        request.anchor,
+        items,
+        request.placement,
+        instant || appearance.reduced_motion,
+    );
+    let actions = DockMenuActions {
+        app: request.app,
+        locale: locale.to_owned(),
+        pin,
+    };
+    let app = SystemMenuApp::with_menu(appearance, menu, Some(actions), instant);
+    run_menu(app, snapshot)
+}
+
+fn run_menu(app: SystemMenuApp, snapshot: Option<PathBuf>) -> ExitCode {
+    let namespace = app.namespace();
+    if let Some(path) = snapshot {
+        let surface = match render_offscreen(1280, 800, 1, |c| {
+            super::draw_astra_wallpaper(c, 1280, 800);
+            app.draw(c);
+        }) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("astra-shell system-menu snapshot failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = surface.save_png(&path) {
+            eprintln!("astra-shell failed saving {}: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let (_tx, rx) = channel::channel();
+    match run_layer(
+        LayerOptions {
+            namespace,
+            layer: Layer::Overlay,
+            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            size: (0, 0),
+            exclusive_zone: -1,
+            margin: (0, 0, 0, 0),
+            keyboard: KeyboardInteractivity::Exclusive,
+            transparent: true,
+        },
+        app,
+        rx,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("astra-shell system-menu: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABOUT ASTRAOS WINDOW
+// ---------------------------------------------------------------------------
+
+const ABOUT_WIDTH: i32 = 396;
+const ABOUT_HEIGHT: i32 = 448;
+const ABOUT_HEADER_H: i32 = 48;
+
+#[derive(Default, Clone)]
+struct AboutHits {
+    controls: WindowControlsLayout,
+    header: Rect,
+    settings_btn: Rect,
+}
+
+pub(super) struct AboutApp {
+    size: (i32, i32),
+    appearance: Appearance,
+    theme: Theme,
+    messages: Messages,
+    info: SystemInfo,
+    brand_icon: AppIconImage,
+    focused: bool,
+    pointer: Option<(i32, i32)>,
+    pressed: bool,
+    hits: RefCell<AboutHits>,
+}
+
+impl AboutApp {
+    pub(super) fn new(appearance: Appearance, locale: &str) -> Self {
+        Self {
+            size: (ABOUT_WIDTH, ABOUT_HEIGHT),
+            theme: Theme::for_mode(appearance.mode),
+            appearance,
+            messages: Messages::new(locale),
+            info: probe_system_info(),
+            brand_icon: astraos_brand_icon(),
+            focused: true,
+            pointer: None,
+            pressed: false,
+            hits: RefCell::new(AboutHits::default()),
+        }
+    }
+}
+
+impl App for AboutApp {
+    type Message = ();
+
+    fn event(&mut self, event: Event<Self::Message>) -> Action {
+        match event {
+            Event::Resize(w, h) => {
+                self.size = (w, h);
+                Action::Redraw
+            }
+            Event::Focus(active) => {
+                self.focused = active;
+                Action::Redraw
+            }
+            Event::AppearanceChanged(a) => {
+                self.appearance = a;
+                self.theme = Theme::for_mode(a.mode);
+                Action::Redraw
+            }
+            Event::Key(key, _) => match key.keysym {
+                Keysym::Escape => Action::Close,
+                _ => Action::Ignore,
+            },
+            Event::Pointer(Pointer::Move, x, y) => {
+                self.pointer = Some((x, y));
+                Action::Redraw
+            }
+            Event::Pointer(Pointer::Leave, _, _) => {
+                self.pointer = None;
+                self.pressed = false;
+                Action::Redraw
+            }
+            Event::Pointer(Pointer::Press, x, y) => {
+                self.pointer = Some((x, y));
+                self.pressed = true;
+                let hits = self.hits.borrow().clone();
+                if hits.controls.close_rect.contains(x, y) {
+                    return Action::Close;
+                }
+                if hits
+                    .controls
+                    .minimize_rect
+                    .is_some_and(|r| r.contains(x, y))
+                {
+                    return Action::Minimize;
+                }
+                if hits.settings_btn.contains(x, y) {
+                    spawn_app("astra-settings", &[]);
+                    return Action::Close;
+                }
+                if hits.header.contains(x, y) && !hits.controls.group_rect.contains(x, y) {
+                    return Action::Move;
+                }
+                Action::Redraw
+            }
+            Event::Pointer(Pointer::Release, x, y) => {
+                self.pointer = Some((x, y));
+                self.pressed = false;
+                Action::Redraw
+            }
+            _ => Action::Ignore,
+        }
+    }
+
+    fn draw(&self, canvas: &mut Canvas<'_>) {
+        let (w, h) = self.size;
+        let theme = self.theme;
+        let appearance = self.appearance;
+        let mut a11y = A11yTree::default();
+        let hovered = |r: Rect| self.pointer.is_some_and(|(x, y)| r.contains(x, y));
+
+        canvas.window_chrome(w, h, ABOUT_HEADER_H, None, theme, appearance);
+
+        let close_lbl = self.messages.get("shell-menu-about");
+        let controls = draw_window_controls(
+            canvas,
+            &mut a11y,
+            (14, (ABOUT_HEADER_H - 14) / 2),
+            &WindowControlsSpec {
+                close_id: WidgetId(100),
+                close_label: &close_lbl,
+                minimize_id: Some(WidgetId(101)),
+                minimize_label: "",
+                maximize_id: None,
+                maximize_label: "",
+                window_focused: self.focused,
+                pointer: self.pointer,
+                pressed: self.pressed,
+            },
+            theme,
+            appearance,
+        );
+
+        let title = self.messages.get("shell-about-title");
+        let title_w = canvas.measure_text(&title, Face::Interface, Metrics::FONT_SECONDARY);
+        canvas.label(
+            Rect((w - title_w) / 2, 0, title_w + 4, ABOUT_HEADER_H),
+            &title,
+            Metrics::FONT_SECONDARY,
+            theme.secondary,
+        );
+
+        // Hero AstraOS emblem
+        let badge_slot = 78;
+        let badge = Rect(
+            (w - badge_slot) / 2,
+            ABOUT_HEADER_H + 13,
+            badge_slot,
+            badge_slot,
+        );
+        canvas.framed_app_icon(badge, &self.brand_icon, 1.0, theme);
+
+        let name_y = badge.1 + badge.3 + 9;
+        let brand = "AstraOS";
+        let brand_w = canvas.measure_text(brand, Face::Interface, 22);
+        canvas.label(
+            Rect((w - brand_w) / 2, name_y, brand_w + 4, 28),
+            brand,
+            22,
+            theme.text,
+        );
+
+        let ver_str = format!(
+            "{} {}",
+            self.messages.get("shell-about-version"),
+            self.info.version
+        );
+        let ver_w = canvas.measure_text(&ver_str, Face::Interface, Metrics::FONT_CAPTION);
+        canvas.label(
+            Rect((w - ver_w) / 2, name_y + 28, ver_w + 4, 18),
+            &ver_str,
+            Metrics::FONT_CAPTION,
+            theme.secondary,
+        );
+
+        // System specs card
+        let rows_data = [
+            (
+                self.messages.get("shell-about-os"),
+                self.info.os_base.as_str(),
+            ),
+            (
+                self.messages.get("shell-about-kernel"),
+                self.info.kernel.as_str(),
+            ),
+            (self.messages.get("shell-about-cpu"), self.info.cpu.as_str()),
+            (
+                self.messages.get("shell-about-memory"),
+                self.info.memory.as_str(),
+            ),
+            (
+                self.messages.get("shell-about-desktop"),
+                self.info.desktop.as_str(),
+            ),
+        ];
+        let row_h = 34;
+        let card_y = name_y + 60;
+        let card_r = Rect(
+            24,
+            card_y,
+            (w - 48).max(200),
+            row_h * rows_data.len() as i32,
+        );
+        draw_settings_card(canvas, card_r, theme, appearance);
+
+        for (idx, (label, val)) in rows_data.iter().enumerate() {
+            let ry = card_r.1 + idx as i32 * row_h;
+            if idx > 0 {
+                draw_settings_divider(canvas, Rect(card_r.0 + 14, ry, card_r.2 - 28, 1), theme);
+            }
+            let lbl_w = 104;
+            canvas.label(
+                Rect(card_r.0 + 14, ry, lbl_w, row_h),
+                label,
+                Metrics::FONT_CAPTION,
+                theme.secondary,
+            );
+            let val_x = card_r.0 + 14 + lbl_w + 8;
+            let val_w = (card_r.0 + card_r.2 - 14 - val_x).max(60);
+            let measured = canvas.measure_text(val, Face::Interface, Metrics::FONT_CAPTION);
+            let draw_x = if measured < val_w {
+                val_x + val_w - measured
+            } else {
+                val_x
+            };
+            canvas.label(
+                Rect(draw_x, ry, val_w, row_h),
+                val,
+                Metrics::FONT_CAPTION,
+                theme.text,
+            );
+        }
+
+        let btn_lbl = self.messages.get("shell-about-settings");
+        let btn_w = (canvas.measure_text(&btn_lbl, Face::Interface, Metrics::FONT_SECONDARY) + 32)
+            .clamp(160, w - 48);
+        let btn_r = Rect((w - btn_w) / 2, h - 52, btn_w, 34);
+        draw_button(
+            canvas,
+            &mut a11y,
+            btn_r,
+            &ButtonSpec {
+                id: WidgetId(105),
+                label: &btn_lbl,
+                variant: ButtonVariant::Glass,
+                size: ControlSize::Default,
+                icon: None,
+                state: ControlState {
+                    hovered: hovered(btn_r),
+                    pressed: self.pressed && hovered(btn_r),
+                    ..Default::default()
+                },
+                spinner_tick: 0,
+            },
+            theme,
+            appearance,
+        );
+
+        *self.hits.borrow_mut() = AboutHits {
+            controls,
+            header: Rect(0, 0, w, ABOUT_HEADER_H),
+            settings_btn: btn_r,
+        };
+    }
+}
+
+pub(super) fn run_about(
+    appearance: Appearance,
+    locale: &str,
+    snapshot: Option<PathBuf>,
+) -> ExitCode {
+    let app = AboutApp::new(appearance, locale);
+    if let Some(path) = snapshot {
+        let surface = match render_offscreen(ABOUT_WIDTH, ABOUT_HEIGHT, 1, |c| app.draw(c)) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("astra-shell about snapshot failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = surface.save_png(&path) {
+            eprintln!("astra-shell failed saving {}: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let title = app.messages.get("shell-about-title");
+    let (_tx, rx) = channel::channel();
+    match run(
+        WindowOptions {
+            title: &title,
+            app_id: "org.astraos.About",
+            size: (ABOUT_WIDTH, ABOUT_HEIGHT),
+            minimum: (360, 400),
+            fullscreen: false,
+        },
+        app,
+        rx,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("astra-shell about: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use astra_ui::ThemeMode;
+
+    #[test]
+    fn system_menu_is_icon_free_opens_instantly_and_omits_shortcut_hints_and_username() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let appearance = Appearance {
+                mode,
+                reduced_motion: false,
+                ..Appearance::default()
+            };
+            for (locale, expected_logout) in [
+                ("en", "Log Out"),
+                ("uk", "Вийти"),
+                ("ru", "Выйти"),
+            ] {
+                let mut app = SystemMenuApp::new(appearance, locale, false);
+                assert_eq!(app.menu.items.len(), 7);
+                assert!(app.menu.items.iter().all(|item| item.icon.is_none()));
+                assert!(
+                    app.menu.items.iter().all(|item| item.shortcut.is_none()),
+                    "system menu must not display keyboard shortcut hints"
+                );
+                assert!(
+                    !app.menu.is_animating(),
+                    "topbar menu must open without appear animation"
+                );
+                assert!(matches!(app.event(Event::Resize(1280, 800)), Action::Redraw));
+                assert!(app.menu.items[1].separator_before);
+                assert!(app.menu.items[2].separator_before);
+                assert_eq!(app.menu.items[2].id, MENU_SLEEP);
+                assert!(app.menu.items[5].separator_before);
+                assert_eq!(app.menu.items[5].id, MENU_LOCK);
+                assert_eq!(app.menu.items[6].id, MENU_LOGOUT);
+                assert_eq!(app.menu.items[6].label, expected_logout);
+
+                let surface = render_offscreen(1280, 800, 1, |c| app.draw(c)).unwrap();
+                assert_eq!(surface.width, 1280);
+                let hits = app.hits.borrow().clone();
+                assert_eq!(hits.rows.len(), 7);
+                assert!(hits.bounds.0 >= 8 && hits.bounds.1 >= PANEL_HEIGHT);
+
+                // Hover highlights immediately on pointer move
+                let row2 = hits.rows[2];
+                let action = app.event(Event::Pointer(
+                    Pointer::Move,
+                    row2.0 + 10,
+                    row2.1 + row2.3 / 2,
+                ));
+                assert!(matches!(action, Action::Redraw));
+                assert_eq!(app.menu.highlighted, Some(2));
+
+                // Clicking outside closes immediately with no close animation
+                let close_action = app.event(Event::Pointer(Pointer::Press, 800, 600));
+                assert!(matches!(close_action, Action::Close));
+            }
+        }
+    }
+
+    #[test]
+    fn dock_context_menu_opens_instantly_and_keeps_topbar_clickable() {
+        let request = DockMenu {
+            app: "astra-terminal".into(),
+            anchor: Rect(420, 740, 48, 48),
+            placement: MenuPlacement::Above,
+            windows: DockWindows::Visible,
+        };
+        let messages = Messages::new("en");
+        let items = request.items(&messages, None);
+        let mut menu = MenuState::default();
+        menu.open_context_at(request.anchor, items, request.placement, false);
+        let mut app = SystemMenuApp::with_menu(
+            Appearance::default(),
+            menu,
+            Some(DockMenuActions {
+                app: request.app,
+                locale: "en".into(),
+                pin: None,
+            }),
+            true,
+        );
+        assert!(!app.menu.is_animating());
+        assert_eq!(app.menu.highlighted, None);
+        let region = app.input_region().expect("dock menu leaves topbar pass-through");
+        assert_eq!(region.1, PANEL_HEIGHT);
+        assert!(matches!(
+            app.event(Event::Pointer(Pointer::SecondaryPress, 20, 400)),
+            Action::Close
+        ));
+    }
+
+    #[test]
+    fn about_window_renders_cleanly_in_all_locales_and_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let appearance = Appearance {
+                mode,
+                ..Appearance::default()
+            };
+            for locale in ["en", "uk", "ru"] {
+                let app = AboutApp::new(appearance, locale);
+                let surface =
+                    render_offscreen(ABOUT_WIDTH, ABOUT_HEIGHT, 1, |c| app.draw(c)).unwrap();
+                assert_eq!(surface.width, ABOUT_WIDTH);
+                assert_eq!(surface.height, ABOUT_HEIGHT);
+                assert!(app.hits.borrow().settings_btn.2 >= 160);
+            }
+        }
+    }
+}

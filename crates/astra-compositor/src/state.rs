@@ -1,0 +1,1055 @@
+use std::{
+    ffi::OsString,
+    fs,
+    io::{Read, Write},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::Arc,
+    time::Duration,
+};
+
+use smithay::{
+    backend::{
+        allocator::{Format, Fourcc},
+        drm::{DrmNode, NodeType},
+        renderer::element::memory::MemoryRenderBuffer,
+    },
+    desktop::{
+        PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output,
+        utils::send_frames_surface_tree,
+    },
+    input::{
+        Seat, SeatState,
+        keyboard::{Layout, XkbConfig},
+        pointer::CursorImageStatus,
+    },
+    output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
+    reexports::{
+        calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
+        wayland_protocols::xdg::shell::server::xdg_toplevel,
+        wayland_server::{
+            Display, DisplayHandle,
+            backend::{ClientData, ClientId, DisconnectReason},
+            protocol::wl_surface::WlSurface,
+        },
+    },
+    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform},
+    wayland::{
+        compositor::{CompositorClientState, CompositorState},
+        cursor_shape::CursorShapeManagerState,
+        dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState},
+        output::OutputManagerState,
+        relative_pointer::RelativePointerManagerState,
+        selection::data_device::DataDeviceState,
+        session_lock::{LockSurface, SessionLockManagerState},
+        shell::{
+            wlr_layer::{KeyboardInteractivity, Layer, WlrLayerShellState},
+            xdg::{XdgShellState, decoration::XdgDecorationState},
+        },
+        shm::ShmState,
+        single_pixel_buffer::SinglePixelBufferState,
+        socket::ListeningSocketSource,
+        viewporter::ViewporterState,
+        xdg_activation::XdgActivationState,
+    },
+};
+
+use crate::{
+    decoration::DecorationManager,
+    dock::{DOCK_NAMESPACE, DockState},
+    dock_glass::{DockGlassSpec, OverlayGlassSpec},
+};
+
+pub(crate) const PANEL_NAMESPACE: &str = "astra-panel";
+
+use crate::{AppResult, CalloopData};
+
+pub const BACKGROUND: [f32; 4] = [0.064, 0.086, 0.135, 1.0];
+
+pub fn work_area(space: &Space<Window>) -> Option<Rectangle<i32, Logical>> {
+    let output = space.outputs().next()?;
+    let mut area = layer_map_for_output(output).non_exclusive_zone();
+    area.loc += space.output_geometry(output)?.loc;
+    Some(area)
+}
+
+pub struct Astra {
+    pub start_time: std::time::Instant,
+    pub socket_name: OsString,
+    pub ctl_socket_path: Option<PathBuf>,
+    pub display_handle: DisplayHandle,
+
+    pub space: Space<Window>,
+    pub running: bool,
+    pub needs_redraw: bool,
+    pub open_terminal: bool,
+    pub open_files: bool,
+    pub open_installer: bool,
+    pub open_launcher: bool,
+    pub open_system_menu: bool,
+    pub open_about: bool,
+    pub open_quick_settings: bool,
+    pub open_notification_center: bool,
+    pub open_notification_banner: bool,
+    pub open_status_popup: Option<(String, i32)>,
+    pub active_panel_overlay: Option<String>,
+    pub panel_watchers: Vec<UnixStream>,
+    pub panel_dirty: bool,
+    pub panel_refresh_seq: u64,
+    pub open_dock: bool,
+    pub dock_glass: Option<DockGlassSpec>,
+    pub overlay_glass: Option<OverlayGlassSpec>,
+    pub open_lock: bool,
+    pub pending_spawns: Vec<(String, Vec<String>)>,
+    pub greeter_mode: bool,
+
+    // Session lock & output metadata
+    pub lock_active: bool,
+    pub lock_surfaces: Vec<(Output, LockSurface)>,
+    pub output_modes: Vec<OutputMode>,
+    pub current_xkb: String,
+    pub dock: DockState,
+    pub decorations: DecorationManager,
+    pub cursor_status: CursorImageStatus,
+    pub grab_cursor: Option<astra_ui::CursorShape>,
+
+    // Smithay State
+    pub compositor_state: CompositorState,
+    pub _cursor_shape_state: CursorShapeManagerState,
+    pub xdg_shell_state: XdgShellState,
+    pub _xdg_decoration_state: XdgDecorationState,
+    pub xdg_activation_state: XdgActivationState,
+    pub layer_shell_state: WlrLayerShellState,
+    pub session_lock_state: SessionLockManagerState,
+    pub shm_state: ShmState,
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
+    pub _viewporter_state: ViewporterState,
+    pub _single_pixel_buffer_state: SinglePixelBufferState,
+    pub _relative_pointer_state: RelativePointerManagerState,
+    pub seat_state: SeatState<Astra>,
+    pub data_device_state: DataDeviceState,
+    pub popups: PopupManager,
+
+    pub seat: Seat<Self>,
+}
+
+impl Astra {
+    pub fn new(
+        event_loop: &mut EventLoop<CalloopData>,
+        display: Display<Self>,
+        socket: Option<&str>,
+        greeter_mode: bool,
+    ) -> AppResult<Self> {
+        let start_time = std::time::Instant::now();
+        let dh = display.handle();
+
+        let compositor_state = CompositorState::new::<Self>(&dh);
+        let cursor_shape_state = CursorShapeManagerState::new::<Self>(&dh);
+        let xdg_shell_state = XdgShellState::new::<Self>(&dh);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
+        let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
+        let layer_shell_state = WlrLayerShellState::new::<Self>(&dh);
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(&dh, |_| true);
+        let shm_state = ShmState::new::<Self>(&dh, vec![]);
+        let dmabuf_state = DmabufState::new();
+        let viewporter_state = ViewporterState::new::<Self>(&dh);
+        let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
+        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
+        OutputManagerState::new_with_xdg_output::<Self>(&dh);
+        let mut seat_state = SeatState::new();
+        let data_device_state = DataDeviceState::new::<Self>(&dh);
+        let popups = PopupManager::default();
+
+        let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
+        let (xkb_layout, xkb_options) = resolve_xkb_config();
+        seat.add_keyboard(
+            XkbConfig {
+                layout: &xkb_layout,
+                options: xkb_options,
+                ..Default::default()
+            },
+            200,
+            25,
+        )?;
+        seat.add_pointer();
+
+        let space = Space::default();
+        let socket_name = Self::init_wayland_listener(display, event_loop, socket)?;
+        let ctl_socket_path = Self::init_control_listener(event_loop, &socket_name);
+
+        Ok(Self {
+            start_time,
+            display_handle: dh,
+            ctl_socket_path,
+            space,
+            running: true,
+            needs_redraw: true,
+            open_terminal: false,
+            open_files: false,
+            open_installer: false,
+            open_launcher: false,
+            open_system_menu: false,
+            open_about: false,
+            open_quick_settings: false,
+            open_notification_center: false,
+            open_notification_banner: false,
+            open_status_popup: None,
+            active_panel_overlay: None,
+            panel_watchers: Vec::new(),
+            panel_dirty: false,
+            panel_refresh_seq: 0,
+            open_dock: false,
+            dock_glass: None,
+            overlay_glass: None,
+            open_lock: false,
+            pending_spawns: Vec::new(),
+            greeter_mode,
+            lock_active: false,
+            lock_surfaces: Vec::new(),
+            output_modes: Vec::new(),
+            current_xkb: xkb_layout,
+            dock: DockState::default(),
+            decorations: DecorationManager::default(),
+            cursor_status: CursorImageStatus::default_named(),
+            grab_cursor: None,
+            socket_name,
+            compositor_state,
+            _cursor_shape_state: cursor_shape_state,
+            xdg_shell_state,
+            _xdg_decoration_state: xdg_decoration_state,
+            xdg_activation_state,
+            layer_shell_state,
+            session_lock_state,
+            shm_state,
+            dmabuf_state,
+            dmabuf_global: None,
+            _viewporter_state: viewporter_state,
+            _single_pixel_buffer_state: single_pixel_buffer_state,
+            _relative_pointer_state: relative_pointer_state,
+            seat_state,
+            data_device_state,
+            popups,
+            seat,
+        })
+    }
+
+    pub fn init_dmabuf(
+        &mut self,
+        main_device: Option<DrmNode>,
+        formats: impl IntoIterator<Item = Format>,
+    ) {
+        if self.dmabuf_global.is_some() {
+            return;
+        }
+        let formats: Vec<Format> = formats.into_iter().collect();
+        if formats.is_empty() {
+            return;
+        }
+        let render_node = main_device.map(|node| {
+            node.node_with_type(NodeType::Render)
+                .and_then(Result::ok)
+                .unwrap_or(node)
+        });
+        let global = if let Some(node) = render_node
+            && let Ok(feedback) =
+                DmabufFeedbackBuilder::new(node.dev_id(), formats.iter().copied()).build()
+        {
+            self.dmabuf_state
+                .create_global_with_default_feedback::<Self>(&self.display_handle, &feedback)
+        } else {
+            self.dmabuf_state
+                .create_global::<Self>(&self.display_handle, formats)
+        };
+        self.dmabuf_global = Some(global);
+    }
+
+    pub fn set_xkb_layout(&mut self, layout: &str) -> Result<(), String> {
+        let clean: String = layout
+            .trim()
+            .chars()
+            .filter(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, ',' | '_' | '-')
+            })
+            .collect();
+        if clean.is_empty() {
+            return Err("empty keyboard layout".to_owned());
+        }
+        let options = if clean.contains(',') {
+            Some("grp:alt_shift_toggle".to_owned())
+        } else {
+            None
+        };
+        let keyboard = self
+            .seat
+            .get_keyboard()
+            .ok_or_else(|| "keyboard missing on seat".to_owned())?;
+        keyboard
+            .set_xkb_config(
+                self,
+                XkbConfig {
+                    layout: &clean,
+                    options,
+                    ..Default::default()
+                },
+            )
+            .map_err(|err| format!("failed updating XKB config: {err:?}"))?;
+        self.current_xkb = clean;
+        self.notify_panel_refresh();
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    pub fn set_xkb_active(&mut self, target: &str) -> Result<(), String> {
+        let target = target.trim().to_ascii_lowercase();
+        let clean: String = target
+            .chars()
+            .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+            .collect();
+        if clean.is_empty() {
+            return Err("empty target layout".to_owned());
+        }
+        let mut layouts: Vec<String> = self
+            .current_xkb
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let idx = if let Some(pos) = layouts.iter().position(|l| l == &clean) {
+            pos
+        } else {
+            layouts.push(clean);
+            let joined = layouts.join(",");
+            self.set_xkb_layout(&joined)?;
+            layouts.len() - 1
+        };
+        let keyboard = self
+            .seat
+            .get_keyboard()
+            .ok_or_else(|| "keyboard missing on seat".to_owned())?;
+        keyboard.with_xkb_state(self, |mut ctx| {
+            ctx.set_layout(Layout(idx as u32));
+        });
+        self.notify_panel_refresh();
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    pub fn panel_watch(&mut self, socket: UnixStream) {
+        if socket.set_nonblocking(true).is_ok() {
+            self.panel_watchers.push(socket);
+            self.panel_dirty = true;
+        }
+    }
+
+    pub fn set_active_panel_overlay(&mut self, next: Option<String>) {
+        if self.active_panel_overlay != next {
+            self.active_panel_overlay = next;
+            self.panel_dirty = true;
+        }
+    }
+
+    pub fn notify_panel_refresh(&mut self) {
+        self.panel_refresh_seq = self.panel_refresh_seq.wrapping_add(1);
+        self.panel_dirty = true;
+    }
+
+    pub fn publish_panel(&mut self) {
+        if !std::mem::take(&mut self.panel_dirty) || self.panel_watchers.is_empty() {
+            return;
+        }
+        let line = format!(
+            "{} {}\n",
+            self.active_panel_overlay.as_deref().unwrap_or("none"),
+            self.panel_refresh_seq
+        );
+        self.panel_watchers
+            .retain_mut(|watcher| watcher.write_all(line.as_bytes()).is_ok());
+    }
+
+    pub fn set_output_scale(&mut self, scale: i32) {
+        let clamped = scale.clamp(1, 2);
+        for output in self.space.outputs().cloned().collect::<Vec<_>>() {
+            output.change_current_state(None, None, Some(Scale::Integer(clamped)), None);
+            let mut map = layer_map_for_output(&output);
+            map.arrange();
+            for layer in map.layers() {
+                layer.layer_surface().send_configure();
+            }
+        }
+        self.reflow_windows();
+        self.needs_redraw = true;
+    }
+
+    pub fn set_output_transform(&mut self, transform: Transform) {
+        for output in self.space.outputs().cloned().collect::<Vec<_>>() {
+            output.change_current_state(None, Some(transform), None, None);
+            let mut map = layer_map_for_output(&output);
+            map.arrange();
+            for layer in map.layers() {
+                layer.layer_surface().send_configure();
+            }
+        }
+        self.reflow_windows();
+        self.needs_redraw = true;
+    }
+
+    pub fn reflow_windows(&mut self) {
+        let Some(area) = work_area(&self.space) else {
+            return;
+        };
+        let placements: Vec<_> = self
+            .space
+            .elements()
+            .map(|window| {
+                let top_inset = self.window_top_inset(window);
+                let toplevel = window.toplevel().unwrap();
+                let current = self.space.element_location(window).unwrap();
+                let (location, needs_configure) = toplevel.with_pending_state(|state| {
+                    if state.states.contains(xdg_toplevel::State::Fullscreen) {
+                        return (current, false);
+                    }
+                    if state.states.contains(xdg_toplevel::State::Maximized) {
+                        let target_size = (area.size.w, (area.size.h - top_inset).max(120)).into();
+                        let resized = state.size != Some(target_size);
+                        state.size = Some(target_size);
+                        return ((area.loc.x, area.loc.y + top_inset).into(), resized);
+                    }
+                    (
+                        (
+                            current.x.max(area.loc.x),
+                            current.y.max(area.loc.y + top_inset),
+                        )
+                            .into(),
+                        false,
+                    )
+                });
+                if needs_configure {
+                    toplevel.send_pending_configure();
+                }
+                (window.clone(), current, location)
+            })
+            .collect();
+        if placements
+            .iter()
+            .any(|(_, current, location)| current != location)
+        {
+            // Mapping raises a window, so retain the existing stacking order.
+            for (window, _, location) in placements {
+                self.space.map_element(window, location, false);
+            }
+        }
+    }
+
+    pub fn format_outputs(&self) -> String {
+        let mut out = String::new();
+        for output in self.space.outputs() {
+            let mode = output.current_mode().unwrap_or(OutputMode {
+                size: (1280, 800).into(),
+                refresh: 60_000,
+            });
+            let scale = output.current_scale().integer_scale();
+            let transform = match output.current_transform() {
+                Transform::_90 => "90",
+                Transform::_180 => "180",
+                Transform::_270 => "270",
+                _ => "normal",
+            };
+            let modes = if self.output_modes.is_empty() {
+                format!(
+                    "{}x{}@{}",
+                    mode.size.w,
+                    mode.size.h,
+                    (mode.refresh + 500) / 1000
+                )
+            } else {
+                self.output_modes
+                    .iter()
+                    .map(|m| format!("{}x{}@{}", m.size.w, m.size.h, (m.refresh + 500) / 1000))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            out.push_str(&format!(
+                "{}|{}x{}|{}|{}|{}|{}\n",
+                output.name(),
+                mode.size.w,
+                mode.size.h,
+                (mode.refresh + 500) / 1000,
+                scale,
+                transform,
+                modes
+            ));
+        }
+        out
+    }
+
+    pub fn restore_window_focus(&mut self) {
+        let top = self.space.elements().last().cloned();
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(window) = top {
+            self.focus_window(&window, serial);
+        } else if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.set_focus(self, None, serial);
+        }
+    }
+
+    pub fn focus_window(&mut self, window: &Window, serial: Serial) {
+        self.space.raise_element(window, true);
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            let target = window
+                .toplevel()
+                .map(|toplevel| toplevel.wl_surface().clone());
+            keyboard.set_focus(self, target, serial);
+        }
+        self.space.elements().for_each(|window| {
+            window.toplevel().unwrap().send_pending_configure();
+        });
+        self.needs_redraw = true;
+    }
+
+    pub fn focus_shell_bar(&mut self, namespace: &str, focused: bool) {
+        if self.greeter_mode || self.lock_active {
+            return;
+        }
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let Some(output) = self.space.outputs().next() else {
+            return;
+        };
+        let current = keyboard.current_focus();
+        let panel = {
+            let map = layer_map_for_output(output);
+            if focused
+                && map.layers().any(|layer| {
+                    Some(layer.wl_surface()) == current.as_ref()
+                        && layer.cached_state().keyboard_interactivity
+                            == KeyboardInteractivity::Exclusive
+                })
+            {
+                return;
+            }
+            map.layers_on(Layer::Top)
+                .find(|layer| layer.namespace() == namespace && layer.can_receive_keyboard_focus())
+                .map(|layer| layer.wl_surface().clone())
+        };
+        if let Some(panel) = panel {
+            if focused {
+                keyboard.set_focus(self, Some(panel), SERIAL_COUNTER.next_serial());
+            } else if current.as_ref() == Some(&panel) {
+                self.restore_window_focus();
+            }
+        }
+    }
+
+    pub fn spawn_terminal(&self) -> std::io::Result<Child> {
+        let program = std::env::var_os("ASTRA_TERMINAL").unwrap_or_else(|| "astra-terminal".into());
+        self.spawn_client_command(&program, &[])
+    }
+
+    pub fn spawn_files(&self) -> std::io::Result<Child> {
+        let program = std::env::var_os("ASTRA_FILES").unwrap_or_else(|| "astra-files".into());
+        self.spawn_client_command(&program, &[])
+    }
+
+    pub fn spawn_installer(&self) -> std::io::Result<Child> {
+        let program =
+            std::env::var_os("ASTRA_INSTALLER").unwrap_or_else(|| "astra-installer".into());
+        self.spawn_client_command(&program, &[])
+    }
+
+    pub fn spawn_shell_mode(&self, flag: &str) -> std::io::Result<Child> {
+        self.spawn_shell_args(&[flag.to_owned()])
+    }
+
+    pub fn spawn_shell_args(&self, args: &[String]) -> std::io::Result<Child> {
+        let program = std::env::var_os("ASTRA_SHELL").unwrap_or_else(|| "astra-shell".into());
+        self.spawn_client_command(&program, args)
+    }
+
+    pub fn spawn_client_command<S: AsRef<std::ffi::OsStr>>(
+        &self,
+        program: S,
+        args: &[String],
+    ) -> std::io::Result<Child> {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd.env("WAYLAND_DISPLAY", &self.socket_name);
+        if let Some(ctl) = &self.ctl_socket_path {
+            cmd.env("ASTRA_COMPOSITOR_CTL", ctl);
+        }
+        cmd.spawn()
+    }
+
+    pub fn map_output(&mut self, name: &str, mode: OutputMode, transform: Transform) -> Output {
+        let output = Output::new(
+            name.into(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "AstraOS".into(),
+                model: name.into(),
+            },
+        );
+        output.create_global::<Self>(&self.display_handle);
+        output.change_current_state(Some(mode), Some(transform), None, Some((0, 0).into()));
+        output.set_preferred(mode);
+        self.space.map_output(&output, (0, 0));
+        if !self.output_modes.contains(&mode) {
+            self.output_modes.push(mode);
+        }
+        output
+    }
+
+    pub fn send_frames(&self, output: &Output) {
+        let elapsed = self.start_time.elapsed();
+        if self.lock_active {
+            for (lock_out, surface) in &self.lock_surfaces {
+                if lock_out == output {
+                    send_frames_surface_tree(
+                        surface.wl_surface(),
+                        output,
+                        elapsed,
+                        Some(Duration::ZERO),
+                        |_, _| Some(output.clone()),
+                    );
+                }
+            }
+            return;
+        }
+        for window in self.space.elements() {
+            window.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                Some(output.clone())
+            });
+        }
+        let layer_map = layer_map_for_output(output);
+        for layer in layer_map.layers() {
+            layer.send_frame(output, elapsed, Some(Duration::ZERO), |_, _| {
+                Some(output.clone())
+            });
+        }
+    }
+
+    fn init_wayland_listener(
+        display: Display<Astra>,
+        event_loop: &mut EventLoop<CalloopData>,
+        socket: Option<&str>,
+    ) -> AppResult<OsString> {
+        let listening_socket = match socket {
+            Some(name) => ListeningSocketSource::with_name(name)?,
+            None => ListeningSocketSource::new_auto()?,
+        };
+
+        let socket_name = listening_socket.socket_name().to_os_string();
+        let loop_handle = event_loop.handle();
+
+        loop_handle
+            .insert_source(listening_socket, move |client_stream, _, state| {
+                if let Err(error) = state
+                    .state
+                    .display_handle
+                    .insert_client(client_stream, Arc::new(ClientState::default()))
+                {
+                    eprintln!("Could not connect Wayland client: {error}");
+                }
+            })
+            .map_err(|error| error.error)?;
+
+        loop_handle
+            .insert_source(
+                Generic::new(display, Interest::READ, Mode::Level),
+                |_, display, state| {
+                    unsafe {
+                        display.get_mut().dispatch_clients(&mut state.state)?;
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| error.error)?;
+
+        Ok(socket_name)
+    }
+
+    fn init_control_listener(
+        event_loop: &mut EventLoop<CalloopData>,
+        socket_name: &OsString,
+    ) -> Option<PathBuf> {
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+        let mut file_name = socket_name.clone();
+        file_name.push(".ctl");
+        let path = PathBuf::from(runtime).join(file_name);
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).ok()?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        let _ = listener.set_nonblocking(true);
+
+        event_loop
+            .handle()
+            .insert_source(
+                Generic::new(listener, Interest::READ, Mode::Level),
+                |_, listener, data| {
+                    while let Ok((stream, _)) = listener.accept() {
+                        handle_control_stream(&mut data.state, stream);
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .ok()?;
+
+        Some(path)
+    }
+
+    pub fn layer_surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+        layers: &[Layer],
+    ) -> Option<(WlSurface, Point<f64, Logical>, bool)> {
+        let output = self.space.outputs().next()?;
+        let output_geo = self.space.output_geometry(output)?;
+        let rel = pos - output_geo.loc.to_f64();
+        let map = layer_map_for_output(output);
+        for &target_layer in layers {
+            if let Some(layer) = map.layer_under(target_layer, rel)
+                && let Some(geo) = map.layer_geometry(layer)
+                && let Some((wl, offset)) =
+                    layer.surface_under(rel - geo.loc.to_f64(), WindowSurfaceType::ALL)
+            {
+                let loc = (offset + geo.loc + output_geo.loc).to_f64();
+                let focus_on_click = layer.can_receive_keyboard_focus()
+                    && !matches!(layer.namespace(), PANEL_NAMESPACE | DOCK_NAMESPACE);
+                return Some((wl, loc, focus_on_click));
+            }
+        }
+        None
+    }
+
+    pub fn surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        if self.lock_active {
+            return self
+                .lock_surfaces
+                .first()
+                .map(|(_, s)| (s.wl_surface().clone(), Point::from((0.0, 0.0))));
+        }
+        if let Some((wl, loc, _)) = self.layer_surface_under(pos, &[Layer::Overlay, Layer::Top]) {
+            return Some((wl, loc));
+        }
+        if let Some(hit) = self
+            .space
+            .element_under(pos)
+            .and_then(|(window, location)| {
+                window
+                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                    .map(|(s, p)| (s, (p + location).to_f64()))
+            })
+        {
+            return Some(hit);
+        }
+        self.layer_surface_under(pos, &[Layer::Bottom, Layer::Background])
+            .map(|(wl, loc, _)| (wl, loc))
+    }
+}
+
+impl Drop for Astra {
+    fn drop(&mut self) {
+        if let Some(path) = self.ctl_socket_path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+    let mut buf = [0u8; 1024];
+    let Ok(n) = stream.read(&mut buf) else {
+        return;
+    };
+    let line = String::from_utf8_lossy(&buf[..n]);
+    for cmd in line.lines() {
+        let trimmed = cmd.trim();
+        if let Some(layout) = trimmed.strip_prefix("set-xkb ") {
+            if let Err(err) = state.set_xkb_layout(layout) {
+                eprintln!("astra-compositor control: {err}");
+            }
+        } else if let Some(target) = trimmed.strip_prefix("set-xkb-active ") {
+            if let Err(err) = state.set_xkb_active(target) {
+                eprintln!("astra-compositor control: {err}");
+            }
+        } else if trimmed == "get-xkb" {
+            let _ = writeln!(stream, "{}", state.current_xkb);
+        } else if trimmed == "get-active-xkb" {
+            let group = state.seat.get_keyboard().map_or(0, |keyboard| {
+                keyboard.modifier_state().serialized.layout_effective as usize
+            });
+            let mut layouts = state.current_xkb.split(',');
+            let first = layouts.next().unwrap_or("us");
+            let active = if group == 0 {
+                first
+            } else {
+                layouts.nth(group - 1).unwrap_or(first)
+            };
+            let _ = writeln!(stream, "{active}");
+        } else if trimmed == "unfocus-panel" {
+            state.focus_shell_bar(PANEL_NAMESPACE, false);
+        } else if trimmed == "unfocus-dock" {
+            state.focus_shell_bar(DOCK_NAMESPACE, false);
+        } else if trimmed == "ensure-dock" {
+            state.open_dock = true;
+        } else if let Some(value) = trimmed.strip_prefix("dock-glass ") {
+            if value == "off" {
+                if state.dock_glass.take().is_some() {
+                    state.needs_redraw = true;
+                }
+            } else {
+                let mut parts = value.split_whitespace();
+                if let Some(intensity) = parts
+                    .next()
+                    .and_then(|s| s.parse::<u8>().ok())
+                    .filter(|v| *v <= 100)
+                {
+                    let corner_radius = parts
+                        .next()
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    let edge = match parts.next() {
+                        Some("bottom") => 1,
+                        Some("left") => 2,
+                        Some("right") => 3,
+                        _ => 0,
+                    };
+                    let next = Some(DockGlassSpec {
+                        intensity,
+                        corner_radius,
+                        edge,
+                    });
+                    if state.dock_glass != next {
+                        state.dock_glass = next;
+                        state.needs_redraw = true;
+                    }
+                }
+            }
+        } else if let Some(value) = trimmed.strip_prefix("overlay-glass ") {
+            match crate::dock_glass::parse_overlay_glass_cmd(value) {
+                Some(crate::dock_glass::OverlayGlassCmd::Off(None)) => {
+                    if state.overlay_glass.take().is_some() {
+                        state.needs_redraw = true;
+                    }
+                }
+                Some(crate::dock_glass::OverlayGlassCmd::Off(Some(ns))) => {
+                    if state
+                        .overlay_glass
+                        .as_ref()
+                        .is_some_and(|spec| spec.namespace == ns)
+                    {
+                        state.overlay_glass = None;
+                        state.needs_redraw = true;
+                    }
+                }
+                Some(crate::dock_glass::OverlayGlassCmd::Set(spec)) => {
+                    let next = Some(spec);
+                    if state.overlay_glass != next {
+                        state.overlay_glass = next;
+                        state.needs_redraw = true;
+                    }
+                }
+                None => {}
+            }
+        } else if trimmed == "watch-dock" {
+            state.dock_watch(stream);
+            return;
+        } else if trimmed == "watch-panel" {
+            state.panel_watch(stream);
+            return;
+        } else if trimmed == "get-panel-overlay" {
+            let _ = writeln!(
+                stream,
+                "{}",
+                state.active_panel_overlay.as_deref().unwrap_or("none")
+            );
+        } else if trimmed == "panel-refresh" {
+            state.notify_panel_refresh();
+        } else if let Some(rest) = trimmed.strip_prefix("status-popup ") {
+            let mut parts = rest.split_whitespace();
+            if let (Some(kind), Some(anchor)) = (
+                parts.next().filter(|k| matches!(*k, "wifi" | "battery" | "sound" | "input")),
+                parts.next().and_then(|s| s.parse::<i32>().ok()),
+            ) && !state.greeter_mode
+                && !state.lock_active
+            {
+                state.open_status_popup = Some((kind.to_owned(), anchor));
+            }
+        } else if trimmed == "get-dock-state" {
+            let _ = stream.write_all(state.dock_snapshot().as_bytes());
+        } else if trimmed == "dock-origin" {
+            if let Some(output) = state.space.outputs().next() {
+                let map = layer_map_for_output(output);
+                if let Some(bounds) = map
+                    .layers()
+                    .find(|layer| layer.namespace() == DOCK_NAMESPACE)
+                    .and_then(|layer| map.layer_geometry(layer))
+                {
+                    let _ = writeln!(stream, "{} {}", bounds.loc.x, bounds.loc.y);
+                }
+            }
+        } else if let Some(app) = trimmed.strip_prefix("new-dock ") {
+            state.new_dock_window(app);
+        } else if let Some(app) = trimmed.strip_prefix("close-dock ") {
+            state.close_dock_windows(app);
+        } else if let Some(app) = trimmed.strip_prefix("minimize-dock ") {
+            state.minimize_dock_app(app);
+        } else if let Some(app) = trimmed.strip_prefix("activate-dock ") {
+            let _ = writeln!(stream, "{}", state.activate_dock_app(app));
+        } else if trimmed == "get-outputs" {
+            let _ = stream.write_all(state.format_outputs().as_bytes());
+        } else if let Some(val) = trimmed.strip_prefix("set-scale ") {
+            if let Ok(scale) = val.trim().parse::<i32>() {
+                state.set_output_scale(scale);
+            }
+        } else if let Some(val) = trimmed.strip_prefix("set-transform ") {
+            let t = match val.trim() {
+                "90" => Transform::_90,
+                "180" => Transform::_180,
+                "270" => Transform::_270,
+                _ => Transform::Normal,
+            };
+            state.set_output_transform(t);
+        } else if trimmed == "lock" {
+            if !state.greeter_mode && !state.lock_active {
+                state.open_lock = true;
+            }
+        } else if trimmed == "launcher" {
+            if !state.greeter_mode && !state.lock_active {
+                state.open_launcher = true;
+            }
+        } else if trimmed == "system-menu" {
+            if !state.greeter_mode && !state.lock_active {
+                state.open_system_menu = true;
+            }
+        } else if trimmed == "about" {
+            if !state.greeter_mode && !state.lock_active {
+                state.open_about = true;
+            }
+        } else if matches!(trimmed, "quick-settings" | "control-center") {
+            if !state.greeter_mode && !state.lock_active {
+                state.open_quick_settings = true;
+            }
+        } else if trimmed == "notification-center" {
+            state.open_notification_center = true;
+        } else if trimmed == "notification-banner" {
+            state.open_notification_banner = true;
+        } else if trimmed == "logout" {
+            state.running = false;
+        } else if let Some(rest) = trimmed.strip_prefix("spawn\t") {
+            let mut parts = rest.split('\t');
+            if let Some(prog) = parts.next().filter(|s| !s.is_empty()) {
+                let args: Vec<String> = parts.map(str::to_owned).collect();
+                state.pending_spawns.push((prog.to_owned(), args));
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("spawn ") {
+            let mut parts = rest.split_whitespace();
+            if let Some(prog) = parts.next() {
+                let args: Vec<String> = parts.map(str::to_owned).collect();
+                state.pending_spawns.push((prog.to_owned(), args));
+            }
+        }
+    }
+}
+
+pub fn resolve_xkb_config() -> (String, Option<String>) {
+    let env_layout = std::env::var("XKB_DEFAULT_LAYOUT")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let layout = env_layout
+        .or_else(|| read_xkb_layout_from_system_toml(Path::new("/etc/astraos/system.toml")))
+        .unwrap_or_else(|| "us".to_owned());
+    let env_options = std::env::var("XKB_DEFAULT_OPTIONS")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let options = env_options.or_else(|| {
+        if layout.contains(',') {
+            Some("grp:alt_shift_toggle".to_owned())
+        } else {
+            None
+        }
+    });
+    (layout, options)
+}
+
+fn read_xkb_layout_from_system_toml(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("xkb_layout") {
+            let value = rest.trim_start().strip_prefix('=')?.trim();
+            let unquoted = value.strip_prefix('"')?.strip_suffix('"')?.trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// Deep sculpted AstraOS glass-blade wallpaper cached per output size.
+/// Keeps RGB channels <= 96 so light windows (#FFFFFF) always exceed QMP threshold delta > 40.
+pub fn build_wallpaper_buffer(size: Size<i32, Logical>) -> MemoryRenderBuffer {
+    let w = size.w.max(1);
+    let h = size.h.max(1);
+    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+    let inv_w = 1.0 / w as f32;
+    let inv_h = 1.0 / h as f32;
+
+    for y in 0..h {
+        let ny = (y as f32 + 0.5) * inv_h;
+        for x in 0..w {
+            let nx = (x as f32 + 0.5) * inv_w;
+
+            let wave_a = ((nx * 3.1 + ny * 1.4).sin() * 0.5 + 0.5).powf(2.2);
+            let wave_b = ((nx * 1.9 - ny * 2.5 + 0.7).cos() * 0.5 + 0.5).powf(2.6);
+            let ridge = (1.0 - (ny - (0.58 - nx * 0.24 + (nx * 4.5).sin() * 0.08)).abs() * 3.4)
+                .clamp(0.0, 1.0)
+                .powf(1.8);
+            let vignette = (1.0 - ((nx - 0.5).hypot(ny - 0.5) * 0.78)).clamp(0.28, 1.0);
+
+            let r = (10.0 + wave_a * 16.0 + wave_b * 12.0 + ridge * 24.0) * vignette;
+            let g = (18.0 + wave_a * 30.0 + wave_b * 26.0 + ridge * 52.0) * vignette;
+            let b = (30.0 + wave_a * 42.0 + wave_b * 34.0 + ridge * 62.0) * vignette;
+
+            let idx = ((y * w + x) as usize) * 4;
+            // Little-endian Argb8888: [B, G, R, A]
+            pixels[idx] = b.clamp(0.0, 96.0) as u8;
+            pixels[idx + 1] = g.clamp(0.0, 92.0) as u8;
+            pixels[idx + 2] = r.clamp(0.0, 68.0) as u8;
+            pixels[idx + 3] = 255;
+        }
+    }
+
+    MemoryRenderBuffer::from_slice(
+        &pixels,
+        Fourcc::Argb8888,
+        (w, h),
+        1,
+        Transform::Normal,
+        None,
+    )
+}
+
+#[derive(Default)]
+pub struct ClientState {
+    pub compositor_state: CompositorClientState,
+}
+
+impl ClientData for ClientState {
+    fn initialized(&self, _client_id: ClientId) {}
+    fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}

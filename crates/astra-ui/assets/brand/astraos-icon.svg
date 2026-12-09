@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="tile-bg" x1="128" y1="18" x2="128" y2="238" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1A2640"/>
+      <stop offset="52%" stop-color="#11192B"/>
+      <stop offset="100%" stop-color="#0B101D"/>
+    </linearGradient>
+    <radialGradient id="tile-glow" cx="128" cy="108" r="96" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#45B8FF" stop-opacity="0.26"/>
+      <stop offset="55%" stop-color="#2357C7" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#0B101D" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="tile-rim" x1="128" y1="18" x2="128" y2="238" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A8D4FF" stop-opacity="0.42"/>
+      <stop offset="28%" stop-color="#5B78A8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#1E2C47" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="astra-body" x1="54" y1="216" x2="188" y2="34" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#255BE0"/>
+      <stop offset="46%" stop-color="#3590FF"/>
+      <stop offset="100%" stop-color="#6CEAFF"/>
+    </linearGradient>
+    <linearGradient id="astra-right-plane" x1="128" y1="34" x2="208" y2="216" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6CEAFF" stop-opacity="0"/>
+      <stop offset="45%" stop-color="#1E58D4" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#112E88" stop-opacity="0.48"/>
+    </linearGradient>
+    <linearGradient id="astra-left-sheen" x1="128" y1="34" x2="76" y2="178" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="48%" stop-color="#C4F4FF" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect x="18" y="18" width="220" height="220" rx="56" fill="url(#tile-bg)"/>
+  <rect x="18" y="18" width="220" height="220" rx="56" fill="url(#tile-glow)"/>
+  <rect x="19.25" y="19.25" width="217.5" height="217.5" rx="54.75" fill="none" stroke="url(#tile-rim)" stroke-width="2.5"/>
+  <g transform="translate(32, 32.5) scale(0.75)">
+    <path d="M 128 34 C 121.2 34 115.8 37.8 113.2 43.8 Q 76.5 122 46.2 200.2 C 42.8 208 48.4 216 57 216 L 83.5 216 C 89.4 216 94.4 212.4 96.6 207 L 112.45 178.3 Q 114 175.5 113.36 172.57 C 110.5 159.5 105 154.5 78 152 C 116.5 148.52 125 138.66 128 94 C 131 138.66 139.5 148.52 178 152 C 151 154.5 145.5 159.5 142.64 172.57 Q 142 175.5 143.55 178.3 L 159.4 207 C 161.6 212.4 166.6 216 172.5 216 L 199 216 C 207.6 216 213.2 208 209.8 200.2 Q 179.5 122 142.8 43.8 C 140.2 37.8 134.8 34 128 34 Z" fill="url(#astra-body)"/>
+    <path d="M 128 34 C 134.8 34 140.2 37.8 142.8 43.8 Q 179.5 122 209.8 200.2 C 213.2 208 207.6 216 199 216 L 172.5 216 C 166.6 216 161.6 212.4 159.4 207 L 143.55 178.3 Q 142 175.5 142.64 172.57 C 145.5 159.5 151 154.5 178 152 C 139.5 148.52 131 138.66 128 94 Z" fill="url(#astra-right-plane)"/>
+    <path d="M 128 34 C 121.2 34 115.8 37.8 113.2 43.8 Q 76.5 122 46.2 200.2 C 42.8 208 48.4 216 57 216 L 83.5 216 C 89.4 216 94.4 212.4 96.6 207 L 112.45 178.3 Q 114 175.5 113.36 172.57 C 110.5 159.5 105 154.5 78 152 C 116.5 148.52 125 138.66 128 94 Z" fill="url(#astra-left-sheen)"/>
+  </g>
+</svg>

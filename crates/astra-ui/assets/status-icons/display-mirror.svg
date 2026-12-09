@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20" fill="currentColor">
+  <defs>
+    <mask id="mirror-cut" maskUnits="userSpaceOnUse" x="0" y="0" width="20" height="20">
+      <rect width="20" height="20" fill="#fff"/>
+      <rect x="5.9" y="7.1" width="12.6" height="9.8" rx="2.5" fill="#000"/>
+    </mask>
+  </defs>
+  <rect x="2.2" y="3.5" width="11.2" height="8.4" rx="1.9" fill="none" stroke="currentColor" stroke-width="1.65" mask="url(#mirror-cut)"/>
+  <rect x="6.6" y="7.8" width="11.2" height="8.4" rx="1.9" fill="none" stroke="currentColor" stroke-width="1.65"/>
+</svg>

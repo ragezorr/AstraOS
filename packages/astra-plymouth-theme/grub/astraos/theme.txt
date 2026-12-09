@@ -1,0 +1,40 @@
+# AstraOS minimal GRUB theme — matches the #090909 Plymouth boot splash
+# so the bootloader transitions into Plymouth without a background flash.
+# Uses GRUB's built-in Unifont so it works cleanly even under Secure Boot.
+
+title-text: ""
+desktop-color: "#090909"
+
+terminal-font: "GNU Unifont Regular 16"
+terminal-left: "0"
+terminal-top: "0"
+terminal-width: "100%"
+terminal-height: "100%"
+terminal-border: "0"
+
+# Each highlight pill is item_height (16px) + 8px top/bottom 9-slice borders = 32px tall.
+# Rows are item_height + item_spacing = 36px apart (4px breathing gap between highlights).
+# Unselected rows use matching transparent 8px 9-slice images so text baselines stay aligned.
++ boot_menu {
+    left = 5%
+    top = 5%
+    width = 90%+1
+    height = 90%
+
+    item_font = "GNU Unifont Regular 16"
+    selected_item_font = "GNU Unifont Regular 16"
+    item_color = "#adb9ce"
+    selected_item_color = "#ffffff"
+
+    item_height = 16
+    item_padding = 0
+    item_spacing = 20
+    item_icon_space = 4
+    icon_width = 0
+    icon_height = 0
+
+    item_pixmap_style = "item_*.png"
+    selected_item_pixmap_style = "select_*.png"
+    scrollbar = false
+    scrollbar_left_pad = 0
+}

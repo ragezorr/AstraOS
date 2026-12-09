@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Install AstraOS
+Name[uk]=Встановити AstraOS
+Name[ru]=Установить AstraOS
+Comment=Install AstraOS to internal disk
+Exec=/usr/bin/astra-installer
+Icon=astra-installer
+Categories=System;
+Keywords=install;setup;disk;встановити;установить;

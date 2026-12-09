@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32">
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#243047"/>
+      <stop offset="100%" stop-color="#0D131F"/>
+    </linearGradient>
+    <linearGradient id="astra" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#5EE5FF"/>
+      <stop offset="50%" stop-color="#2982FA"/>
+      <stop offset="100%" stop-color="#2357C7"/>
+    </linearGradient>
+    <filter id="sh" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="1.2" stdDeviation="1.15" flood-color="#04070D" flood-opacity="0.42"/>
+    </filter>
+  </defs>
+  <g filter="url(#sh)">
+    <path d="M 6.0 4.0 L 6.0 20.4 C 6.0 21.0 6.7 21.3 7.2 20.8 L 10.6 17.4 L 13.6 23.4 C 13.9 24.0 14.6 24.2 15.2 23.9 L 16.4 23.3 C 17.0 23.0 17.2 22.3 16.9 21.7 L 14.0 15.8 L 18.8 15.6 C 19.4 15.6 19.7 14.8 19.2 14.3 Z" fill="url(#body)" stroke="#FFFFFF" stroke-width="1.55" stroke-linejoin="round"/>
+    <circle cx="22.5" cy="22.5" r="5.8" fill="#2357C7" stroke="#FFFFFF" stroke-width="1.35"/>
+    <path d="M 20.8 20.8 C 20.8 19.7 21.6 19.1 22.6 19.1 C 23.6 19.1 24.3 19.7 24.3 20.6 C 24.3 21.3 23.8 21.8 23.1 22.2 C 22.7 22.4 22.5 22.7 22.5 23.2" fill="none" stroke="#FFFFFF" stroke-width="1.5" stroke-linecap="round"/>
+    <circle cx="22.5" cy="25.1" r="0.9" fill="#FFFFFF"/>
+  </g>
+</svg>

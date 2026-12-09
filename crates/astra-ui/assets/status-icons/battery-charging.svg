@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="16" viewBox="0 0 24 16" fill="currentColor">
+  <defs>
+    <mask id="bolt-cutout" maskUnits="userSpaceOnUse" x="0" y="0" width="24" height="16">
+      <rect width="24" height="16" fill="#fff"/>
+      <path d="M12.35 1.05 7.05 8.45h3.25l-.95 6.5 5.3-7.4h-3.25Z" fill="#000" stroke="#000" stroke-width="2.15" stroke-linejoin="round"/>
+    </mask>
+  </defs>
+  <g id="shell">
+    <rect x="0.8" y="2.4" width="20.0" height="11.2" rx="3.1" opacity="0.40" mask="url(#bolt-cutout)"/>
+    <path d="M21.85 5.95h.35c.65 0 1.15.52 1.15 1.15v1.8c0 .63-.5 1.15-1.15 1.15h-.35V5.95Z" opacity="0.48"/>
+  </g>
+  <g id="charge">
+    <rect x="0.8" y="2.4" width="20.0" height="11.2" rx="3.1" mask="url(#bolt-cutout)"/>
+  </g>
+  <g id="bolt">
+    <path d="M12.35 1.05 7.05 8.45h3.25l-.95 6.5 5.3-7.4h-3.25Z" stroke="currentColor" stroke-width="0.35" stroke-linejoin="round"/>
+  </g>
+</svg>

@@ -1,0 +1,5 @@
+[Icon Theme]
+Name=AstraOS
+Comment=AstraOS pointer cursor theme
+Example=default
+Inherits=hicolor

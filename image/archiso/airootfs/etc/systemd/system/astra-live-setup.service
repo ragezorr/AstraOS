@@ -1,0 +1,15 @@
+[Unit]
+Description=Configure AstraOS live session
+ConditionKernelCommandLine=archisobasedir=astraos
+After=local-fs.target systemd-sysusers.service systemd-tmpfiles-setup.service
+Before=astra-live-graphical.service astra-live-serial.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/systemd-sysusers /usr/share/astraos/live/sysusers.conf
+ExecStart=/usr/bin/systemd-tmpfiles --create /usr/share/astraos/live/tmpfiles.conf
+ExecStart=/usr/bin/install -m 0440 -D /usr/share/astraos/live/90-astra-live-installer /etc/sudoers.d/90-astra-live-installer
+
+[Install]
+WantedBy=multi-user.target

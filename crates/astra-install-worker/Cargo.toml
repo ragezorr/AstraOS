@@ -1,0 +1,9 @@
+[package]
+name = "astra-install-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+astra-install-core = { path = "../astra-install-core" }
+libc = "0.2"

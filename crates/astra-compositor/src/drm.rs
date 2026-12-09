@@ -1,0 +1,327 @@
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+use smithay::{
+    backend::{
+        allocator::{
+            Fourcc,
+            dmabuf::Dmabuf,
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+        },
+        drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, DrmSurface, GbmBufferedSurface},
+        egl::{EGLContext, EGLDisplay},
+        libinput::{LibinputInputBackend, LibinputSessionInterface},
+        renderer::{
+            Bind, ImportDma, Texture,
+            damage::OutputDamageTracker,
+            element::{
+                Kind,
+                memory::MemoryRenderBufferRenderElement,
+                surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+            },
+            gles::GlesRenderer,
+            pixman::PixmanRenderer,
+        },
+        session::{Event as SessionEvent, Session, libseat::LibSeatSession},
+        udev::primary_gpu,
+    },
+    desktop::space::space_render_elements,
+    output::Mode,
+    reexports::{
+        calloop::EventLoop,
+        drm::control::{Device, ModeTypeFlags, connector},
+        input::Libinput,
+        rustix::fs::OFlags,
+    },
+    utils::{DeviceFd, Point, Transform},
+};
+
+use crate::{
+    AppResult, CalloopData,
+    cursor::CursorCache,
+    dock_glass::{DockGlassRenderer, OutputElement, insert_backdrop, insert_overlay_backdrop},
+    state::{BACKGROUND, build_wallpaper_buffer},
+};
+
+#[derive(Clone, Copy)]
+enum SessionChange {
+    Pause,
+    Activate,
+}
+
+struct Scanout {
+    device: DrmDevice,
+    surface: DrmSurface,
+    mode: Mode,
+    gbm: GbmDevice<DrmDeviceFd>,
+    render_node: Option<DrmNode>,
+    presented: Rc<Cell<bool>>,
+    session_change: Rc<Cell<Option<SessionChange>>>,
+}
+
+pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> AppResult {
+    let (mut session, notifier) = LibSeatSession::new()?;
+    let seat = session.seat();
+    let path = primary_gpu(&seat)?.ok_or("No DRM GPU on the active seat")?;
+    let fd = session.open(&path, OFlags::RDWR | OFlags::CLOEXEC | OFlags::NONBLOCK)?;
+    let fd = DrmDeviceFd::new(DeviceFd::from(fd));
+    let (mut device, drm_events) = DrmDevice::new(fd.clone(), true)?;
+    let gbm = GbmDevice::new(fd)?;
+
+    let resources = device.resource_handles()?;
+    let connector = resources
+        .connectors()
+        .iter()
+        .filter_map(|handle| device.get_connector(*handle, true).ok())
+        .find(|info| info.state() == connector::State::Connected && !info.modes().is_empty())
+        .ok_or("No connected DRM output")?;
+    let available_modes: Vec<Mode> = connector.modes().iter().copied().map(Mode::from).collect();
+    data.state.output_modes = available_modes;
+    let mode = connector
+        .modes()
+        .iter()
+        .copied()
+        .find(|mode| mode.mode_type().contains(ModeTypeFlags::PREFERRED))
+        .unwrap_or(connector.modes()[0]);
+    let crtc = connector
+        .encoders()
+        .iter()
+        .filter_map(|encoder| device.get_encoder(*encoder).ok())
+        .flat_map(|encoder| resources.filter_crtcs(encoder.possible_crtcs()))
+        .next()
+        .ok_or("No compatible DRM controller")?;
+    let surface = device.create_surface(crtc, mode, &[connector.handle()])?;
+
+    let mut input = Libinput::new_with_udev(LibinputSessionInterface::from(session));
+    input
+        .udev_assign_seat(&seat)
+        .map_err(|()| "Could not assign input to the active seat")?;
+    let mut session_input = input.clone();
+    let session_change = Rc::new(Cell::new(None));
+    let change = session_change.clone();
+    event_loop
+        .handle()
+        .insert_source(LibinputInputBackend::new(input), |event, _, data| {
+            data.state.process_input_event(event);
+        })
+        .map_err(|error| error.error)?;
+    event_loop
+        .handle()
+        .insert_source(notifier, move |event, _, _| match event {
+            SessionEvent::PauseSession => {
+                session_input.suspend();
+                change.set(Some(SessionChange::Pause));
+            }
+            SessionEvent::ActivateSession => {
+                if session_input.resume().is_err() {
+                    eprintln!("Could not resume libinput");
+                }
+                change.set(Some(SessionChange::Activate));
+            }
+        })
+        .map_err(|error| error.error)?;
+
+    let presented = Rc::new(Cell::new(false));
+    let event_presented = presented.clone();
+    event_loop
+        .handle()
+        .insert_source(drm_events, move |event, _, _| match event {
+            DrmEvent::VBlank(event_crtc) if event_crtc == crtc => event_presented.set(true),
+            DrmEvent::Error(error) => eprintln!("DRM event: {error}"),
+            _ => (),
+        })
+        .map_err(|error| error.error)?;
+
+    let scanout = Scanout {
+        device,
+        surface,
+        mode: Mode::from(mode),
+        gbm,
+        render_node: DrmNode::from_path(&path).ok(),
+        presented,
+        session_change,
+    };
+    if std::env::var_os("ASTRA_SOFTWARE_RENDERER").is_none() {
+        match gles_renderer(&scanout.gbm) {
+            Ok(renderer) => return render(event_loop, data, scanout, renderer, false),
+            Err(error) => eprintln!("EGL unavailable ({error}), using software rendering"),
+        }
+    }
+    render(event_loop, data, scanout, PixmanRenderer::new()?, true)
+}
+
+fn gles_renderer(gbm: &GbmDevice<DrmDeviceFd>) -> AppResult<GlesRenderer> {
+    // The GBM clone owns the DRM descriptor for the display's lifetime.
+    let display = unsafe { EGLDisplay::new(gbm.clone())? };
+    let context = EGLContext::new(&display)?;
+    // This backend creates and uses the context on the compositor thread.
+    Ok(unsafe { GlesRenderer::new(context)? })
+}
+
+fn render<R>(
+    event_loop: &mut EventLoop<CalloopData>,
+    data: &mut CalloopData,
+    scanout: Scanout,
+    mut renderer: R,
+    software: bool,
+) -> AppResult
+where
+    R: Bind<Dmabuf> + ImportDma + DockGlassRenderer,
+    R::Error: 'static,
+    R::TextureId: Texture + Clone + Send + 'static,
+{
+    let Scanout {
+        mut device,
+        surface,
+        mode,
+        gbm,
+        render_node,
+        presented,
+        session_change,
+    } = scanout;
+    data.state
+        .init_dmabuf(render_node, renderer.dmabuf_formats());
+    let mut flags = GbmBufferFlags::SCANOUT | GbmBufferFlags::RENDERING;
+    if software {
+        flags |= GbmBufferFlags::LINEAR;
+    }
+    let formats = renderer
+        .supported_formats()
+        .ok_or("Renderer has no DMA buffer formats")?;
+    let allocator = GbmAllocator::new(gbm, flags);
+    let mut surface = GbmBufferedSurface::<_, ()>::new(
+        surface,
+        allocator,
+        &[Fourcc::Argb8888, Fourcc::Xrgb8888],
+        formats.iter().copied(),
+    )?;
+    let output = data
+        .state
+        .map_output("AstraOS-DRM", mode, Transform::Normal);
+    let mut tracker = OutputDamageTracker::from_output(&output);
+    let mut dock_glass = R::Glass::default();
+    let mut overlay_glass = R::Glass::default();
+    let mut cursor_cache = CursorCache::default();
+    let wallpaper = build_wallpaper_buffer(mode.size.to_logical(1));
+    let mut active = true;
+    let mut pending = false;
+    let mut announced = false;
+    data.launch_initial_client();
+    data.update_clients()?;
+
+    while data.state.running {
+        match session_change.take() {
+            Some(SessionChange::Pause) => {
+                device.pause();
+                active = false;
+            }
+            Some(SessionChange::Activate) => {
+                device.activate(false)?;
+                surface.reset_buffers();
+                active = true;
+                pending = false;
+                data.state.needs_redraw = true;
+            }
+            None => (),
+        }
+        if active && presented.replace(false) && surface.frame_submitted()?.is_some() {
+            pending = false;
+            data.state.send_frames(&output);
+            if !announced {
+                println!(
+                    "AstraOS Wayland ready (DRM): {}x{}",
+                    mode.size.w, mode.size.h
+                );
+                announced = true;
+            }
+        }
+        if active && !pending && std::mem::take(&mut data.state.needs_redraw) {
+            let point = data
+                .state
+                .seat
+                .get_pointer()
+                .expect("AstraOS pointer")
+                .current_location();
+            let scale = output.current_scale().fractional_scale();
+            let mut elements: Vec<OutputElement<R>> = cursor_cache.render_elements(
+                &mut renderer,
+                point,
+                scale,
+                &data.state.cursor_status,
+                data.state.grab_cursor,
+            );
+            if data.state.lock_active {
+                for (lock_out, lock_surface) in &data.state.lock_surfaces {
+                    if lock_out == &output {
+                        let scale = output.current_scale().fractional_scale();
+                        let lock_elems: Vec<WaylandSurfaceRenderElement<R>> =
+                            render_elements_from_surface_tree(
+                                &mut renderer,
+                                lock_surface.wl_surface(),
+                                (0, 0),
+                                scale,
+                                1.0,
+                                Kind::Unspecified,
+                            );
+                        elements.extend(lock_elems.into_iter().map(OutputElement::Lock));
+                    }
+                }
+            } else {
+                let space_elements =
+                    space_render_elements(&mut renderer, [&data.state.space], &output, 1.0)?;
+                elements.extend(space_elements.into_iter().map(OutputElement::Space));
+                data.state
+                    .insert_ssd_titlebars(&mut renderer, &output, &mut elements);
+                if let Ok(bg) = MemoryRenderBufferRenderElement::from_buffer(
+                    &mut renderer,
+                    Point::from((0.0, 0.0)),
+                    &wallpaper,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    elements.push(OutputElement::Memory(bg));
+                }
+                insert_backdrop(
+                    &mut renderer,
+                    &mut dock_glass,
+                    &output,
+                    &mut elements,
+                    data.state.dock_glass,
+                );
+                insert_overlay_backdrop(
+                    &mut renderer,
+                    &mut overlay_glass,
+                    &output,
+                    &mut elements,
+                    data.state.overlay_glass.as_ref(),
+                );
+            }
+            let (mut buffer, age) = surface.next_buffer()?;
+            let result = {
+                let mut framebuffer = renderer.bind(&mut buffer)?;
+                tracker.render_output(
+                    &mut renderer,
+                    &mut framebuffer,
+                    age.into(),
+                    &elements,
+                    BACKGROUND,
+                )?
+            };
+            if let Some(damage) = result.damage {
+                result.sync.wait()?;
+                surface.queue_buffer(None, Some(damage.clone()), ())?;
+                pending = true;
+            } else {
+                data.state.send_frames(&output);
+            }
+        }
+        data.update_clients()?;
+        if !data.state.running {
+            break;
+        }
+        let timeout = data.exit_with_client.then_some(Duration::from_millis(120));
+        event_loop.dispatch(timeout, data)?;
+    }
+    Ok(())
+}

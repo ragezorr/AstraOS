@@ -1,0 +1,28 @@
+[workspace]
+members = [
+    "crates/astra-compositor",
+    "crates/astra-files",
+    "crates/astra-greeter",
+    "crates/astra-i18n",
+    "crates/astra-info",
+    "crates/astra-install-core",
+    "crates/astra-install-worker",
+    "crates/astra-installer",
+    "crates/astra-settings",
+    "crates/astra-shell",
+    "crates/astra-terminal",
+    "crates/astra-ui",
+]
+resolver = "3"
+
+[workspace.package]
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.100.1"
+
+[profile.dev.package.astra-ui]
+opt-level = 2
+
+[profile.dev.package.fontdue]
+opt-level = 2
+

@@ -1,0 +1,1129 @@
+mod session;
+
+use std::{cell::RefCell, path::PathBuf, process::ExitCode};
+
+use alacritty_terminal::{
+    event::Event as PtyEvent,
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
+    term::{TermMode, cell::Flags},
+    vte::ansi::{Color as Ansi, CursorShape, NamedColor, Rgb},
+};
+use astra_i18n::Messages;
+use astra_ui::{
+    A11yTree, Action, App, Appearance, Canvas, Color, ControlState, CursorShape as PointerCursor,
+    Event, Face, KeyEvent, Keysym, MenuItem, MenuState, Modifiers, Pointer, Rect, ScrollState,
+    SpringValue, TabBarSpec, TabItem, Theme, ThemeMode, ToolbarItemSpec, UiIcon, WidgetId,
+    WindowControlsSpec, WindowOptions,
+    channel::{self, Sender},
+    draw_menu, draw_scrollbar, draw_tab_bar, draw_toolbar_group, draw_tooltip,
+    draw_window_controls, render_offscreen,
+};
+use session::{CELL_HEIGHT, CELL_WIDTH, Session, Size};
+
+const HEADER: i32 = 52;
+const TAB_BAR_H: i32 = 38;
+const GRID_X: i32 = 16;
+const GRID_Y: i32 = HEADER + 12;
+const WIDTH: i32 = 770;
+const HEIGHT: i32 = 470;
+
+const ID_MENU_BTN: WidgetId = WidgetId(2);
+const ID_CLOSE_BTN: WidgetId = WidgetId(3);
+const ID_MINIMIZE_BTN: WidgetId = WidgetId(4);
+const ID_MAXIMIZE_BTN: WidgetId = WidgetId(5);
+const ID_TAB_BAR: WidgetId = WidgetId(10);
+const ID_SCROLLBAR: WidgetId = WidgetId(11);
+const ID_MENU: WidgetId = WidgetId(20);
+const ID_TOOLTIP: WidgetId = WidgetId(21);
+
+const ACT_COPY: u32 = 1;
+const ACT_PASTE: u32 = 2;
+const ACT_NEW_TAB: u32 = 3;
+const ACT_CLOSE_TAB: u32 = 4;
+
+struct CliOptions {
+    directory: Option<PathBuf>,
+    snapshot: Option<PathBuf>,
+    theme_override: Option<ThemeMode>,
+    locale_override: Option<String>,
+    open_menu: bool,
+}
+
+fn parse_cli<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<CliOptions, String> {
+    let mut iter = args.into_iter();
+    let mut opts = CliOptions {
+        directory: None,
+        snapshot: None,
+        theme_override: None,
+        locale_override: None,
+        open_menu: false,
+    };
+    while let Some(arg) = iter.next() {
+        let Some(flag) = arg.to_str() else {
+            return Err("invalid UTF-8 flag".to_owned());
+        };
+        match flag {
+            "--working-directory" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "missing path after --working-directory".to_owned())?;
+                opts.directory = Some(PathBuf::from(path));
+            }
+            "--snapshot" => {
+                let path = iter
+                    .next()
+                    .ok_or_else(|| "missing path after --snapshot".to_owned())?;
+                opts.snapshot = Some(PathBuf::from(path));
+            }
+            "--theme" => {
+                let val = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| "missing --theme value".to_owned())?;
+                opts.theme_override = Some(match val.as_str() {
+                    "dark" => ThemeMode::Dark,
+                    "light" => ThemeMode::Light,
+                    other => return Err(format!("unsupported theme: {other}")),
+                });
+            }
+            "--locale" => {
+                let val = iter
+                    .next()
+                    .and_then(|v| v.into_string().ok())
+                    .ok_or_else(|| "missing --locale value".to_owned())?;
+                opts.locale_override = Some(val);
+            }
+            "--open-menu" => {
+                opts.open_menu = true;
+            }
+            other => {
+                return Err(format!(
+                    "Unknown argument {other}. Usage: astra-terminal [--working-directory PATH]"
+                ));
+            }
+        }
+    }
+    Ok(opts)
+}
+
+fn main() -> ExitCode {
+    let opts = match parse_cli(std::env::args_os().skip(1)) {
+        Ok(opts) => opts,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut appearance = Appearance::current();
+    if let Some(mode) = opts.theme_override {
+        appearance.mode = mode;
+    }
+    let labels = match opts.locale_override.as_deref() {
+        Some(loc) => Labels::for_locale(loc),
+        None => Labels::new(),
+    };
+
+    if let Some(path) = opts.snapshot {
+        let (sender, _receiver) = channel::channel();
+        let mut app = Terminal::new(sender, opts.directory, appearance, labels);
+        app.sample_lines = vec![
+            "astra@astraos:~$ uname -sr".to_owned(),
+            "Linux 6.18.2-arch1-1".to_owned(),
+            "astra@astraos:~$ ls ~/Документи".to_owned(),
+            "README.md   Нотатки.txt   Проєкт/".to_owned(),
+            "astra@astraos:~$ _".to_owned(),
+        ];
+        if opts.open_menu {
+            app.open_menu_at(Rect(WIDTH - 92, 8, 36, 36));
+            app.menu.set_anim_preview(1.0, 0.0);
+        }
+        let surface = match render_offscreen(WIDTH, HEIGHT, 1, |canvas| app.draw(canvas)) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("astra-terminal snapshot failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = surface.save_png(&path) {
+            eprintln!("astra-terminal: failed writing {}: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let (sender, receiver) = channel::channel();
+    let mut app = Terminal::new(sender, opts.directory, appearance, labels);
+    app.new_tab();
+    let title = app.labels.title.clone();
+    match astra_ui::run(
+        WindowOptions {
+            title: &title,
+            app_id: "org.astraos.Terminal",
+            size: (WIDTH, HEIGHT),
+            minimum: (420, 260),
+            fullscreen: false,
+        },
+        app,
+        receiver,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("astra-terminal: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct Labels {
+    title: String,
+    menu: String,
+    new_tab: String,
+    close: String,
+    copy: String,
+    paste: String,
+    error: String,
+}
+
+impl Labels {
+    fn new() -> Self {
+        Self::from_messages(&Messages::from_environment())
+    }
+
+    fn for_locale(locale: &str) -> Self {
+        Self::from_messages(&Messages::new(locale))
+    }
+
+    fn from_messages(messages: &Messages) -> Self {
+        Self {
+            title: messages.get("terminal-title"),
+            menu: messages.get("terminal-menu"),
+            new_tab: messages.get("new-tab"),
+            close: messages.get("close-tab"),
+            copy: messages.get("copy"),
+            paste: messages.get("paste"),
+            error: messages.get("launch-error"),
+        }
+    }
+}
+
+#[derive(Default, Clone)]
+struct LayoutHits {
+    new_btn: Option<Rect>,
+    menu_btn: Rect,
+    close_btn: Rect,
+    minimize_btn: Option<Rect>,
+    maximize_btn: Option<Rect>,
+    tab_rects: Vec<Rect>,
+    close_rects: Vec<Option<Rect>>,
+    menu_rows: Vec<Rect>,
+}
+
+struct Terminal {
+    tabs: Vec<Session>,
+    active: usize,
+    next_id: u64,
+    sender: Sender<(u64, PtyEvent)>,
+    directory: Option<PathBuf>,
+    size: (i32, i32),
+    appearance: Appearance,
+    theme: Theme,
+    labels: Labels,
+    error: Option<String>,
+    pointer: Option<(i32, i32)>,
+    pressed: bool,
+    selecting: bool,
+    focused: bool,
+    tab_lens_x: SpringValue,
+    tab_lens_ready: bool,
+    menu: MenuState,
+    hits: RefCell<LayoutHits>,
+    sample_lines: Vec<String>,
+}
+
+impl Terminal {
+    fn new(
+        sender: Sender<(u64, PtyEvent)>,
+        directory: Option<PathBuf>,
+        appearance: Appearance,
+        labels: Labels,
+    ) -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            next_id: 0,
+            sender,
+            directory,
+            size: (WIDTH, HEIGHT),
+            theme: Theme::for_mode(appearance.mode),
+            appearance,
+            labels,
+            error: None,
+            pointer: None,
+            pressed: false,
+            selecting: false,
+            focused: true,
+            tab_lens_x: SpringValue::snappy(0.0),
+            tab_lens_ready: false,
+            menu: MenuState::default(),
+            hits: RefCell::new(LayoutHits::default()),
+            sample_lines: Vec::new(),
+        }
+    }
+
+    fn set_active_tab(&mut self, idx: usize) {
+        self.active = idx;
+        if let Some(tr) = self.hits.borrow().tab_rects.get(idx).copied() {
+            if !self.tab_lens_ready || self.appearance.reduced_motion {
+                self.tab_lens_x.snap(tr.0 as f32);
+                self.tab_lens_ready = true;
+            } else {
+                self.tab_lens_x
+                    .set_target(tr.0 as f32, self.appearance.reduced_motion);
+            }
+        } else {
+            self.tab_lens_ready = false;
+        }
+    }
+
+    fn action_for_state(&self) -> Action {
+        if self.menu.is_animating() || self.tab_lens_x.is_active() {
+            Action::Animate
+        } else {
+            Action::Redraw
+        }
+    }
+
+    fn grid(&self) -> Size {
+        Size {
+            cols: ((self.size.0 - 2 * GRID_X) / CELL_WIDTH).max(2) as usize,
+            rows: ((self.size.1 - GRID_Y - 10) / CELL_HEIGHT).max(1) as usize,
+        }
+    }
+
+    fn new_tab(&mut self) {
+        match Session::open(
+            self.next_id,
+            self.grid(),
+            self.directory.as_deref(),
+            self.sender.clone(),
+        ) {
+            Ok(session) => {
+                self.next_id += 1;
+                self.active = self.tabs.len();
+                self.tabs.push(session);
+                self.error = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn close_tab(&mut self, index: usize) -> Action {
+        if index < self.tabs.len() {
+            self.tabs.remove(index);
+            if index < self.active {
+                self.active -= 1;
+            }
+            self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        }
+        if self.tabs.is_empty() {
+            Action::Close
+        } else {
+            Action::Redraw
+        }
+    }
+
+    fn copy(&self) -> Action {
+        self.tabs
+            .get(self.active)
+            .and_then(|tab| tab.terminal.lock().selection_to_string())
+            .map_or(Action::Ignore, Action::Copy)
+    }
+
+    fn has_selection(&self) -> bool {
+        self.tabs
+            .get(self.active)
+            .is_some_and(|tab| tab.terminal.lock().selection_to_string().is_some())
+    }
+
+    fn open_menu_at(&mut self, anchor: Rect) {
+        let items = vec![
+            MenuItem {
+                id: ACT_COPY,
+                label: self.labels.copy.clone(),
+                shortcut: Some("Ctrl+Shift+C".to_owned()),
+                icon: None,
+                checked: false,
+                disabled: !self.has_selection() && self.sample_lines.is_empty(),
+                separator_before: false,
+            },
+            MenuItem {
+                id: ACT_PASTE,
+                label: self.labels.paste.clone(),
+                shortcut: Some("Ctrl+Shift+V".to_owned()),
+                icon: None,
+                checked: false,
+                disabled: false,
+                separator_before: false,
+            },
+            MenuItem {
+                id: ACT_NEW_TAB,
+                label: self.labels.new_tab.clone(),
+                shortcut: Some("Ctrl+Shift+T".to_owned()),
+                icon: None,
+                checked: false,
+                disabled: false,
+                separator_before: true,
+            },
+            MenuItem {
+                id: ACT_CLOSE_TAB,
+                label: self.labels.close.clone(),
+                shortcut: Some("Ctrl+Shift+W".to_owned()),
+                icon: None,
+                checked: false,
+                disabled: false,
+                separator_before: false,
+            },
+        ];
+        self.menu.open_at(anchor, items);
+    }
+
+    fn execute_menu_id(&mut self, id: u32) -> Action {
+        self.menu.close();
+        match id {
+            ACT_COPY => self.copy(),
+            ACT_PASTE => Action::Paste,
+            ACT_NEW_TAB => {
+                self.new_tab();
+                Action::Redraw
+            }
+            ACT_CLOSE_TAB => self.close_tab(self.active),
+            _ => Action::Redraw,
+        }
+    }
+
+    fn handle_key(&mut self, event: KeyEvent, mods: Modifiers) -> Action {
+        let key = event.keysym;
+        if (key == Keysym::F10 && mods.shift) || key == Keysym::Menu {
+            if self.menu.is_visible() {
+                self.menu.close();
+                return Action::Redraw;
+            }
+            let anchor = self.hits.borrow().menu_btn;
+            self.open_menu_at(if anchor.2 > 0 {
+                anchor
+            } else {
+                Rect(self.size.0 - 92, 8, 36, 36)
+            });
+            return Action::Redraw;
+        }
+        if self.menu.is_visible() {
+            return match key {
+                Keysym::Escape => {
+                    self.menu.close();
+                    Action::Redraw
+                }
+                Keysym::Up | Keysym::ISO_Left_Tab => {
+                    self.menu.move_up();
+                    Action::Redraw
+                }
+                Keysym::Down | Keysym::Tab => {
+                    if mods.shift && key == Keysym::Tab {
+                        self.menu.move_up();
+                    } else {
+                        self.menu.move_down();
+                    }
+                    Action::Redraw
+                }
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                    if let Some(item) = self.menu.selected_item() {
+                        let id = item.id;
+                        self.execute_menu_id(id)
+                    } else {
+                        self.menu.close();
+                        Action::Redraw
+                    }
+                }
+                _ => Action::Ignore,
+            };
+        }
+
+        if mods.ctrl && mods.shift {
+            match key {
+                Keysym::T | Keysym::t => {
+                    self.new_tab();
+                    return Action::Redraw;
+                }
+                Keysym::W | Keysym::w => return self.close_tab(self.active),
+                Keysym::C | Keysym::c => return self.copy(),
+                Keysym::V | Keysym::v => return Action::Paste,
+                _ => (),
+            }
+        }
+        if mods.ctrl && !self.tabs.is_empty() {
+            match key {
+                Keysym::Page_Up => {
+                    let next = (self.active + self.tabs.len() - 1) % self.tabs.len();
+                    self.set_active_tab(next);
+                    return self.action_for_state();
+                }
+                Keysym::Page_Down => {
+                    let next = (self.active + 1) % self.tabs.len();
+                    self.set_active_tab(next);
+                    return self.action_for_state();
+                }
+                _ => (),
+            }
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            let mut terminal = tab.terminal.lock();
+            if mods.shift && matches!(key, Keysym::Page_Up | Keysym::Page_Down) {
+                terminal.scroll_display(if key == Keysym::Page_Up {
+                    Scroll::PageUp
+                } else {
+                    Scroll::PageDown
+                });
+                return Action::Redraw;
+            }
+            let application_cursor = terminal.mode().contains(TermMode::APP_CURSOR);
+            if let Some(bytes) = keyboard_bytes(event, mods, application_cursor) {
+                terminal.scroll_display(Scroll::Bottom);
+                drop(terminal);
+                tab.input(bytes);
+            }
+        }
+        Action::Ignore
+    }
+
+    fn point(&self, x: i32, y: i32, offset: usize) -> Point {
+        let grid = self.grid();
+        Point::new(
+            Line(((y - GRID_Y) / CELL_HEIGHT).clamp(0, grid.rows as i32 - 1) - offset as i32),
+            Column(((x - GRID_X) / CELL_WIDTH).clamp(0, grid.cols as i32 - 1) as usize),
+        )
+    }
+
+    fn handle_pointer(&mut self, pointer: Pointer, x: i32, y: i32) -> Action {
+        self.pointer = (!matches!(pointer, Pointer::Leave)).then_some((x, y));
+        let hits = self.hits.borrow().clone();
+        match pointer {
+            Pointer::SecondaryPress => {
+                self.open_menu_at(Rect(x, y, 1, 1));
+                return Action::Redraw;
+            }
+            Pointer::SecondaryRelease => return Action::Ignore,
+            Pointer::Press => {
+                self.pressed = true;
+                self.selecting = false;
+                if self.menu.open {
+                    if let Some(idx) = hits.menu_rows.iter().position(|r| r.contains(x, y))
+                        && let Some(item) = self.menu.items.get(idx)
+                        && !item.disabled
+                    {
+                        let id = item.id;
+                        self.pressed = false;
+                        return self.execute_menu_id(id);
+                    }
+                    self.menu.close();
+                    self.pressed = false;
+                    return Action::Redraw;
+                }
+                if y < HEADER {
+                    let over_interactive = hits.close_btn.contains(x, y)
+                        || hits.minimize_btn.is_some_and(|r| r.contains(x, y))
+                        || hits.maximize_btn.is_some_and(|r| r.contains(x, y))
+                        || hits.menu_btn.contains(x, y)
+                        || hits.new_btn.is_some_and(|r| r.contains(x, y))
+                        || hits.tab_rects.iter().any(|r| r.contains(x, y))
+                        || hits
+                            .close_rects
+                            .iter()
+                            .any(|cr| cr.is_some_and(|r| r.contains(x, y)));
+                    if !over_interactive {
+                        self.pressed = false;
+                        return Action::Move;
+                    }
+                } else if y >= GRID_Y
+                    && let Some(tab) = self.tabs.get(self.active)
+                {
+                    let mut terminal = tab.terminal.lock();
+                    let point = self.point(x, y, terminal.renderable_content().display_offset);
+                    terminal.selection =
+                        Some(Selection::new(SelectionType::Simple, point, Side::Left));
+                    self.selecting = true;
+                }
+            }
+            Pointer::Release if std::mem::take(&mut self.pressed) => {
+                if std::mem::take(&mut self.selecting) {
+                    return Action::Redraw;
+                }
+                if hits.close_btn.contains(x, y) {
+                    return Action::Close;
+                }
+                if hits.minimize_btn.is_some_and(|r| r.contains(x, y)) {
+                    return Action::Minimize;
+                }
+                if hits.maximize_btn.is_some_and(|r| r.contains(x, y)) {
+                    return Action::ToggleMaximize;
+                }
+                if hits.new_btn.is_some_and(|r| r.contains(x, y)) {
+                    self.new_tab();
+                    self.tab_lens_ready = false;
+                    return Action::Redraw;
+                }
+                if hits.menu_btn.contains(x, y) {
+                    self.open_menu_at(hits.menu_btn);
+                    return Action::Redraw;
+                }
+                for (idx, cr) in hits.close_rects.iter().enumerate() {
+                    if cr.is_some_and(|r| r.contains(x, y)) {
+                        self.tab_lens_ready = false;
+                        return self.close_tab(idx);
+                    }
+                }
+                for (idx, tr) in hits.tab_rects.iter().enumerate() {
+                    if tr.contains(x, y) {
+                        self.set_active_tab(idx);
+                        return self.action_for_state();
+                    }
+                }
+            }
+            Pointer::Move => {
+                if self.menu.is_visible() {
+                    self.menu.pointer = Some((x, y));
+                    let hit = hits.menu_rows.iter().position(|r| r.contains(x, y));
+                    self.menu.set_highlighted(hit, true);
+                    return Action::Redraw;
+                }
+                if self.selecting
+                    && let Some(tab) = self.tabs.get(self.active)
+                {
+                    let mut terminal = tab.terminal.lock();
+                    let point = self.point(x, y, terminal.renderable_content().display_offset);
+                    if let Some(selection) = &mut terminal.selection {
+                        selection.update(point, Side::Right);
+                    }
+                }
+            }
+            Pointer::Leave => {
+                if self.menu.is_visible() {
+                    self.menu.pointer = None;
+                    self.menu
+                        .set_highlighted(None, self.appearance.reduced_motion);
+                }
+            }
+            Pointer::Scroll(amount) => {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    tab.terminal
+                        .lock()
+                        .scroll_display(Scroll::Delta((-amount / 7.0).round() as i32));
+                }
+            }
+            _ => (),
+        }
+        Action::Redraw
+    }
+
+    fn backend_message(&mut self, id: u64, event: PtyEvent) -> Action {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return Action::Ignore;
+        };
+        let tab = &mut self.tabs[index];
+        match event {
+            PtyEvent::ChildExit(_) | PtyEvent::Exit => return self.close_tab(index),
+            PtyEvent::Wakeup => tab.acknowledge_wake(),
+            PtyEvent::Title(title) => {
+                tab.title = Some(title.chars().filter(|c| !c.is_control()).take(80).collect())
+            }
+            PtyEvent::ResetTitle => tab.title = None,
+            PtyEvent::PtyWrite(text) => {
+                tab.input(text.into_bytes());
+                return Action::Ignore;
+            }
+            PtyEvent::ColorRequest(index, encode) => {
+                let color = if index == NamedColor::Background as usize {
+                    self.theme.background
+                } else {
+                    self.theme.text
+                };
+                tab.input(
+                    encode(Rgb {
+                        r: color.0,
+                        g: color.1,
+                        b: color.2,
+                    })
+                    .into_bytes(),
+                );
+                return Action::Ignore;
+            }
+            _ => return Action::Ignore,
+        }
+        if index == self.active {
+            Action::Redraw
+        } else {
+            Action::Ignore
+        }
+    }
+
+    fn render_terminal(&self, canvas: &mut Canvas<'_>, tab: &Session) {
+        let terminal = tab.terminal.lock();
+        let content = terminal.renderable_content();
+        for cell in content.display_iter {
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let x = GRID_X + cell.point.column.0 as i32 * CELL_WIDTH;
+            let y = GRID_Y + (cell.point.line.0 + content.display_offset as i32) * CELL_HEIGHT;
+            let wide = if cell.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            let rect = Rect(x, y, CELL_WIDTH * wide, CELL_HEIGHT);
+            let mut fg = ansi(cell.fg, self.theme, content.colors);
+            let mut bg = ansi(cell.bg, self.theme, content.colors);
+            if cell.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if content
+                .selection
+                .is_some_and(|selection| selection.contains(cell.point))
+            {
+                fg = self.theme.on_accent;
+                bg = self.theme.accent;
+            }
+            if self.focused
+                && cell.point == content.cursor.point
+                && content.cursor.shape != CursorShape::Hidden
+            {
+                match content.cursor.shape {
+                    CursorShape::Block => {
+                        fg = self.theme.on_accent;
+                        bg = self.theme.accent;
+                    }
+                    CursorShape::Beam => canvas.fill(Rect(x, y, 2, CELL_HEIGHT), self.theme.accent),
+                    CursorShape::Underline => canvas.fill(
+                        Rect(x, y + CELL_HEIGHT - 2, CELL_WIDTH, 2),
+                        self.theme.accent,
+                    ),
+                    _ => (),
+                }
+            }
+            if bg != self.theme.background {
+                canvas.fill(rect, bg);
+            }
+            if cell.c != ' ' && !cell.flags.contains(Flags::HIDDEN) {
+                let mut glyph = [0; 4];
+                canvas.text(rect, cell.c.encode_utf8(&mut glyph), Face::Mono, 15, fg);
+                for character in cell.zerowidth().unwrap_or_default() {
+                    canvas.text(rect, character.encode_utf8(&mut glyph), Face::Mono, 15, fg);
+                }
+            }
+            if cell.flags.contains(Flags::UNDERLINE) {
+                canvas.fill(Rect(x, y + 16, CELL_WIDTH * wide, 1), fg);
+            }
+        }
+    }
+}
+
+impl App for Terminal {
+    type Message = (u64, PtyEvent);
+
+    fn event(&mut self, event: Event<Self::Message>) -> Action {
+        match event {
+            Event::Resize(width, height) => {
+                self.size = (width, height);
+                for tab in &self.tabs {
+                    tab.resize(self.grid());
+                }
+                Action::Redraw
+            }
+            Event::Focus(focused) => {
+                self.focused = focused;
+                Action::Redraw
+            }
+            Event::Pointer(pointer, x, y) => self.handle_pointer(pointer, x, y),
+            Event::Key(key, mods) => self.handle_key(key, mods),
+            Event::Paste(text) => {
+                if let Some(tab) = self.tabs.get(self.active) {
+                    tab.paste(text);
+                }
+                Action::Redraw
+            }
+            Event::AppearanceChanged(appearance) => {
+                self.appearance = appearance;
+                self.theme = Theme::for_mode(appearance.mode);
+                Action::Redraw
+            }
+            Event::Message((id, event)) => self.backend_message(id, event),
+            Event::Tick(dt) => {
+                let menu_anim = self.menu.tick(dt, self.appearance.reduced_motion);
+                let lens_anim = if self.appearance.reduced_motion {
+                    false
+                } else {
+                    self.tab_lens_x.advance(dt)
+                };
+                if menu_anim || lens_anim {
+                    Action::Animate
+                } else {
+                    Action::Redraw
+                }
+            }
+        }
+    }
+
+    fn cursor(&self) -> PointerCursor {
+        if !self.menu.open && self.pointer.is_some_and(|(_, y)| y >= HEADER) {
+            PointerCursor::Text
+        } else {
+            PointerCursor::Default
+        }
+    }
+
+    fn draw(&self, canvas: &mut Canvas<'_>) {
+        let (width, height) = self.size;
+        let theme = self.theme;
+        let appearance = self.appearance;
+        canvas.window_chrome(width, height, HEADER, None, theme, appearance);
+
+        let mut a11y = A11yTree::default();
+        let prev_hits = self.hits.borrow().clone();
+        let hovered = |rect: Rect| self.pointer.is_some_and(|(x, y)| rect.contains(x, y));
+
+        let wc = draw_window_controls(
+            canvas,
+            &mut a11y,
+            (14, 19),
+            &WindowControlsSpec {
+                close_id: ID_CLOSE_BTN,
+                close_label: &self.labels.close,
+                minimize_id: Some(ID_MINIMIZE_BTN),
+                minimize_label: "Minimize",
+                maximize_id: Some(ID_MAXIMIZE_BTN),
+                maximize_label: "Zoom",
+                window_focused: self.focused,
+                pointer: self.pointer,
+                pressed: self.pressed,
+            },
+            theme,
+            appearance,
+        );
+
+        let right_origin_x = (width - 48).max(200);
+        let (_right_group, right_items) = draw_toolbar_group(
+            canvas,
+            &mut a11y,
+            (right_origin_x, 8),
+            &[ToolbarItemSpec {
+                id: ID_MENU_BTN,
+                label: &self.labels.menu,
+                show_label: false,
+                icon: Some(UiIcon::More),
+                active: self.menu.is_visible(),
+                state: ControlState {
+                    hovered: hovered(prev_hits.menu_btn),
+                    ..Default::default()
+                },
+            }],
+            theme,
+            appearance,
+            self.pointer,
+        );
+
+        let tab_labels: Vec<String> = if self.tabs.is_empty() && !self.sample_lines.is_empty() {
+            vec![self.labels.title.clone(), "~/Документи".to_owned()]
+        } else {
+            self.tabs
+                .iter()
+                .map(|t| t.title.clone().unwrap_or_else(|| self.labels.title.clone()))
+                .collect()
+        };
+        let tab_items: Vec<TabItem<'_>> = tab_labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| TabItem {
+                id: WidgetId(100 + i as u64),
+                label: label.as_str(),
+                closable: true,
+            })
+            .collect();
+
+        let hovered_tab = prev_hits.tab_rects.iter().position(|r| hovered(*r));
+        let hovered_close = prev_hits
+            .close_rects
+            .iter()
+            .position(|r| r.is_some_and(hovered));
+        let add_hovered = prev_hits.new_btn.is_some_and(hovered);
+
+        let tab_bar_x = wc.group_rect.0 + wc.group_rect.2 + 10;
+        let tab_bar_w = (right_origin_x - tab_bar_x - 10).max(140);
+        let tab_layout = draw_tab_bar(
+            canvas,
+            &mut a11y,
+            Rect(tab_bar_x, 7, tab_bar_w, TAB_BAR_H),
+            &TabBarSpec {
+                id: ID_TAB_BAR,
+                tabs: &tab_items,
+                active: self.active.min(tab_items.len().saturating_sub(1)),
+                hovered_tab,
+                hovered_close,
+                focused: false,
+                show_add: true,
+                add_hovered,
+                lens_x: self.tab_lens_ready.then_some(self.tab_lens_x.value()),
+            },
+            theme,
+            appearance,
+        );
+
+        if let Some(error) = &self.error {
+            canvas.text(
+                Rect(GRID_X, GRID_Y, width - 2 * GRID_X, 22),
+                &format!("{}: {error}", self.labels.error),
+                Face::Interface,
+                14,
+                theme.danger,
+            );
+        } else if let Some(tab) = self.tabs.get(self.active) {
+            self.render_terminal(canvas, tab);
+            let term = tab.terminal.lock();
+            let history = term.grid().history_size() as i32;
+            let screen = term.grid().screen_lines() as i32;
+            let display_offset = term.grid().display_offset() as i32;
+            drop(term);
+            if history > 0 {
+                let viewport = Rect(0, HEADER + 4, width - 2, (height - HEADER - 8).max(20));
+                let scroll = ScrollState {
+                    offset: (history - display_offset).max(0) * CELL_HEIGHT,
+                    content_size: (history + screen) * CELL_HEIGHT,
+                    viewport_size: screen * CELL_HEIGHT,
+                };
+                draw_scrollbar(canvas, &mut a11y, ID_SCROLLBAR, viewport, scroll, theme);
+            }
+        } else if !self.sample_lines.is_empty() {
+            for (idx, line) in self.sample_lines.iter().enumerate() {
+                canvas.text(
+                    Rect(
+                        GRID_X,
+                        GRID_Y + idx as i32 * CELL_HEIGHT,
+                        width - 2 * GRID_X,
+                        CELL_HEIGHT,
+                    ),
+                    line,
+                    Face::Mono,
+                    15,
+                    theme.text,
+                );
+            }
+        }
+
+        let menu_rows = if self.menu.is_visible() {
+            draw_menu(canvas, &mut a11y, ID_MENU, &self.menu, theme, appearance)
+                .map(|(_, rows)| rows)
+                .unwrap_or_default()
+        } else {
+            if let Some(add_r) = tab_layout.add_rect
+                && hovered(add_r)
+            {
+                draw_tooltip(
+                    canvas,
+                    &mut a11y,
+                    ID_TOOLTIP,
+                    add_r,
+                    &self.labels.new_tab,
+                    Some("Ctrl+Shift+T"),
+                    theme,
+                    appearance,
+                );
+            } else if let Some(idx) = hovered_close
+                && let Some(cr) = tab_layout.close_rects.get(idx).and_then(|r| *r)
+            {
+                draw_tooltip(
+                    canvas,
+                    &mut a11y,
+                    ID_TOOLTIP,
+                    cr,
+                    &self.labels.close,
+                    Some("Ctrl+Shift+W"),
+                    theme,
+                    appearance,
+                );
+            }
+            Vec::new()
+        };
+
+        *self.hits.borrow_mut() = LayoutHits {
+            new_btn: tab_layout.add_rect,
+            menu_btn: right_items[0].1,
+            close_btn: wc.close_rect,
+            minimize_btn: wc.minimize_rect,
+            maximize_btn: wc.maximize_rect,
+            tab_rects: tab_layout.tab_rects,
+            close_rects: tab_layout.close_rects,
+            menu_rows,
+        };
+    }
+}
+
+fn keyboard_bytes(event: KeyEvent, mods: Modifiers, application_cursor: bool) -> Option<Vec<u8>> {
+    let key = event.keysym;
+    let direction = match key {
+        Keysym::Up => Some("A"),
+        Keysym::Down => Some("B"),
+        Keysym::Right => Some("C"),
+        Keysym::Left => Some("D"),
+        Keysym::Home => Some("H"),
+        Keysym::End => Some("F"),
+        _ => None,
+    };
+    if let Some(direction) = direction {
+        let modifier = u8::from(mods.shift) + 2 * u8::from(mods.alt) + 4 * u8::from(mods.ctrl);
+        if modifier != 0 {
+            return Some(format!("\x1b[1;{}{direction}", modifier + 1).into_bytes());
+        }
+        return Some(
+            format!(
+                "\x1b{}{direction}",
+                if application_cursor { 'O' } else { '[' }
+            )
+            .into_bytes(),
+        );
+    }
+    let sequence = match key {
+        Keysym::Return | Keysym::KP_Enter => "\r",
+        Keysym::BackSpace => "\x7f",
+        Keysym::Escape => "\x1b",
+        Keysym::Tab if mods.shift => "\x1b[Z",
+        Keysym::Tab => "\t",
+        Keysym::Delete => "\x1b[3~",
+        Keysym::Insert => "\x1b[2~",
+        Keysym::Page_Up => "\x1b[5~",
+        Keysym::Page_Down => "\x1b[6~",
+        Keysym::F1 => "\x1bOP",
+        Keysym::F2 => "\x1bOQ",
+        Keysym::F3 => "\x1bOR",
+        Keysym::F4 => "\x1bOS",
+        Keysym::F5 => "\x1b[15~",
+        Keysym::F6 => "\x1b[17~",
+        Keysym::F7 => "\x1b[18~",
+        Keysym::F8 => "\x1b[19~",
+        Keysym::F9 => "\x1b[20~",
+        Keysym::F10 => "\x1b[21~",
+        Keysym::F11 => "\x1b[23~",
+        Keysym::F12 => "\x1b[24~",
+        _ => "",
+    };
+    let mut bytes = if !sequence.is_empty() {
+        sequence.as_bytes().to_vec()
+    } else if mods.ctrl
+        && let Some(character) = key.key_char().filter(char::is_ascii)
+    {
+        let code = character.to_ascii_uppercase() as u8;
+        if (b'@'..=b'_').contains(&code) {
+            vec![code & 31]
+        } else {
+            return None;
+        }
+    } else {
+        event.utf8?.into_bytes()
+    };
+    if mods.alt {
+        bytes.insert(0, 0x1b);
+    }
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn ansi(color: Ansi, theme: Theme, palette: &alacritty_terminal::term::color::Colors) -> Color {
+    const BASE: [Color; 16] = [
+        Color(22, 28, 40),
+        Color(190, 37, 61),
+        Color(33, 121, 69),
+        Color(161, 105, 23),
+        Color(39, 88, 166),
+        Color(149, 68, 153),
+        Color(28, 115, 125),
+        Color(205, 215, 231),
+        Color(100, 115, 141),
+        Color(249, 102, 122),
+        Color(81, 193, 123),
+        Color(231, 175, 73),
+        Color(111, 155, 242),
+        Color(224, 137, 228),
+        Color(84, 192, 201),
+        Color(247, 249, 254),
+    ];
+    let rgb = |Rgb { r, g, b }| Color(r, g, b);
+    let index = match color {
+        Ansi::Spec(value) => return rgb(value),
+        Ansi::Named(name) => name as usize,
+        Ansi::Indexed(index) => usize::from(index),
+    };
+    if let Some(color) = palette[index] {
+        return rgb(color);
+    }
+    match index {
+        0..=15 => BASE[index],
+        16..=231 => {
+            let i = index - 16;
+            let channel = |step| if step == 0 { 0 } else { 55 + 40 * step as u8 };
+            Color(channel(i / 36), channel(i / 6 % 6), channel(i % 6))
+        }
+        232..=255 => {
+            let gray = 8 + (index - 232) as u8 * 10;
+            Color(gray, gray, gray)
+        }
+        _ if index == NamedColor::Background as usize => theme.background,
+        _ => theme.text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn parses_working_directory_with_spaces_and_cyrillic() {
+        let opts = parse_cli([
+            OsString::from("--working-directory"),
+            OsString::from("/tmp/Моя папка Київ"),
+        ])
+        .unwrap();
+        assert_eq!(opts.directory, Some(PathBuf::from("/tmp/Моя папка Київ")));
+    }
+
+    #[test]
+    fn renders_terminal_offscreen_in_three_locales_and_both_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for locale in ["en", "uk", "ru"] {
+                let (sender, _rx) = channel::channel();
+                let mut app = Terminal::new(
+                    sender,
+                    Some(PathBuf::from("/home/user/Документи")),
+                    Appearance {
+                        mode,
+                        reduced_motion: false,
+                        reduced_transparency: false,
+                        glass_intensity: 50,
+                        colored_window_controls: false,
+                    },
+                    Labels::for_locale(locale),
+                );
+                app.sample_lines = vec!["astra@astraos:~$ echo Київ".to_owned()];
+                app.open_menu_at(Rect(WIDTH - 92, 8, 36, 36));
+                app.menu.set_anim_preview(1.0, 0.0);
+                let surface = render_offscreen(WIDTH, HEIGHT, 1, |c| app.draw(c)).unwrap();
+                assert_eq!(surface.width, WIDTH);
+                // Terminal chrome (header and body) must remain completely opaque.
+                let header_px = (26 * WIDTH + 200) as usize * 4;
+                let body_px = (240 * WIDTH + 420) as usize * 4;
+                assert_eq!(surface.pixels[header_px + 3], 255);
+                assert_eq!(surface.pixels[body_px + 3], 255);
+            }
+        }
+    }
+}

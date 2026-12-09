@@ -1,0 +1,34 @@
+[Unit]
+Description=AstraOS graphical live session
+ConditionKernelCommandLine=archisobasedir=astraos
+Requires=astra-live-setup.service
+Wants=seatd.service
+After=astra-live-setup.service seatd.service systemd-user-sessions.service plymouth-quit-wait.service
+Conflicts=getty@tty1.service
+
+[Service]
+User=astra
+WorkingDirectory=/home/astra
+RuntimeDirectory=astraos-session
+RuntimeDirectoryMode=0700
+Environment=XDG_RUNTIME_DIR=/run/astraos-session
+Environment=WAYLAND_DISPLAY=wayland-astraos
+Environment=XDG_CURRENT_DESKTOP=AstraOS
+Environment=LIBSEAT_BACKEND=seatd
+Environment=XCURSOR_THEME=AstraOS
+Environment=XCURSOR_SIZE=24
+Environment=OZONE_PLATFORM=wayland
+Environment=ELECTRON_OZONE_PLATFORM_HINT=auto
+Environment=MOZ_ENABLE_WAYLAND=1
+Environment=GDK_BACKEND=wayland
+Environment=QT_QPA_PLATFORM=wayland
+Environment=SDL_VIDEODRIVER=wayland
+StandardInput=tty
+StandardOutput=journal+console
+StandardError=journal+console
+TTYPath=/dev/tty1
+TTYReset=yes
+ExecStart=/usr/bin/dbus-run-session -- /usr/bin/astra-compositor --drm --autostart /usr/bin/astra-shell --exec /usr/bin/astra-installer
+
+[Install]
+WantedBy=multi-user.target

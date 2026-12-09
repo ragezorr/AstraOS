@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Rust & Checks
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Arch build dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            rustup pkgconf libinput libxkbcommon mesa pixman seatd wayland
+
+      - name: Cache Cargo registry and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-ci-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            cargo-ci-
+
+      - name: Verify pinned Rust toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: Check shell scripts and version sync
+        run: |
+          bash -n image/build.sh packages/build-repo.sh scripts/bump-version.sh packages/astra-yay/build-local-repo.sh
+          ./scripts/bump-version.sh --check
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+  packages:
+    name: Build pacman packages
+    needs: test
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Arch packaging dependencies
+        run: |
+          pacman -Syu --noconfirm --needed \
+            rustup pkgconf libinput libxkbcommon mesa pixman seatd wayland
+
+      - name: Cache Cargo registry and release target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            out/rust
+          key: cargo-pkg-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          restore-keys: |
+            cargo-pkg-
+
+      - name: Build split pacman repository
+        run: ./packages/build-repo.sh --repo-name astraos out/repo
+
+      - name: Verify package database contents
+        run: |
+          mapfile -t pkgs < <(bsdtar -xOf out/repo/astraos.db.tar.gz '*/desc' | awk '/^%NAME%$/ { getline; print }' | sort)
+          printf 'Packages in astraos.db:\n'
+          printf '  - %s\n' "${pkgs[@]}"
+          for required in \
+            astra-info astra-compositor astra-shell astra-greeter \
+            astra-files astra-terminal astra-settings astra-installer \
+            astra-desktop astra-cursor-theme astra-plymouth-theme; do
+            printf '%s\n' "${pkgs[@]}" | grep -qx "$required" || {
+              printf 'Missing expected package: %s\n' "$required" >&2
+              exit 1
+            }
+          done
+
+      - name: Upload pacman repository artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: astraos-pacman-repo-x86_64
+          path: out/repo
+          retention-days: 14

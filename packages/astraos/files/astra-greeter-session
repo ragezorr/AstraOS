@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+export XDG_CURRENT_DESKTOP=AstraOS
+export XDG_SESSION_TYPE=wayland
+export LIBSEAT_BACKEND=seatd
+export XCURSOR_THEME=AstraOS
+export XCURSOR_SIZE=24
+
+if [ -r /etc/locale.conf ]; then
+    set -a
+    . /etc/locale.conf
+    set +a
+fi
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    XDG_RUNTIME_DIR="/tmp/astra-greeter-runtime-$(id -u)"
+    export XDG_RUNTIME_DIR
+    mkdir -p "$XDG_RUNTIME_DIR"
+    chmod 0700 "$XDG_RUNTIME_DIR"
+fi
+
+exec /usr/bin/astra-compositor --drm --exit-with-client --exec /usr/bin/astra-greeter

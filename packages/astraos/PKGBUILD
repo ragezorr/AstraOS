@@ -1,0 +1,226 @@
+# Maintainer: AstraOS
+pkgbase=astraos
+pkgname=(
+    astra-info
+    astra-compositor
+    astra-shell
+    astra-greeter
+    astra-files
+    astra-terminal
+    astra-settings
+    astra-installer
+    astra-desktop
+)
+pkgver=0.6.0
+pkgrel=1
+pkgdesc='AstraOS Rust desktop environment and system components'
+arch=('x86_64')
+url='https://github.com/ragezorr/AstraOS'
+license=('GPL-3.0-or-later')
+makedepends=(
+    'cargo'
+    'libinput'
+    'libxkbcommon'
+    'mesa'
+    'pixman'
+    'pkgconf'
+    'rust'
+    'seatd'
+    'wayland'
+)
+options=(!debug)
+
+_workspace_root() {
+    printf '%s\n' "${ASTRA_SOURCE_DIR:-$startdir/../..}"
+}
+
+_binary_dir() {
+    if [[ -n "${ASTRA_BINARY_DIR:-}" ]]; then
+        printf '%s\n' "$ASTRA_BINARY_DIR"
+    else
+        printf '%s/release\n' "${CARGO_TARGET_DIR:-$srcdir/target}"
+    fi
+}
+
+build() {
+    if [[ -n "${ASTRA_BINARY_DIR:-}" ]]; then
+        return 0
+    fi
+    local _root
+    _root=$(_workspace_root)
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+    cargo build --manifest-path "$_root/Cargo.toml" --locked --release --workspace
+}
+
+package_astra-info() {
+    pkgdesc='AstraOS version and boot diagnostics utility'
+    depends=('gcc-libs' 'glibc')
+    local _bin
+    _bin=$(_binary_dir)
+
+    install -Dm755 "$_bin/astra-info" "$pkgdir/usr/bin/astra-info"
+}
+
+package_astra-compositor() {
+    pkgdesc='AstraOS Wayland compositor'
+    license=('GPL-3.0-or-later' 'MIT')
+    depends=(
+        'gcc-libs'
+        'glibc'
+        'libinput'
+        'libxkbcommon'
+        'mesa'
+        'pixman'
+        'seatd'
+        'wayland'
+    )
+    local _bin _root
+    _bin=$(_binary_dir)
+    _root=$(_workspace_root)
+
+    install -Dm755 "$_bin/astra-compositor" "$pkgdir/usr/bin/astra-compositor"
+    install -Dm644 "$_root/crates/astra-compositor/LICENSE.smallvil" \
+        "$pkgdir/usr/share/licenses/astra-compositor/LICENSE.smallvil"
+}
+
+package_astra-shell() {
+    pkgdesc='AstraOS desktop panel, Dock, launcher, control and notification centers'
+    depends=(
+        'astra-compositor'
+        'gcc-libs'
+        'glibc'
+        'inter-font'
+        'libxkbcommon'
+        'networkmanager'
+        'pipewire-audio'
+        'polkit'
+        'wayland'
+        'wireplumber'
+        'xdg-utils'
+    )
+    backup=('etc/astraos/appearance.toml')
+    local _bin
+    _bin=$(_binary_dir)
+
+    install -Dm755 "$_bin/astra-shell" "$pkgdir/usr/bin/astra-shell"
+    install -Dm755 "$startdir/files/astra-session" "$pkgdir/usr/bin/astra-session"
+    install -Dm644 "$startdir/files/appearance.toml" "$pkgdir/etc/astraos/appearance.toml"
+    install -Dm644 "$startdir/files/50-astraos-network.rules" \
+        "$pkgdir/usr/share/polkit-1/rules.d/50-astraos-network.rules"
+    install -Dm644 "$startdir/files/50-astraos-power.rules" \
+        "$pkgdir/usr/share/polkit-1/rules.d/50-astraos-power.rules"
+}
+
+package_astra-greeter() {
+    pkgdesc='AstraOS graphical login greeter for greetd'
+    depends=(
+        'astra-compositor'
+        'gcc-libs'
+        'glibc'
+        'greetd'
+        'inter-font'
+        'libxkbcommon'
+        'seatd'
+        'wayland'
+    )
+    local _bin
+    _bin=$(_binary_dir)
+
+    install -Dm755 "$_bin/astra-greeter" "$pkgdir/usr/bin/astra-greeter"
+    install -Dm755 "$startdir/files/astra-greeter-session" "$pkgdir/usr/bin/astra-greeter-session"
+}
+
+package_astra-files() {
+    pkgdesc='AstraOS file manager'
+    depends=(
+        'gcc-libs'
+        'glibc'
+        'inter-font'
+        'libxkbcommon'
+        'wayland'
+        'xdg-utils'
+    )
+    local _bin
+    _bin=$(_binary_dir)
+
+    install -Dm755 "$_bin/astra-files" "$pkgdir/usr/bin/astra-files"
+    install -Dm644 "$startdir/files/astra-files.desktop" \
+        "$pkgdir/usr/share/applications/astra-files.desktop"
+}
+
+package_astra-terminal() {
+    pkgdesc='AstraOS Wayland terminal emulator'
+    depends=(
+        'gcc-libs'
+        'glibc'
+        'inter-font'
+        'libxkbcommon'
+        'ttf-jetbrains-mono'
+        'wayland'
+    )
+    local _bin
+    _bin=$(_binary_dir)
+
+    install -Dm755 "$_bin/astra-terminal" "$pkgdir/usr/bin/astra-terminal"
+    install -Dm644 "$startdir/files/astra-terminal.desktop" \
+        "$pkgdir/usr/share/applications/astra-terminal.desktop"
+}
+
+package_astra-settings() {
+    pkgdesc='AstraOS system settings application'
+    depends=(
+        'gcc-libs'
+        'glibc'
+        'inter-font'
+        'libxkbcommon'
+        'networkmanager'
+        'pipewire-audio'
+        'wayland'
+        'wireplumber'
+    )
+    local _bin
+    _bin=$(_binary_dir)
+
+    install -Dm755 "$_bin/astra-settings" "$pkgdir/usr/bin/astra-settings"
+    install -Dm644 "$startdir/files/astra-settings.desktop" \
+        "$pkgdir/usr/share/applications/astra-settings.desktop"
+}
+
+package_astra-installer() {
+    pkgdesc='AstraOS offline graphical and CLI system installer'
+    depends=(
+        'dosfstools'
+        'efibootmgr'
+        'gcc-libs'
+        'glibc'
+        'grub'
+        'inter-font'
+        'libxkbcommon'
+        'mkinitcpio'
+        'squashfs-tools'
+        'wayland'
+    )
+    local _bin
+    _bin=$(_binary_dir)
+
+    install -Dm755 "$_bin/astra-installer" "$pkgdir/usr/bin/astra-installer"
+    install -Dm755 "$_bin/astra-install-worker" "$pkgdir/usr/bin/astra-install-worker"
+    install -Dm644 "$startdir/files/astra-installer.desktop" \
+        "$pkgdir/usr/share/applications/astra-installer.desktop"
+}
+
+package_astra-desktop() {
+    pkgdesc='AstraOS core desktop environment meta-package'
+    arch=('any')
+    depends=(
+        "astra-info=$pkgver-$pkgrel"
+        "astra-compositor=$pkgver-$pkgrel"
+        "astra-shell=$pkgver-$pkgrel"
+        "astra-greeter=$pkgver-$pkgrel"
+        "astra-files=$pkgver-$pkgrel"
+        "astra-terminal=$pkgver-$pkgrel"
+        "astra-settings=$pkgver-$pkgrel"
+        'astra-cursor-theme'
+        'astra-plymouth-theme'
+    )
+}

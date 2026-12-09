@@ -1,0 +1,417 @@
+use smithay::{
+    backend::input::{
+        AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
+        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    },
+    input::{
+        keyboard::{FilterResult, keysyms},
+        pointer::{
+            AxisFrame, ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
+            RelativeMotionEvent,
+        },
+    },
+    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    utils::SERIAL_COUNTER,
+    wayland::shell::wlr_layer::Layer,
+};
+
+use crate::{
+    decoration::{TitlebarButton, surface_title_and_states},
+    grabs::MoveSurfaceGrab,
+    state::Astra,
+};
+
+#[derive(Clone, Copy)]
+struct RelativeDelta {
+    delta: smithay::utils::Point<f64, smithay::utils::Logical>,
+    delta_unaccel: smithay::utils::Point<f64, smithay::utils::Logical>,
+    utime: u64,
+}
+
+impl Astra {
+    pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        self.needs_redraw = true;
+        match event {
+            InputEvent::Keyboard { event, .. } => {
+                let serial = SERIAL_COUNTER.next_serial();
+                let time = Event::time_msec(&event);
+
+                #[derive(Clone, Copy)]
+                enum Shortcut {
+                    Terminal,
+                    Files,
+                    Installer,
+                    Launcher,
+                    Panel,
+                    Dock,
+                    Lock,
+                    Close,
+                    Minimize,
+                }
+                let block_shortcuts = self.greeter_mode || self.lock_active;
+                let action = self.seat.get_keyboard().unwrap().input(
+                    self,
+                    event.key_code(),
+                    event.state(),
+                    serial,
+                    time,
+                    |_, modifiers, key| {
+                        if block_shortcuts {
+                            return FilterResult::Forward;
+                        }
+                        match (modifiers.logo, key.modified_sym().raw()) {
+                            (true, keysyms::KEY_Return) => {
+                                FilterResult::Intercept(Shortcut::Terminal)
+                            }
+                            (true, keysyms::KEY_e | keysyms::KEY_E) => {
+                                FilterResult::Intercept(Shortcut::Files)
+                            }
+                            (true, keysyms::KEY_i | keysyms::KEY_I) => {
+                                FilterResult::Intercept(Shortcut::Installer)
+                            }
+                            (true, keysyms::KEY_space | keysyms::KEY_d | keysyms::KEY_D) => {
+                                FilterResult::Intercept(Shortcut::Launcher)
+                            }
+                            (true, keysyms::KEY_F2) => FilterResult::Intercept(Shortcut::Panel),
+                            (true, keysyms::KEY_F3) => FilterResult::Intercept(Shortcut::Dock),
+                            (true, keysyms::KEY_l | keysyms::KEY_L) => {
+                                FilterResult::Intercept(Shortcut::Lock)
+                            }
+                            (true, keysyms::KEY_q | keysyms::KEY_Q) => {
+                                FilterResult::Intercept(Shortcut::Close)
+                            }
+                            (true, _)
+                                if key.raw_latin_sym_or_raw_current_sym().is_some_and(|sym| {
+                                    matches!(sym.raw(), keysyms::KEY_m | keysyms::KEY_M)
+                                }) =>
+                            {
+                                FilterResult::Intercept(Shortcut::Minimize)
+                            }
+                            _ => FilterResult::Forward,
+                        }
+                    },
+                );
+                if event.state() == KeyState::Pressed {
+                    match action {
+                        Some(Shortcut::Terminal) => self.open_terminal = true,
+                        Some(Shortcut::Files) => self.open_files = true,
+                        Some(Shortcut::Installer) => self.open_installer = true,
+                        Some(Shortcut::Launcher) => self.open_launcher = true,
+                        Some(Shortcut::Panel) => {
+                            self.focus_shell_bar(crate::state::PANEL_NAMESPACE, true)
+                        }
+                        Some(Shortcut::Dock) => {
+                            self.focus_shell_bar(crate::dock::DOCK_NAMESPACE, true)
+                        }
+                        Some(Shortcut::Lock) => self.open_lock = true,
+                        Some(action @ (Shortcut::Close | Shortcut::Minimize)) => {
+                            let surface = self
+                                .seat
+                                .get_keyboard()
+                                .and_then(|keyboard| keyboard.current_focus())
+                                .and_then(|focus| {
+                                    self.space
+                                        .elements()
+                                        .filter_map(smithay::desktop::Window::toplevel)
+                                        .find(|surface| surface.wl_surface() == &focus)
+                                        .cloned()
+                                });
+                            if let Some(surface) = surface {
+                                if matches!(action, Shortcut::Minimize) {
+                                    self.minimize_dock_window(&surface);
+                                } else {
+                                    surface.send_close();
+                                }
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+            InputEvent::PointerMotion { event, .. } => {
+                if let Some(pointer) = self.seat.get_pointer() {
+                    let delta = event.delta();
+                    let delta_unaccel = event.delta_unaccel();
+                    let utime = event.time();
+                    let position = pointer.current_location() + delta;
+                    self.move_pointer_with_relative(
+                        position,
+                        event.time_msec(),
+                        Some(RelativeDelta {
+                            delta,
+                            delta_unaccel,
+                            utime,
+                        }),
+                    );
+                }
+            }
+            InputEvent::PointerMotionAbsolute { event, .. } => {
+                let output = self.space.outputs().next().unwrap();
+
+                let output_geo = self.space.output_geometry(output).unwrap();
+
+                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let delta = self
+                    .seat
+                    .get_pointer()
+                    .map(|p| pos - p.current_location())
+                    .filter(|d| d.x != 0.0 || d.y != 0.0);
+
+                self.move_pointer_with_relative(
+                    pos,
+                    event.time_msec(),
+                    delta.map(|d| RelativeDelta {
+                        delta: d,
+                        delta_unaccel: d,
+                        utime: event.time(),
+                    }),
+                );
+            }
+            InputEvent::PointerButton { event, .. } => {
+                const BTN_LEFT: u32 = 0x110;
+                let pointer = self.seat.get_pointer().unwrap();
+                let keyboard = self.seat.get_keyboard().unwrap();
+
+                let serial = SERIAL_COUNTER.next_serial();
+                let button = event.button_code();
+                let button_state = event.state();
+                let loc = pointer.current_location();
+
+                if button == BTN_LEFT
+                    && ButtonState::Released == button_state
+                    && let Some((pressed_id, pressed_btn)) = self.decorations.take_pressed()
+                {
+                    pointer.button(
+                        self,
+                        &ButtonEvent {
+                            button,
+                            state: button_state,
+                            serial,
+                            time: event.time_msec(),
+                        },
+                    );
+                    pointer.frame(self);
+                    self.needs_redraw = true;
+                    if !self.lock_active
+                        && self
+                            .layer_surface_under(loc, &[Layer::Overlay, Layer::Top])
+                            .is_none()
+                        && let Some((window, Some(hit_btn))) = self.hit_test_titlebar(loc)
+                        && let Some(toplevel) = window.toplevel().cloned()
+                        && toplevel.wl_surface().id() == pressed_id
+                        && hit_btn == pressed_btn
+                    {
+                        match pressed_btn {
+                            TitlebarButton::Close => toplevel.send_close(),
+                            TitlebarButton::Minimize => self.minimize_dock_window(&toplevel),
+                            TitlebarButton::Maximize => self.toggle_window_maximize(&toplevel),
+                        }
+                    }
+                    return;
+                }
+
+                if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
+                    if self.lock_active {
+                        if let Some((_, lock_surface)) = self.lock_surfaces.first() {
+                            keyboard.set_focus(
+                                self,
+                                Some(lock_surface.wl_surface().clone()),
+                                serial,
+                            );
+                        }
+                    } else if let Some((wl, _, can_focus)) =
+                        self.layer_surface_under(loc, &[Layer::Overlay, Layer::Top])
+                    {
+                        // A newly mapped overlay may be under a pointer that has not moved yet.
+                        self.move_pointer_with_relative(loc, event.time_msec(), None);
+                        if can_focus {
+                            keyboard.set_focus(self, Some(wl), serial);
+                        }
+                    } else if let Some((window, hit_btn)) = self.hit_test_titlebar(loc) {
+                        self.focus_window(&window, serial);
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button,
+                                state: button_state,
+                                serial,
+                                time: event.time_msec(),
+                            },
+                        );
+                        pointer.frame(self);
+                        if button == BTN_LEFT
+                            && let Some(toplevel) = window.toplevel().cloned()
+                        {
+                            let surf_id = toplevel.wl_surface().id();
+                            if let Some(btn) = hit_btn {
+                                self.decorations.set_pressed(Some((surf_id, btn)));
+                                self.needs_redraw = true;
+                            } else if self.decorations.register_titlebar_click(surf_id) {
+                                self.toggle_window_maximize(&toplevel);
+                            } else {
+                                let (_, maximized, _) =
+                                    surface_title_and_states(toplevel.wl_surface());
+                                let initial_window_location = if maximized {
+                                    self.restore_window_for_drag(&toplevel, loc)
+                                        .unwrap_or_else(|| {
+                                            self.space.element_location(&window).unwrap_or_default()
+                                        })
+                                } else {
+                                    self.space.element_location(&window).unwrap_or_default()
+                                };
+                                let grab = MoveSurfaceGrab {
+                                    start_data: PointerGrabStartData {
+                                        focus: None,
+                                        button,
+                                        location: loc,
+                                    },
+                                    window,
+                                    initial_window_location,
+                                };
+                                self.grab_cursor = Some(astra_ui::CursorShape::Grabbing);
+                                pointer.set_grab(self, grab, serial, Focus::Clear);
+                            }
+                        }
+                        return;
+                    } else if let Some((window, _loc)) =
+                        self.space.element_under(loc).map(|(w, l)| (w.clone(), l))
+                    {
+                        self.focus_window(&window, serial);
+                    } else {
+                        self.space.elements().for_each(|window| {
+                            window.set_activated(false);
+                            window.toplevel().unwrap().send_pending_configure();
+                        });
+                        keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+                    }
+                };
+
+                pointer.button(
+                    self,
+                    &ButtonEvent {
+                        button,
+                        state: button_state,
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                pointer.frame(self);
+            }
+            InputEvent::PointerAxis { event, .. } => {
+                let source = event.source();
+
+                let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
+                    event.amount_v120(Axis::Horizontal).unwrap_or(0.0) * 15.0 / 120.
+                });
+                let vertical_amount = event.amount(Axis::Vertical).unwrap_or_else(|| {
+                    event.amount_v120(Axis::Vertical).unwrap_or(0.0) * 15.0 / 120.
+                });
+                let horizontal_amount_discrete = event.amount_v120(Axis::Horizontal);
+                let vertical_amount_discrete = event.amount_v120(Axis::Vertical);
+
+                let mut frame = AxisFrame::new(event.time_msec()).source(source);
+                if horizontal_amount != 0.0 {
+                    frame = frame.value(Axis::Horizontal, horizontal_amount);
+                    if let Some(discrete) = horizontal_amount_discrete {
+                        frame = frame.v120(Axis::Horizontal, discrete as i32);
+                    }
+                }
+                if vertical_amount != 0.0 {
+                    frame = frame.value(Axis::Vertical, vertical_amount);
+                    if let Some(discrete) = vertical_amount_discrete {
+                        frame = frame.v120(Axis::Vertical, discrete as i32);
+                    }
+                }
+
+                if source == AxisSource::Finger {
+                    if event.amount(Axis::Horizontal) == Some(0.0) {
+                        frame = frame.stop(Axis::Horizontal);
+                    }
+                    if event.amount(Axis::Vertical) == Some(0.0) {
+                        frame = frame.stop(Axis::Vertical);
+                    }
+                }
+
+                let pointer = self.seat.get_pointer().unwrap();
+                pointer.axis(self, frame);
+                pointer.frame(self);
+            }
+            _ => {}
+        }
+    }
+
+    fn move_pointer_with_relative(
+        &mut self,
+        mut location: smithay::utils::Point<f64, smithay::utils::Logical>,
+        time: u32,
+        relative: Option<RelativeDelta>,
+    ) {
+        if let Some(output) = self
+            .space
+            .outputs()
+            .next()
+            .and_then(|output| self.space.output_geometry(output))
+        {
+            location.x = location.x.clamp(
+                f64::from(output.loc.x),
+                f64::from(output.loc.x + output.size.w - 1),
+            );
+            location.y = location.y.clamp(
+                f64::from(output.loc.y),
+                f64::from(output.loc.y + output.size.h - 1),
+            );
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            let over_top_layer = self.lock_active
+                || self
+                    .layer_surface_under(location, &[Layer::Overlay, Layer::Top])
+                    .is_some();
+            let titlebar_hit = if !over_top_layer && !pointer.is_grabbed() {
+                self.hit_test_titlebar(location)
+            } else {
+                None
+            };
+            let next_hover = titlebar_hit
+                .as_ref()
+                .and_then(|(w, btn)| Some((w.toplevel()?.wl_surface().id(), (*btn)?)));
+            if self.decorations.set_hovered(next_hover) {
+                self.needs_redraw = true;
+            }
+            let under = if titlebar_hit.is_some() {
+                None
+            } else {
+                self.surface_under(location)
+            };
+            let focus_changed =
+                pointer.current_focus().as_ref() != under.as_ref().map(|(surface, _)| surface);
+            if (under.is_none() || focus_changed)
+                && !pointer.is_grabbed()
+                && self.cursor_status != smithay::input::pointer::CursorImageStatus::default_named()
+            {
+                self.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+                self.needs_redraw = true;
+            }
+            pointer.motion(
+                self,
+                under.clone(),
+                &MotionEvent {
+                    location,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time,
+                },
+            );
+            if let Some(rel) = relative {
+                pointer.relative_motion(
+                    self,
+                    under,
+                    &RelativeMotionEvent {
+                        delta: rel.delta,
+                        delta_unaccel: rel.delta_unaccel,
+                        utime: rel.utime,
+                    },
+                );
+            }
+            pointer.frame(self);
+        }
+    }
+}

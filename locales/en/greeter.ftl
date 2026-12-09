@@ -1,0 +1,17 @@
+greeter-title = AstraOS
+greeter-subtitle = Sign in to start your desktop session
+greeter-label-username = Username
+greeter-placeholder-username = Enter username
+greeter-label-password = Password
+greeter-placeholder-password = Enter password
+greeter-btn-signin = Sign in
+greeter-btn-signing-in = Signing in…
+greeter-btn-reboot = Reboot
+greeter-btn-poweroff = Power off
+greeter-label-language = Language
+greeter-label-layout = Layout
+greeter-err-empty-username = Enter your username to continue.
+greeter-err-empty-password = Enter your password to sign in.
+greeter-err-auth-failed = Incorrect username or password. Check keyboard layout and try again.
+greeter-err-unavailable = Sign-in service error: { $error }
+greeter-power-err = Power action failed: { $error }

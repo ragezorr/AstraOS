@@ -1,0 +1,61 @@
+#!/bin/sh
+set -eu
+
+export XDG_CURRENT_DESKTOP=AstraOS
+export XDG_SESSION_TYPE=wayland
+export LIBSEAT_BACKEND=seatd
+export XCURSOR_THEME=AstraOS
+export XCURSOR_SIZE=24
+export OZONE_PLATFORM=wayland
+export ELECTRON_OZONE_PLATFORM_HINT=auto
+export MOZ_ENABLE_WAYLAND=1
+export GDK_BACKEND=wayland
+export QT_QPA_PLATFORM=wayland
+export SDL_VIDEODRIVER=wayland
+
+if [ -r /etc/locale.conf ]; then
+    set -a
+    . /etc/locale.conf
+    set +a
+fi
+
+if [ -z "${XKB_DEFAULT_LAYOUT:-}" ] && [ -r /etc/astraos/system.toml ]; then
+    XKB_DEFAULT_LAYOUT=$(sed -n 's/^[[:space:]]*xkb_layout[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' /etc/astraos/system.toml | head -n 1 || true)
+    if [ -n "$XKB_DEFAULT_LAYOUT" ]; then
+        export XKB_DEFAULT_LAYOUT
+    fi
+fi
+
+if [ -r "${HOME:-}/.config/astraos/session.env" ]; then
+    set -a
+    . "${HOME}/.config/astraos/session.env"
+    set +a
+fi
+
+case "${XKB_DEFAULT_LAYOUT:-}" in
+    *,*)
+        if [ -z "${XKB_DEFAULT_OPTIONS:-}" ]; then
+            export XKB_DEFAULT_OPTIONS=grp:alt_shift_toggle
+        fi
+        ;;
+esac
+
+if [ -z "${XDG_RUNTIME_DIR:-}" ]; then
+    XDG_RUNTIME_DIR="/tmp/astra-session-runtime-$(id -u)"
+    export XDG_RUNTIME_DIR
+    mkdir -p "$XDG_RUNTIME_DIR"
+    chmod 0700 "$XDG_RUNTIME_DIR"
+fi
+
+if [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+    systemctl --user start pipewire.service wireplumber.service 2>/dev/null || true
+    exec /usr/bin/astra-compositor --drm --exec /usr/bin/astra-shell
+else
+    exec /usr/bin/dbus-run-session -- /bin/sh -c '
+        /usr/bin/pipewire >/dev/null 2>&1 &
+        sleep 0.2
+        /usr/bin/wireplumber >/dev/null 2>&1 &
+        exec /usr/bin/astra-compositor --drm --exec /usr/bin/astra-shell
+    '
+fi

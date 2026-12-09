@@ -1,0 +1,2232 @@
+mod backend;
+
+use std::{cell::RefCell, path::PathBuf, process::ExitCode};
+
+use astra_i18n::Messages;
+use astra_ui::{
+    A11yTree, Action, AlertKind, App, Appearance, ButtonSpec, ButtonVariant, Canvas, Color,
+    ControlSize, ControlState, DOCK_ICON_MAX, DOCK_ICON_MIN, DockConfig, DockPosition, DockStyle,
+    Event, Face, KeyEvent, Keysym, MenuItem, MenuState, Metrics, Modifiers, Pointer, Rect,
+    SearchFieldSpec, SegmentedSpec, SelectSpec, SidebarGroup, SidebarItem, SidebarSpec,
+    SidebarStyle, SliderSpec, SpringValue, TextInputState, TextKeyResult, Theme, ThemeMode,
+    ToggleSpec, UiIcon, WidgetId, WindowControlsSpec, WindowOptions, WindowSidebar, channel,
+    draw_alert, draw_button, draw_menu, draw_search_field, draw_segmented_control, draw_select,
+    draw_settings_card, draw_settings_divider, draw_sidebar, draw_slider, draw_switch_row,
+    draw_toolbar_title, draw_window_controls, render_offscreen, slider_key_step,
+    slider_value_from_x,
+};
+use backend::{
+    AudioState, NetworkState, OutputInfo, SessionLocaleConfig, load_session_locale_from,
+    probe_audio, probe_network, probe_output, save_session_locale_to, send_ctl, session_env_path,
+    set_audio_mute, set_audio_volume, set_wifi_radio, toggle_device_connection,
+};
+
+const HEADER: i32 = 52;
+const WIDTH: i32 = 880;
+const HEIGHT: i32 = 640;
+
+const LANGUAGES: [(&str, &str, &str); 3] = [
+    ("en", "en_US.UTF-8", "English"),
+    ("uk", "uk_UA.UTF-8", "Українська"),
+    ("ru", "ru_RU.UTF-8", "Русский"),
+];
+
+const LAYOUTS: [(&str, &str); 3] = [
+    ("us", "English (US)"),
+    ("us,ua", "Українська (UA + US)"),
+    ("us,ru", "Русский (RU + US)"),
+];
+
+const ROTATIONS: [&str; 4] = ["normal", "90", "180", "270"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Section {
+    Appearance,
+    Dock,
+    Language,
+    Display,
+    Network,
+    Sound,
+}
+
+impl Section {
+    const ALL: [Self; 6] = [
+        Self::Appearance,
+        Self::Dock,
+        Self::Language,
+        Self::Display,
+        Self::Network,
+        Self::Sound,
+    ];
+
+    fn id(self) -> WidgetId {
+        WidgetId(100 + self as u64)
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::Appearance => "settings-nav-appearance",
+            Self::Dock => "settings-nav-dock",
+            Self::Language => "settings-nav-language",
+            Self::Display => "settings-nav-display",
+            Self::Network => "settings-nav-network",
+            Self::Sound => "settings-nav-sound",
+        }
+    }
+
+    fn icon(self) -> UiIcon {
+        match self {
+            Self::Appearance => UiIcon::Palette,
+            Self::Dock => UiIcon::Dock,
+            Self::Language => UiIcon::Globe,
+            Self::Display => UiIcon::Display,
+            Self::Network => UiIcon::Wifi,
+            Self::Sound => UiIcon::Volume,
+        }
+    }
+
+    fn icon_color(self) -> Color {
+        match self {
+            Self::Appearance => Color(128, 92, 255),
+            Self::Dock => Color(46, 128, 255),
+            Self::Language => Color(0, 136, 255),
+            Self::Display => Color(30, 178, 214),
+            Self::Network => Color(10, 132, 255),
+            Self::Sound => Color(255, 69, 96),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMenu {
+    None,
+    Language,
+    Layout,
+}
+
+#[derive(Default, Clone)]
+struct SettingsHits {
+    sidebar_items: Vec<(WidgetId, Rect)>,
+    search_field: Rect,
+    close_btn: Rect,
+    minimize_btn: Option<Rect>,
+    maximize_btn: Option<Rect>,
+    // Appearance
+    theme_seg: Option<Rect>,
+    glass_slider: Option<Rect>,
+    motion_switch: Option<Rect>,
+    transp_switch: Option<Rect>,
+    colored_controls_switch: Option<Rect>,
+    // Dock
+    dock_size_slider: Option<Rect>,
+    dock_mag_slider: Option<Rect>,
+    dock_pos_seg: Option<Rect>,
+    dock_style_seg: Option<Rect>,
+    dock_autohide_switch: Option<Rect>,
+    dock_trash_switch: Option<Rect>,
+    dock_indicators_switch: Option<Rect>,
+    // Language
+    lang_select: Option<Rect>,
+    layout_select: Option<Rect>,
+    lang_save_btn: Option<Rect>,
+    // Display
+    scale_seg: Option<Rect>,
+    rot_seg: Option<Rect>,
+    // Network
+    wifi_switch: Option<Rect>,
+    net_refresh_btn: Option<Rect>,
+    net_device_btns: Vec<(String, bool, Rect)>,
+    // Sound
+    vol_slider: Option<Rect>,
+    mute_switch: Option<Rect>,
+    // Open dropdown menu
+    menu_rows: Vec<Rect>,
+}
+
+struct Cli {
+    section: Section,
+    theme: Option<ThemeMode>,
+    locale: Option<String>,
+    snapshot: Option<PathBuf>,
+}
+
+fn parse_cli() -> Result<Cli, String> {
+    let mut cli = Cli {
+        section: Section::Appearance,
+        theme: None,
+        locale: None,
+        snapshot: None,
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--section" => {
+                let v = args.get(i + 1).ok_or("missing --section value")?;
+                cli.section = match v.as_str() {
+                    "appearance" => Section::Appearance,
+                    "dock" => Section::Dock,
+                    "language" => Section::Language,
+                    "display" => Section::Display,
+                    "network" => Section::Network,
+                    "sound" => Section::Sound,
+                    other => return Err(format!("unknown section: {other}")),
+                };
+                i += 2;
+            }
+            "--theme" => {
+                let v = args.get(i + 1).ok_or("missing --theme value")?;
+                cli.theme = Some(match v.as_str() {
+                    "dark" => ThemeMode::Dark,
+                    "light" => ThemeMode::Light,
+                    other => return Err(format!("unknown theme: {other}")),
+                });
+                i += 2;
+            }
+            "--locale" => {
+                let v = args.get(i + 1).ok_or("missing --locale value")?;
+                cli.locale = Some(v.clone());
+                i += 2;
+            }
+            "--snapshot" => {
+                let v = args.get(i + 1).ok_or("missing --snapshot path")?;
+                cli.snapshot = Some(PathBuf::from(v));
+                i += 2;
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    Ok(cli)
+}
+
+fn main() -> ExitCode {
+    let cli = match parse_cli() {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("astra-settings: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut appearance = Appearance::current();
+    if let Some(m) = cli.theme {
+        appearance.mode = m;
+    }
+    let locale = cli.locale.unwrap_or_else(|| {
+        ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .iter()
+            .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
+            .unwrap_or_else(|| "en".to_owned())
+    });
+
+    let mut app = SettingsApp::new(appearance, &locale);
+    app.section = cli.section;
+
+    if let Some(path) = cli.snapshot {
+        let surface = match render_offscreen(WIDTH, HEIGHT, 1, |c| app.draw(c)) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("astra-settings snapshot failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Err(err) = surface.save_png(&path) {
+            eprintln!("astra-settings failed saving {}: {err}", path.display());
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let title = app.messages.get("settings-title");
+    let (_tx, rx) = channel::channel();
+    match astra_ui::run(
+        WindowOptions {
+            title: &title,
+            app_id: "org.astraos.Settings",
+            size: (WIDTH, HEIGHT),
+            minimum: (640, 460),
+            fullscreen: false,
+        },
+        app,
+        rx,
+    ) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("astra-settings: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+struct SettingsApp {
+    size: (i32, i32),
+    window_focused: bool,
+    appearance: Appearance,
+    theme: Theme,
+    messages: Messages,
+    section: Section,
+    search: TextInputState,
+    search_focused: bool,
+
+    lang_idx: usize,
+    layout_idx: usize,
+    dock: DockConfig,
+    output: OutputInfo,
+    network: NetworkState,
+    audio: AudioState,
+    dragging_vol: bool,
+    dragging_glass: bool,
+    dragging_dock_size: bool,
+    dragging_dock_mag: bool,
+
+    theme_seg_anim: SpringValue,
+    motion_anim: SpringValue,
+    transp_anim: SpringValue,
+    colored_controls_anim: SpringValue,
+    dock_pos_anim: SpringValue,
+    dock_style_anim: SpringValue,
+    dock_autohide_anim: SpringValue,
+    dock_trash_anim: SpringValue,
+    dock_indicators_anim: SpringValue,
+    wifi_anim: SpringValue,
+    mute_anim: SpringValue,
+
+    banner: Option<(AlertKind, String)>,
+    open_menu: OpenMenu,
+    menu: MenuState,
+    pointer: Option<(i32, i32)>,
+    hits: RefCell<SettingsHits>,
+}
+
+impl SettingsApp {
+    fn new(appearance: Appearance, locale: &str) -> Self {
+        let session_cfg = session_env_path()
+            .as_deref()
+            .map(load_session_locale_from)
+            .unwrap_or_default();
+        let short = locale.split(['_', '-', '.']).next().unwrap_or("en");
+        let lang_idx = LANGUAGES
+            .iter()
+            .position(|(code, _, _)| *code == short)
+            .or_else(|| {
+                LANGUAGES
+                    .iter()
+                    .position(|(_, full, _)| *full == session_cfg.lang)
+            })
+            .unwrap_or(0);
+        let layout_idx = LAYOUTS
+            .iter()
+            .position(|(xkb, _)| *xkb == session_cfg.xkb_layout)
+            .unwrap_or(0);
+        let dock = DockConfig::current();
+        let network = probe_network();
+        let audio = probe_audio();
+
+        Self {
+            size: (WIDTH, HEIGHT),
+            window_focused: true,
+            theme: Theme::for_mode(appearance.mode),
+            appearance,
+            messages: Messages::new(LANGUAGES[lang_idx].0),
+            section: Section::Appearance,
+            search: TextInputState::new("", false),
+            search_focused: false,
+            lang_idx,
+            layout_idx,
+            dock,
+            output: probe_output(),
+            theme_seg_anim: SpringValue::snappy(if appearance.mode == ThemeMode::Dark {
+                1.0
+            } else {
+                0.0
+            }),
+            motion_anim: SpringValue::gentle(if appearance.reduced_motion { 1.0 } else { 0.0 }),
+            transp_anim: SpringValue::gentle(if appearance.reduced_transparency {
+                1.0
+            } else {
+                0.0
+            }),
+            colored_controls_anim: SpringValue::gentle(if appearance.colored_window_controls {
+                1.0
+            } else {
+                0.0
+            }),
+            dock_pos_anim: SpringValue::snappy(dock_pos_index(dock.position) as f32),
+            dock_style_anim: SpringValue::snappy(
+                usize::from(dock.style == DockStyle::Docked) as f32
+            ),
+            dock_autohide_anim: SpringValue::gentle(if dock.auto_hide { 1.0 } else { 0.0 }),
+            dock_trash_anim: SpringValue::gentle(if dock.show_trash { 1.0 } else { 0.0 }),
+            dock_indicators_anim: SpringValue::gentle(if dock.show_indicators { 1.0 } else { 0.0 }),
+            wifi_anim: SpringValue::gentle(if network.wifi_enabled { 1.0 } else { 0.0 }),
+            mute_anim: SpringValue::gentle(if audio.muted { 1.0 } else { 0.0 }),
+            network,
+            audio,
+            dragging_vol: false,
+            dragging_glass: false,
+            dragging_dock_size: false,
+            dragging_dock_mag: false,
+            banner: None,
+            open_menu: OpenMenu::None,
+            menu: MenuState::default(),
+            pointer: None,
+            hits: RefCell::new(SettingsHits::default()),
+        }
+    }
+
+    fn has_active_animations(&self) -> bool {
+        self.menu.is_animating()
+            || self.theme_seg_anim.is_active()
+            || self.motion_anim.is_active()
+            || self.transp_anim.is_active()
+            || self.colored_controls_anim.is_active()
+            || self.dock_pos_anim.is_active()
+            || self.dock_style_anim.is_active()
+            || self.dock_autohide_anim.is_active()
+            || self.dock_trash_anim.is_active()
+            || self.dock_indicators_anim.is_active()
+            || self.wifi_anim.is_active()
+            || self.mute_anim.is_active()
+    }
+
+    fn action_for_state(&self) -> Action {
+        if self.has_active_animations() {
+            Action::Animate
+        } else {
+            Action::Redraw
+        }
+    }
+
+    fn filtered_sections(&self) -> Vec<Section> {
+        let q = self.search.text().trim().to_lowercase();
+        if q.is_empty() {
+            return Section::ALL.to_vec();
+        }
+        Section::ALL
+            .into_iter()
+            .filter(|sec| {
+                self.messages
+                    .get(sec.label_key())
+                    .to_lowercase()
+                    .contains(&q)
+            })
+            .collect()
+    }
+
+    fn save_appearance(&mut self) {
+        self.theme = Theme::for_mode(self.appearance.mode);
+        match self.appearance.save_user() {
+            Ok(()) => {
+                self.banner = Some((
+                    AlertKind::Success,
+                    self.messages.get("settings-appearance-saved"),
+                ));
+            }
+            Err(err) => {
+                let msg = self
+                    .messages
+                    .get_with_args("settings-err-command", &[("detail", &err.to_string())]);
+                self.banner = Some((AlertKind::Error, msg));
+            }
+        }
+    }
+
+    fn save_dock(&mut self) {
+        match self.dock.save_user() {
+            Ok(()) => {
+                self.banner = Some((AlertKind::Success, self.messages.get("settings-dock-saved")));
+            }
+            Err(err) => {
+                let msg = self
+                    .messages
+                    .get_with_args("settings-err-command", &[("detail", &err.to_string())]);
+                self.banner = Some((AlertKind::Error, msg));
+            }
+        }
+    }
+
+    fn sync_dock_springs(&mut self) {
+        self.dock_pos_anim
+            .snap(dock_pos_index(self.dock.position) as f32);
+        self.dock_style_anim
+            .snap(usize::from(self.dock.style == DockStyle::Docked) as f32);
+        self.dock_autohide_anim
+            .snap(if self.dock.auto_hide { 1.0 } else { 0.0 });
+        self.dock_trash_anim
+            .snap(if self.dock.show_trash { 1.0 } else { 0.0 });
+        self.dock_indicators_anim
+            .snap(if self.dock.show_indicators { 1.0 } else { 0.0 });
+    }
+
+    fn save_language_and_layout(&mut self) {
+        let (code, full_lang, _) = LANGUAGES[self.lang_idx];
+        let (xkb, _) = LAYOUTS[self.layout_idx];
+        self.messages = Messages::new(code);
+        send_ctl(&format!("set-xkb {xkb}"));
+        if let Some(path) = session_env_path() {
+            let cfg = SessionLocaleConfig {
+                lang: full_lang.to_owned(),
+                xkb_layout: xkb.to_owned(),
+            };
+            match save_session_locale_to(&path, &cfg) {
+                Ok(()) => {
+                    self.banner = Some((
+                        AlertKind::Success,
+                        self.messages.get("settings-lang-relogin"),
+                    ));
+                }
+                Err(err) => {
+                    let msg = self
+                        .messages
+                        .get_with_args("settings-err-command", &[("detail", &err.to_string())]);
+                    self.banner = Some((AlertKind::Error, msg));
+                }
+            }
+        }
+    }
+
+    fn open_dropdown(&mut self, which: OpenMenu, anchor: Rect) {
+        self.open_menu = which;
+        let items: Vec<MenuItem> = match which {
+            OpenMenu::Language => LANGUAGES
+                .iter()
+                .enumerate()
+                .map(|(i, (_, _, label))| MenuItem {
+                    id: i as u32,
+                    label: (*label).to_owned(),
+                    shortcut: None,
+                    icon: None,
+                    checked: i == self.lang_idx,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
+            OpenMenu::Layout => LAYOUTS
+                .iter()
+                .enumerate()
+                .map(|(i, (_, label))| MenuItem {
+                    id: i as u32,
+                    label: (*label).to_owned(),
+                    shortcut: None,
+                    icon: None,
+                    checked: i == self.layout_idx,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
+            OpenMenu::None => Vec::new(),
+        };
+        self.menu.open_at(anchor, items);
+    }
+
+    fn apply_dropdown(&mut self, idx: usize) {
+        match self.open_menu {
+            OpenMenu::Language if idx < LANGUAGES.len() => {
+                self.lang_idx = idx;
+                self.messages = Messages::new(LANGUAGES[idx].0);
+            }
+            OpenMenu::Layout if idx < LAYOUTS.len() => {
+                self.layout_idx = idx;
+                send_ctl(&format!("set-xkb {}", LAYOUTS[idx].0));
+            }
+            _ => {}
+        }
+        self.open_menu = OpenMenu::None;
+        self.menu.close();
+    }
+
+    fn handle_key(&mut self, key: KeyEvent, mods: Modifiers) -> Action {
+        if self.menu.is_visible() {
+            return match key.keysym {
+                Keysym::Escape => {
+                    self.open_menu = OpenMenu::None;
+                    self.menu.close();
+                    Action::Redraw
+                }
+                Keysym::Up | Keysym::ISO_Left_Tab => {
+                    self.menu.move_up();
+                    Action::Redraw
+                }
+                Keysym::Down | Keysym::Tab => {
+                    if mods.shift && key.keysym == Keysym::Tab {
+                        self.menu.move_up();
+                    } else {
+                        self.menu.move_down();
+                    }
+                    Action::Redraw
+                }
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                    if let Some(idx) = self.menu.highlighted {
+                        self.apply_dropdown(idx);
+                    }
+                    Action::Redraw
+                }
+                _ => Action::Ignore,
+            };
+        }
+
+        if (mods.ctrl && matches!(key.keysym, Keysym::f | Keysym::F))
+            || (!self.search_focused && key.keysym == Keysym::slash)
+        {
+            self.search_focused = true;
+            return Action::Redraw;
+        }
+
+        if self.search_focused {
+            if key.keysym == Keysym::Escape {
+                if !self.search.text().is_empty() {
+                    self.search.set_text("");
+                }
+                self.search_focused = false;
+                return Action::Redraw;
+            }
+            if matches!(key.keysym, Keysym::Return | Keysym::KP_Enter) {
+                let matches = self.filtered_sections();
+                if let Some(&first) = matches.first() {
+                    self.section = first;
+                }
+                self.search_focused = false;
+                return Action::Redraw;
+            }
+            match self.search.handle_key(&key, mods) {
+                TextKeyResult::Changed => {
+                    let matches = self.filtered_sections();
+                    if !matches.is_empty() && !matches.contains(&self.section) {
+                        self.section = matches[0];
+                    }
+                    return Action::Redraw;
+                }
+                TextKeyResult::CursorMoved => return Action::Redraw,
+                TextKeyResult::Copy(Some(text)) => return Action::Copy(text),
+                TextKeyResult::RequestPaste => return Action::Paste,
+                _ => {}
+            }
+        }
+
+        if self.section == Section::Appearance
+            && matches!(
+                key.keysym,
+                Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End
+            )
+            && !self.appearance.reduced_transparency
+        {
+            let cur = f32::from(self.appearance.glass_intensity) / 100.0;
+            if let Some(next) = slider_key_step(cur, key.keysym, 0.05) {
+                self.appearance.glass_intensity = (next * 100.0).round() as u8;
+                self.save_appearance();
+                return self.action_for_state();
+            }
+        }
+
+        if self.section == Section::Dock
+            && matches!(
+                key.keysym,
+                Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End
+            )
+        {
+            let cur = dock_size_to_norm(self.dock.icon_size);
+            let step = 2.0 / f32::from(DOCK_ICON_MAX - DOCK_ICON_MIN);
+            if let Some(next) = slider_key_step(cur, key.keysym, step) {
+                let px = dock_size_from_norm(next);
+                if px != self.dock.icon_size {
+                    self.dock.icon_size = px;
+                    self.save_dock();
+                }
+                return self.action_for_state();
+            }
+        }
+
+        if self.section == Section::Sound
+            && matches!(
+                key.keysym,
+                Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End
+            )
+        {
+            let cur = f32::from(self.audio.volume_pct) / 100.0;
+            if let Some(next) = slider_key_step(cur, key.keysym, 0.05) {
+                let pct = (next * 100.0).round() as u8;
+                self.audio.volume_pct = pct;
+                self.audio.muted = false;
+                self.mute_anim
+                    .set_target(0.0, self.appearance.reduced_motion);
+                if let Err(err) = set_audio_volume(pct)
+                    && self.audio.available
+                {
+                    let msg = self
+                        .messages
+                        .get_with_args("settings-err-command", &[("detail", &err)]);
+                    self.banner = Some((AlertKind::Error, msg));
+                }
+                return self.action_for_state();
+            }
+        }
+
+        let visible = self.filtered_sections();
+        if visible.is_empty() {
+            return Action::Ignore;
+        }
+        match key.keysym {
+            Keysym::Up => {
+                let idx = visible.iter().position(|s| *s == self.section).unwrap_or(0);
+                self.section = visible[idx.saturating_sub(1)];
+                self.banner = None;
+                Action::Redraw
+            }
+            Keysym::Down => {
+                let idx = visible.iter().position(|s| *s == self.section).unwrap_or(0);
+                self.section = visible[(idx + 1).min(visible.len() - 1)];
+                self.banner = None;
+                Action::Redraw
+            }
+            _ => Action::Ignore,
+        }
+    }
+
+    fn handle_pointer(&mut self, pointer: Pointer, x: i32, y: i32) -> Action {
+        self.pointer = (!matches!(pointer, Pointer::Leave)).then_some((x, y));
+        let h = self.hits.borrow().clone();
+        let reduced = self.appearance.reduced_motion;
+        match pointer {
+            Pointer::Move => {
+                if self.menu.is_visible() {
+                    let hit = h.menu_rows.iter().position(|r| r.contains(x, y));
+                    self.menu.set_highlighted(hit, reduced);
+                    return self.action_for_state();
+                }
+                if self.dragging_glass
+                    && let Some(sr) = h.glass_slider
+                {
+                    let val = (slider_value_from_x(sr, x) * 100.0).round() as u8;
+                    if val != self.appearance.glass_intensity {
+                        self.appearance.glass_intensity = val;
+                        let _ = self.appearance.save_user();
+                    }
+                }
+                if self.dragging_dock_size
+                    && let Some(sr) = h.dock_size_slider
+                {
+                    let px = dock_size_from_norm(slider_value_from_x(sr, x));
+                    if px != self.dock.icon_size {
+                        self.dock.icon_size = px;
+                        let _ = self.dock.save_user();
+                    }
+                }
+                if self.dragging_dock_mag
+                    && let Some(sr) = h.dock_mag_slider
+                {
+                    let val = (slider_value_from_x(sr, x) * 100.0).round() as u8;
+                    let snapped = if val < 5 { 0 } else { val };
+                    if snapped != self.dock.magnification {
+                        self.dock.magnification = snapped;
+                        let _ = self.dock.save_user();
+                    }
+                }
+                if self.dragging_vol
+                    && let Some(sr) = h.vol_slider
+                {
+                    let pct = (slider_value_from_x(sr, x) * 100.0).round() as u8;
+                    if pct != self.audio.volume_pct {
+                        self.audio.volume_pct = pct;
+                        self.audio.muted = false;
+                        self.mute_anim.set_target(0.0, reduced);
+                        let _ = set_audio_volume(pct);
+                    }
+                }
+                self.action_for_state()
+            }
+            Pointer::Release => {
+                if self.dragging_glass {
+                    self.dragging_glass = false;
+                    self.save_appearance();
+                }
+                if self.dragging_dock_size {
+                    self.dragging_dock_size = false;
+                    self.save_dock();
+                }
+                if self.dragging_dock_mag {
+                    self.dragging_dock_mag = false;
+                    self.save_dock();
+                }
+                self.dragging_vol = false;
+                self.action_for_state()
+            }
+            Pointer::Press | Pointer::SecondaryPress => {
+                if self.menu.open {
+                    if pointer == Pointer::Press
+                        && let Some(idx) = h.menu_rows.iter().position(|r| r.contains(x, y))
+                    {
+                        self.apply_dropdown(idx);
+                    } else {
+                        self.open_menu = OpenMenu::None;
+                        self.menu.close();
+                    }
+                    return Action::Redraw;
+                }
+                if pointer == Pointer::SecondaryPress {
+                    return Action::Ignore;
+                }
+
+                if h.close_btn.contains(x, y) {
+                    return Action::Close;
+                }
+                if h.minimize_btn.is_some_and(|r| r.contains(x, y)) {
+                    return Action::Minimize;
+                }
+                if h.maximize_btn.is_some_and(|r| r.contains(x, y)) {
+                    return Action::ToggleMaximize;
+                }
+
+                if h.search_field.contains(x, y) {
+                    self.search_focused = true;
+                    return Action::Redraw;
+                }
+                self.search_focused = false;
+
+                for (id, r) in &h.sidebar_items {
+                    if r.contains(x, y)
+                        && let Some(sec) = Section::ALL.iter().copied().find(|s| s.id() == *id)
+                    {
+                        self.section = sec;
+                        self.banner = None;
+                        match sec {
+                            Section::Dock => {
+                                self.dock = DockConfig::current();
+                                self.sync_dock_springs();
+                            }
+                            Section::Display => self.output = probe_output(),
+                            Section::Network => {
+                                self.network = probe_network();
+                                self.wifi_anim.snap(if self.network.wifi_enabled {
+                                    1.0
+                                } else {
+                                    0.0
+                                });
+                            }
+                            Section::Sound => {
+                                self.audio = probe_audio();
+                                self.mute_anim
+                                    .snap(if self.audio.muted { 1.0 } else { 0.0 });
+                            }
+                            _ => {}
+                        }
+                        return Action::Redraw;
+                    }
+                }
+
+                if y < HEADER {
+                    return Action::Move;
+                }
+
+                // Section-specific controls
+                if let Some(r) = h.theme_seg
+                    && r.contains(x, y)
+                {
+                    let dark = x >= r.0 + r.2 / 2;
+                    self.appearance.mode = if dark {
+                        ThemeMode::Dark
+                    } else {
+                        ThemeMode::Light
+                    };
+                    self.theme_seg_anim
+                        .set_target(if dark { 1.0 } else { 0.0 }, reduced);
+                    self.save_appearance();
+                    return self.action_for_state();
+                }
+                if let Some(sr) = h.glass_slider
+                    && sr.contains(x, y)
+                    && !self.appearance.reduced_transparency
+                {
+                    self.dragging_glass = true;
+                    self.appearance.glass_intensity =
+                        (slider_value_from_x(sr, x) * 100.0).round() as u8;
+                    let _ = self.appearance.save_user();
+                    return self.action_for_state();
+                }
+                if h.motion_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.appearance.reduced_motion = !self.appearance.reduced_motion;
+                    self.motion_anim.set_target(
+                        if self.appearance.reduced_motion {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        self.appearance.reduced_motion,
+                    );
+                    self.save_appearance();
+                    return self.action_for_state();
+                }
+                if h.transp_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.appearance.reduced_transparency = !self.appearance.reduced_transparency;
+                    self.transp_anim.set_target(
+                        if self.appearance.reduced_transparency {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        reduced,
+                    );
+                    self.save_appearance();
+                    return self.action_for_state();
+                }
+                if h.colored_controls_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.appearance.colored_window_controls =
+                        !self.appearance.colored_window_controls;
+                    self.colored_controls_anim.set_target(
+                        if self.appearance.colored_window_controls {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        reduced,
+                    );
+                    self.save_appearance();
+                    return self.action_for_state();
+                }
+                if let Some(sr) = h.dock_size_slider
+                    && sr.contains(x, y)
+                {
+                    self.dragging_dock_size = true;
+                    let px = dock_size_from_norm(slider_value_from_x(sr, x));
+                    if px != self.dock.icon_size {
+                        self.dock.icon_size = px;
+                        let _ = self.dock.save_user();
+                    }
+                    return self.action_for_state();
+                }
+                if let Some(sr) = h.dock_mag_slider
+                    && sr.contains(x, y)
+                {
+                    self.dragging_dock_mag = true;
+                    let val = (slider_value_from_x(sr, x) * 100.0).round() as u8;
+                    let snapped = if val < 5 { 0 } else { val };
+                    if snapped != self.dock.magnification {
+                        self.dock.magnification = snapped;
+                        let _ = self.dock.save_user();
+                    }
+                    return self.action_for_state();
+                }
+                if let Some(r) = h.dock_pos_seg
+                    && r.contains(x, y)
+                {
+                    let seg_w = (r.2 / 3).max(1);
+                    let idx = ((x - r.0) / seg_w).clamp(0, 2) as usize;
+                    let next = match idx {
+                        0 => DockPosition::Left,
+                        1 => DockPosition::Bottom,
+                        _ => DockPosition::Right,
+                    };
+                    self.dock.position = next;
+                    self.dock_pos_anim.set_target(idx as f32, reduced);
+                    self.save_dock();
+                    return self.action_for_state();
+                }
+                if let Some(r) = h.dock_style_seg
+                    && r.contains(x, y)
+                {
+                    let docked = x >= r.0 + r.2 / 2;
+                    self.dock.style = if docked {
+                        DockStyle::Docked
+                    } else {
+                        DockStyle::Floating
+                    };
+                    self.dock_style_anim
+                        .set_target(if docked { 1.0 } else { 0.0 }, reduced);
+                    self.save_dock();
+                    return self.action_for_state();
+                }
+                if h.dock_autohide_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.dock.auto_hide = !self.dock.auto_hide;
+                    self.dock_autohide_anim
+                        .set_target(if self.dock.auto_hide { 1.0 } else { 0.0 }, reduced);
+                    self.save_dock();
+                    return self.action_for_state();
+                }
+                if h.dock_trash_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.dock.show_trash = !self.dock.show_trash;
+                    self.dock_trash_anim
+                        .set_target(if self.dock.show_trash { 1.0 } else { 0.0 }, reduced);
+                    self.save_dock();
+                    return self.action_for_state();
+                }
+                if h.dock_indicators_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.dock.show_indicators = !self.dock.show_indicators;
+                    self.dock_indicators_anim
+                        .set_target(if self.dock.show_indicators { 1.0 } else { 0.0 }, reduced);
+                    self.save_dock();
+                    return self.action_for_state();
+                }
+                if let Some(r) = h.lang_select
+                    && r.contains(x, y)
+                {
+                    self.open_dropdown(OpenMenu::Language, r);
+                    return Action::Animate;
+                }
+                if let Some(r) = h.layout_select
+                    && r.contains(x, y)
+                {
+                    self.open_dropdown(OpenMenu::Layout, r);
+                    return Action::Animate;
+                }
+                if h.lang_save_btn.is_some_and(|r| r.contains(x, y)) {
+                    self.save_language_and_layout();
+                    return Action::Redraw;
+                }
+                if let Some(r) = h.scale_seg
+                    && r.contains(x, y)
+                {
+                    let scale = if x < r.0 + r.2 / 2 { 1 } else { 2 };
+                    self.output.scale = scale;
+                    send_ctl(&format!("set-scale {scale}"));
+                    self.banner = Some((
+                        AlertKind::Success,
+                        self.messages.get("settings-display-applied"),
+                    ));
+                    return Action::Redraw;
+                }
+                if let Some(r) = h.rot_seg
+                    && r.contains(x, y)
+                {
+                    let seg_w = (r.2 / 4).max(1);
+                    let idx = ((x - r.0) / seg_w).clamp(0, 3) as usize;
+                    self.output.transform = ROTATIONS[idx].to_owned();
+                    send_ctl(&format!("set-transform {}", ROTATIONS[idx]));
+                    self.banner = Some((
+                        AlertKind::Success,
+                        self.messages.get("settings-display-applied"),
+                    ));
+                    return Action::Redraw;
+                }
+                if h.wifi_switch.is_some_and(|r| r.contains(x, y)) {
+                    let next = !self.network.wifi_enabled;
+                    match set_wifi_radio(next) {
+                        Ok(()) => {
+                            self.network = probe_network();
+                            self.wifi_anim.set_target(
+                                if self.network.wifi_enabled { 1.0 } else { 0.0 },
+                                reduced,
+                            );
+                            self.banner = None;
+                        }
+                        Err(err) => {
+                            let msg = self
+                                .messages
+                                .get_with_args("settings-err-command", &[("detail", &err)]);
+                            self.banner = Some((AlertKind::Error, msg));
+                        }
+                    }
+                    return self.action_for_state();
+                }
+                if h.net_refresh_btn.is_some_and(|r| r.contains(x, y)) {
+                    self.network = probe_network();
+                    return Action::Redraw;
+                }
+                for (dev, is_conn, rect) in &h.net_device_btns {
+                    if rect.contains(x, y) {
+                        match toggle_device_connection(dev, *is_conn) {
+                            Ok(()) => {
+                                self.network = probe_network();
+                                self.banner = None;
+                            }
+                            Err(err) => {
+                                let msg = self
+                                    .messages
+                                    .get_with_args("settings-err-command", &[("detail", &err)]);
+                                self.banner = Some((AlertKind::Error, msg));
+                            }
+                        }
+                        return Action::Redraw;
+                    }
+                }
+                if let Some(sr) = h.vol_slider
+                    && sr.contains(x, y)
+                {
+                    self.dragging_vol = true;
+                    let pct = (slider_value_from_x(sr, x) * 100.0).round() as u8;
+                    self.audio.volume_pct = pct;
+                    self.audio.muted = false;
+                    self.mute_anim.set_target(0.0, reduced);
+                    let _ = set_audio_volume(pct);
+                    return self.action_for_state();
+                }
+                if h.mute_switch.is_some_and(|r| r.contains(x, y)) {
+                    let next = !self.audio.muted;
+                    self.audio.muted = next;
+                    self.mute_anim
+                        .set_target(if next { 1.0 } else { 0.0 }, reduced);
+                    if let Err(err) = set_audio_mute(next)
+                        && self.audio.available
+                    {
+                        let msg = self
+                            .messages
+                            .get_with_args("settings-err-command", &[("detail", &err)]);
+                        self.banner = Some((AlertKind::Error, msg));
+                    }
+                    return self.action_for_state();
+                }
+
+                self.action_for_state()
+            }
+            _ => Action::Ignore,
+        }
+    }
+}
+
+impl App for SettingsApp {
+    type Message = ();
+
+    fn event(&mut self, event: Event<Self::Message>) -> Action {
+        match event {
+            Event::Resize(w, h) => {
+                self.size = (w, h);
+                Action::Redraw
+            }
+            Event::Focus(focused) => {
+                self.window_focused = focused;
+                Action::Redraw
+            }
+            Event::Paste(text) if self.search_focused => {
+                self.search.paste(&text);
+                Action::Redraw
+            }
+            Event::AppearanceChanged(a) => {
+                self.appearance = a;
+                self.theme = Theme::for_mode(a.mode);
+                self.theme_seg_anim.set_target(
+                    if a.mode == ThemeMode::Dark { 1.0 } else { 0.0 },
+                    a.reduced_motion,
+                );
+                self.motion_anim
+                    .set_target(if a.reduced_motion { 1.0 } else { 0.0 }, a.reduced_motion);
+                self.transp_anim.set_target(
+                    if a.reduced_transparency { 1.0 } else { 0.0 },
+                    a.reduced_motion,
+                );
+                self.colored_controls_anim.set_target(
+                    if a.colored_window_controls { 1.0 } else { 0.0 },
+                    a.reduced_motion,
+                );
+                self.action_for_state()
+            }
+            Event::Key(k, mods) => self.handle_key(k, mods),
+            Event::Pointer(p, x, y) => self.handle_pointer(p, x, y),
+            Event::Tick(dt) => {
+                let reduced = self.appearance.reduced_motion;
+                if reduced {
+                    self.theme_seg_anim
+                        .snap(if self.appearance.mode == ThemeMode::Dark {
+                            1.0
+                        } else {
+                            0.0
+                        });
+                    self.motion_anim.snap(if self.appearance.reduced_motion {
+                        1.0
+                    } else {
+                        0.0
+                    });
+                    self.transp_anim
+                        .snap(if self.appearance.reduced_transparency {
+                            1.0
+                        } else {
+                            0.0
+                        });
+                    self.colored_controls_anim
+                        .snap(if self.appearance.colored_window_controls {
+                            1.0
+                        } else {
+                            0.0
+                        });
+                    self.sync_dock_springs();
+                    self.wifi_anim
+                        .snap(if self.network.wifi_enabled { 1.0 } else { 0.0 });
+                    self.mute_anim
+                        .snap(if self.audio.muted { 1.0 } else { 0.0 });
+                    self.menu.tick(dt, true);
+                    return Action::Redraw;
+                }
+                self.theme_seg_anim.advance(dt);
+                self.motion_anim.advance(dt);
+                self.transp_anim.advance(dt);
+                self.colored_controls_anim.advance(dt);
+                self.dock_pos_anim.advance(dt);
+                self.dock_style_anim.advance(dt);
+                self.dock_autohide_anim.advance(dt);
+                self.dock_trash_anim.advance(dt);
+                self.dock_indicators_anim.advance(dt);
+                self.wifi_anim.advance(dt);
+                self.mute_anim.advance(dt);
+                self.menu.tick(dt, false);
+                self.action_for_state()
+            }
+            _ => Action::Ignore,
+        }
+    }
+
+    fn draw(&self, canvas: &mut Canvas<'_>) {
+        let (width, height) = self.size;
+        let theme = self.theme;
+        let appearance = self.appearance;
+        let sidebar_w = 232;
+        canvas.window_chrome(
+            width,
+            height,
+            HEADER,
+            Some(WindowSidebar {
+                width: sidebar_w,
+                toolbar_scrolled: false,
+            }),
+            theme,
+            appearance,
+        );
+
+        let mut a11y = A11yTree::default();
+        let prev = self.hits.borrow().clone();
+        let hovered = |r: Rect| self.pointer.is_some_and(|(x, y)| r.contains(x, y));
+
+        let visible_sections = self.filtered_sections();
+        let nav_labels: Vec<String> = visible_sections
+            .iter()
+            .map(|s| self.messages.get(s.label_key()))
+            .collect();
+        let nav_items: Vec<SidebarItem<'_>> = visible_sections
+            .iter()
+            .enumerate()
+            .map(|(i, s)| SidebarItem {
+                id: s.id(),
+                label: &nav_labels[i],
+                icon: s.icon(),
+                icon_color: Some(s.icon_color()),
+                badge: None,
+                active: *s == self.section,
+                disabled: false,
+            })
+            .collect();
+        let groups = [SidebarGroup {
+            title: None,
+            items: &nav_items,
+        }];
+        let hovered_sb = prev
+            .sidebar_items
+            .iter()
+            .find(|(_, r)| hovered(*r))
+            .map(|(id, _)| *id);
+        let sidebar_rect = Rect(4, 0, sidebar_w - 8, height);
+        let sb_layout = draw_sidebar(
+            canvas,
+            &mut a11y,
+            sidebar_rect,
+            &SidebarSpec {
+                id: WidgetId(1),
+                title: None,
+                groups: &groups,
+                hovered: hovered_sb,
+                focused: None,
+                collapsed: false,
+                top_inset: 84,
+                style: SidebarStyle::Integrated {
+                    window_focused: self.window_focused,
+                },
+            },
+            theme,
+            appearance,
+        );
+        let wc = draw_window_controls(
+            canvas,
+            &mut a11y,
+            (14, 19),
+            &WindowControlsSpec {
+                close_id: WidgetId(2),
+                close_label: "Close",
+                minimize_id: Some(WidgetId(3)),
+                minimize_label: "Minimize",
+                maximize_id: Some(WidgetId(4)),
+                maximize_label: "Zoom",
+                window_focused: self.window_focused,
+                pointer: self.pointer,
+                pressed: false,
+            },
+            theme,
+            appearance,
+        );
+        let title = self.messages.get("settings-title");
+        let title_x = wc.group_rect.0 + wc.group_rect.2 + 12;
+        let title_w = (sidebar_rect.0 + sidebar_rect.2 - title_x - 8).max(40);
+        canvas.label(
+            Rect(title_x, 16, title_w, 20),
+            &title,
+            Metrics::FONT_BODY,
+            theme.text,
+        );
+        let search_r = Rect(sidebar_rect.0 + 10, HEADER, sidebar_rect.2 - 20, 30);
+        let search_ph = self.messages.get("settings-search-placeholder");
+        draw_search_field(
+            canvas,
+            &mut a11y,
+            search_r,
+            &self.search,
+            &SearchFieldSpec {
+                id: WidgetId(5),
+                placeholder: &search_ph,
+                keycap: Some("/"),
+                size: ControlSize::Compact,
+                focused: self.window_focused && self.search_focused,
+            },
+            theme,
+            appearance,
+        );
+
+        let main_x = sidebar_w + 20;
+        let main_w = (width - main_x - 20).max(320);
+
+        let sec_title = self.messages.get(self.section.label_key());
+        draw_toolbar_title(canvas, Rect(main_x, 8, main_w, 36), &sec_title, None, theme);
+
+        let mut hits = SettingsHits {
+            sidebar_items: sb_layout.item_rects,
+            search_field: search_r,
+            close_btn: wc.close_rect,
+            minimize_btn: wc.minimize_rect,
+            maximize_btn: wc.maximize_rect,
+            ..Default::default()
+        };
+
+        let mut y = HEADER + 16;
+        if let Some((kind, msg)) = &self.banner {
+            draw_alert(
+                canvas,
+                &mut a11y,
+                Rect(main_x, y, main_w, 42),
+                WidgetId(9),
+                *kind,
+                msg,
+                theme,
+            );
+            y += 54;
+        }
+
+        match self.section {
+            Section::Appearance => {
+                let card = Rect(main_x, y, main_w, 424);
+                draw_settings_card(canvas, card, theme, appearance);
+                let ix = card.0 + 18;
+                let iw = card.2 - 36;
+                let mut cy = card.1 + 16;
+
+                // Row 1: Theme (left label, right-aligned segmented pill)
+                canvas.label(
+                    Rect(ix, cy + 6, (iw - 230).max(80), 22),
+                    &self.messages.get("settings-appearance-theme"),
+                    Metrics::FONT_BODY,
+                    theme.text,
+                );
+                let seg_w = 220.min(iw);
+                let seg_r = Rect(ix + iw - seg_w, cy, seg_w, 34);
+                let light_lbl = self.messages.get("settings-appearance-light");
+                let dark_lbl = self.messages.get("settings-appearance-dark");
+                let opts = [light_lbl.as_str(), dark_lbl.as_str()];
+                let selected = usize::from(self.appearance.mode == ThemeMode::Dark);
+                draw_segmented_control(
+                    canvas,
+                    &mut a11y,
+                    seg_r,
+                    &SegmentedSpec {
+                        id: WidgetId(201),
+                        labels: &opts,
+                        selected,
+                        focused: false,
+                        animated_index: Some(self.theme_seg_anim.value()),
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.theme_seg = Some(seg_r);
+                cy += 48;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 14;
+
+                // Row 2: Glass surface intensity slider
+                let glass_title = self.messages.get("settings-appearance-glass");
+                let glass_desc = self.messages.get("settings-appearance-glass-desc");
+                let glass_pct = format!("{}%", self.appearance.glass_intensity);
+                canvas.label(
+                    Rect(ix, cy, iw - 60, 20),
+                    &glass_title,
+                    Metrics::FONT_BODY,
+                    if appearance.reduced_transparency {
+                        theme.secondary
+                    } else {
+                        theme.text
+                    },
+                );
+                canvas.label(
+                    Rect(ix, cy + 20, iw - 60, 18),
+                    &glass_desc,
+                    Metrics::FONT_CAPTION,
+                    theme.secondary,
+                );
+                cy += 44;
+                let glass_r = Rect(ix, cy, iw, 34);
+                draw_slider(
+                    canvas,
+                    &mut a11y,
+                    glass_r,
+                    &SliderSpec {
+                        id: WidgetId(204),
+                        label: &glass_title,
+                        value: f32::from(self.appearance.glass_intensity) / 100.0,
+                        value_text: Some(&glass_pct),
+                        state: ControlState {
+                            pressed: self.dragging_glass,
+                            hovered: hovered(glass_r),
+                            disabled: appearance.reduced_transparency,
+                            ..Default::default()
+                        },
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.glass_slider = Some(glass_r);
+                let clear_lbl = self.messages.get("settings-appearance-glass-clear");
+                let tinted_lbl = self.messages.get("settings-appearance-glass-tinted");
+                let tw =
+                    canvas.measure_text(&tinted_lbl, Face::Interface, Metrics::FONT_CAPTION) + 4;
+                canvas.label(
+                    Rect(ix, cy + 32, iw / 2, 16),
+                    &clear_lbl,
+                    Metrics::FONT_CAPTION,
+                    theme.secondary,
+                );
+                canvas.label(
+                    Rect(ix + iw - tw, cy + 32, tw, 16),
+                    &tinted_lbl,
+                    Metrics::FONT_CAPTION,
+                    theme.secondary,
+                );
+                cy += 58;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 12;
+
+                // Row 3: Reduced motion (right-aligned switch)
+                let mot_r = Rect(ix, cy, iw, 46);
+                let mot_title = self.messages.get("settings-appearance-motion");
+                let mot_desc = self.messages.get("settings-appearance-motion-desc");
+                draw_switch_row(
+                    canvas,
+                    &mut a11y,
+                    mot_r,
+                    &mot_title,
+                    Some(&mot_desc),
+                    &ToggleSpec {
+                        id: WidgetId(202),
+                        label: &mot_title,
+                        checked: self.appearance.reduced_motion,
+                        indeterminate: false,
+                        state: ControlState {
+                            hovered: hovered(mot_r),
+                            ..Default::default()
+                        },
+                        progress: Some(self.motion_anim.value()),
+                        lift: None,
+                    },
+                    theme,
+                );
+                hits.motion_switch = Some(mot_r);
+                cy += 56;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 12;
+
+                // Row 4: Reduced transparency (right-aligned switch)
+                let tr_r = Rect(ix, cy, iw, 46);
+                let tr_title = self.messages.get("settings-appearance-transparency");
+                let tr_desc = self.messages.get("settings-appearance-transparency-desc");
+                draw_switch_row(
+                    canvas,
+                    &mut a11y,
+                    tr_r,
+                    &tr_title,
+                    Some(&tr_desc),
+                    &ToggleSpec {
+                        id: WidgetId(203),
+                        label: &tr_title,
+                        checked: self.appearance.reduced_transparency,
+                        indeterminate: false,
+                        state: ControlState {
+                            hovered: hovered(tr_r),
+                            ..Default::default()
+                        },
+                        progress: Some(self.transp_anim.value()),
+                        lift: None,
+                    },
+                    theme,
+                );
+                hits.transp_switch = Some(tr_r);
+                cy += 56;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 12;
+
+                // Row 5: Window control style (glass plates vs colored traffic lights)
+                let cc_r = Rect(ix, cy, iw, 46);
+                let cc_title = self.messages.get("settings-appearance-colored-controls");
+                let cc_desc = self
+                    .messages
+                    .get("settings-appearance-colored-controls-desc");
+                draw_switch_row(
+                    canvas,
+                    &mut a11y,
+                    cc_r,
+                    &cc_title,
+                    Some(&cc_desc),
+                    &ToggleSpec {
+                        id: WidgetId(205),
+                        label: &cc_title,
+                        checked: self.appearance.colored_window_controls,
+                        indeterminate: false,
+                        state: ControlState {
+                            hovered: hovered(cc_r),
+                            ..Default::default()
+                        },
+                        progress: Some(self.colored_controls_anim.value()),
+                        lift: None,
+                    },
+                    theme,
+                );
+                hits.colored_controls_switch = Some(cc_r);
+            }
+            Section::Dock => {
+                let card = Rect(main_x, y, main_w, 468);
+                draw_settings_card(canvas, card, theme, appearance);
+                let ix = card.0 + 18;
+                let iw = card.2 - 36;
+                let mut cy = card.1 + 12;
+                let seg_w = 264.min((iw * 3 / 5).max(180)).min(iw);
+
+                // Row 1: Dock icon size slider
+                let size_title = self.messages.get("settings-dock-size");
+                let size_txt = format!("{} px", self.dock.icon_size);
+                canvas.label(
+                    Rect(ix, cy, iw - 70, 20),
+                    &size_title,
+                    Metrics::FONT_BODY,
+                    theme.text,
+                );
+                cy += 20;
+                let size_r = Rect(ix, cy, iw, 32);
+                draw_slider(
+                    canvas,
+                    &mut a11y,
+                    size_r,
+                    &SliderSpec {
+                        id: WidgetId(260),
+                        label: &size_title,
+                        value: dock_size_to_norm(self.dock.icon_size),
+                        value_text: Some(&size_txt),
+                        state: ControlState {
+                            pressed: self.dragging_dock_size,
+                            hovered: hovered(size_r),
+                            ..Default::default()
+                        },
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.dock_size_slider = Some(size_r);
+                let small_lbl = self.messages.get("settings-dock-size-small");
+                let large_lbl = self.messages.get("settings-dock-size-large");
+                let lw =
+                    canvas.measure_text(&large_lbl, Face::Interface, Metrics::FONT_CAPTION) + 4;
+                canvas.label(
+                    Rect(ix, cy + 30, iw / 2, 16),
+                    &small_lbl,
+                    Metrics::FONT_CAPTION,
+                    theme.secondary,
+                );
+                canvas.label(
+                    Rect(ix + iw - lw, cy + 30, lw, 16),
+                    &large_lbl,
+                    Metrics::FONT_CAPTION,
+                    theme.secondary,
+                );
+                cy += 50;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 10;
+
+                // Row 2: Dock magnification slider (0 = Off, 1..=100 = 1.1x..1.65x)
+                let mag_title = self.messages.get("settings-dock-magnification");
+                let mag_off_lbl = self.messages.get("settings-dock-mag-off");
+                let mag_max_lbl = self.messages.get("settings-dock-mag-max");
+                let mag_txt = if self.dock.magnification == 0 {
+                    mag_off_lbl.clone()
+                } else {
+                    format!("{:.1}×", self.dock.magnification_scale())
+                };
+                canvas.label(
+                    Rect(ix, cy, iw - 70, 20),
+                    &mag_title,
+                    Metrics::FONT_BODY,
+                    theme.text,
+                );
+                cy += 20;
+                let mag_r = Rect(ix, cy, iw, 32);
+                draw_slider(
+                    canvas,
+                    &mut a11y,
+                    mag_r,
+                    &SliderSpec {
+                        id: WidgetId(266),
+                        label: &mag_title,
+                        value: f32::from(self.dock.magnification.min(100)) / 100.0,
+                        value_text: Some(&mag_txt),
+                        state: ControlState {
+                            pressed: self.dragging_dock_mag,
+                            hovered: hovered(mag_r),
+                            ..Default::default()
+                        },
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.dock_mag_slider = Some(mag_r);
+                let mw =
+                    canvas.measure_text(&mag_max_lbl, Face::Interface, Metrics::FONT_CAPTION) + 4;
+                canvas.label(
+                    Rect(ix, cy + 30, iw / 2, 16),
+                    &mag_off_lbl,
+                    Metrics::FONT_CAPTION,
+                    theme.secondary,
+                );
+                canvas.label(
+                    Rect(ix + iw - mw, cy + 30, mw, 16),
+                    &mag_max_lbl,
+                    Metrics::FONT_CAPTION,
+                    theme.secondary,
+                );
+                cy += 50;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 10;
+
+                // Row 3: Position on screen (Left | Bottom | Right)
+                canvas.label(
+                    Rect(ix, cy + 6, (iw - seg_w - 12).max(80), 22),
+                    &self.messages.get("settings-dock-position"),
+                    Metrics::FONT_BODY,
+                    theme.text,
+                );
+                let pos_r = Rect(ix + iw - seg_w, cy, seg_w, 34);
+                let pos_l = self.messages.get("settings-dock-pos-left");
+                let pos_b = self.messages.get("settings-dock-pos-bottom");
+                let pos_rt = self.messages.get("settings-dock-pos-right");
+                let pos_opts = [pos_l.as_str(), pos_b.as_str(), pos_rt.as_str()];
+                draw_segmented_control(
+                    canvas,
+                    &mut a11y,
+                    pos_r,
+                    &SegmentedSpec {
+                        id: WidgetId(261),
+                        labels: &pos_opts,
+                        selected: dock_pos_index(self.dock.position),
+                        focused: false,
+                        animated_index: Some(self.dock_pos_anim.value()),
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.dock_pos_seg = Some(pos_r);
+                cy += 44;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 10;
+
+                // Row 4: Style (Floating | Docked)
+                canvas.label(
+                    Rect(ix, cy + 6, (iw - seg_w - 12).max(80), 22),
+                    &self.messages.get("settings-dock-style"),
+                    Metrics::FONT_BODY,
+                    theme.text,
+                );
+                let style_r = Rect(ix + iw - seg_w, cy, seg_w, 34);
+                let st_float = self.messages.get("settings-dock-style-floating");
+                let st_dock = self.messages.get("settings-dock-style-docked");
+                let style_opts = [st_float.as_str(), st_dock.as_str()];
+                draw_segmented_control(
+                    canvas,
+                    &mut a11y,
+                    style_r,
+                    &SegmentedSpec {
+                        id: WidgetId(262),
+                        labels: &style_opts,
+                        selected: usize::from(self.dock.style == DockStyle::Docked),
+                        focused: false,
+                        animated_index: Some(self.dock_style_anim.value()),
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.dock_style_seg = Some(style_r);
+                cy += 44;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 8;
+
+                // Row 5: Auto-hide Dock
+                let ah_r = Rect(ix, cy, iw, 44);
+                let ah_title = self.messages.get("settings-dock-autohide");
+                let ah_desc = self.messages.get("settings-dock-autohide-desc");
+                draw_switch_row(
+                    canvas,
+                    &mut a11y,
+                    ah_r,
+                    &ah_title,
+                    Some(&ah_desc),
+                    &ToggleSpec {
+                        id: WidgetId(263),
+                        label: &ah_title,
+                        checked: self.dock.auto_hide,
+                        indeterminate: false,
+                        state: ControlState {
+                            hovered: hovered(ah_r),
+                            ..Default::default()
+                        },
+                        progress: Some(self.dock_autohide_anim.value()),
+                        lift: None,
+                    },
+                    theme,
+                );
+                hits.dock_autohide_switch = Some(ah_r);
+                cy += 50;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 8;
+
+                // Row 6: Show Trash
+                let tr_r = Rect(ix, cy, iw, 44);
+                let tr_title = self.messages.get("settings-dock-trash");
+                let tr_desc = self.messages.get("settings-dock-trash-desc");
+                draw_switch_row(
+                    canvas,
+                    &mut a11y,
+                    tr_r,
+                    &tr_title,
+                    Some(&tr_desc),
+                    &ToggleSpec {
+                        id: WidgetId(264),
+                        label: &tr_title,
+                        checked: self.dock.show_trash,
+                        indeterminate: false,
+                        state: ControlState {
+                            hovered: hovered(tr_r),
+                            ..Default::default()
+                        },
+                        progress: Some(self.dock_trash_anim.value()),
+                        lift: None,
+                    },
+                    theme,
+                );
+                hits.dock_trash_switch = Some(tr_r);
+                cy += 50;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 8;
+
+                // Row 7: Open app indicators
+                let ind_r = Rect(ix, cy, iw, 44);
+                let ind_title = self.messages.get("settings-dock-indicators");
+                let ind_desc = self.messages.get("settings-dock-indicators-desc");
+                draw_switch_row(
+                    canvas,
+                    &mut a11y,
+                    ind_r,
+                    &ind_title,
+                    Some(&ind_desc),
+                    &ToggleSpec {
+                        id: WidgetId(265),
+                        label: &ind_title,
+                        checked: self.dock.show_indicators,
+                        indeterminate: false,
+                        state: ControlState {
+                            hovered: hovered(ind_r),
+                            ..Default::default()
+                        },
+                        progress: Some(self.dock_indicators_anim.value()),
+                        lift: None,
+                    },
+                    theme,
+                );
+                hits.dock_indicators_switch = Some(ind_r);
+            }
+            Section::Language => {
+                let card = Rect(main_x, y, main_w, 240);
+                draw_settings_card(canvas, card, theme, appearance);
+                let ix = card.0 + 18;
+                let iw = card.2 - 36;
+                let mut cy = card.1 + 18;
+
+                let lang_r = Rect(ix, cy, iw.min(360), 58);
+                let lang_title = self.messages.get("settings-lang-interface");
+                draw_select(
+                    canvas,
+                    &mut a11y,
+                    lang_r,
+                    &SelectSpec {
+                        id: WidgetId(210),
+                        label: &lang_title,
+                        value: LANGUAGES[self.lang_idx].2,
+                        size: ControlSize::Default,
+                        open: self.open_menu == OpenMenu::Language,
+                        state: ControlState {
+                            hovered: hovered(lang_r),
+                            ..Default::default()
+                        },
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.lang_select = Some(lang_r);
+                cy += 74;
+
+                let lay_r = Rect(ix, cy, iw.min(360), 58);
+                let lay_title = self.messages.get("settings-lang-layout");
+                draw_select(
+                    canvas,
+                    &mut a11y,
+                    lay_r,
+                    &SelectSpec {
+                        id: WidgetId(211),
+                        label: &lay_title,
+                        value: LAYOUTS[self.layout_idx].1,
+                        size: ControlSize::Default,
+                        open: self.open_menu == OpenMenu::Layout,
+                        state: ControlState {
+                            hovered: hovered(lay_r),
+                            ..Default::default()
+                        },
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.layout_select = Some(lay_r);
+                cy += 78;
+
+                let save_lbl = self.messages.get("settings-lang-apply");
+                let bw = (canvas.measure_text(&save_lbl, Face::Interface, 14) + 44).max(200);
+                let save_r = Rect(ix, cy, bw.min(iw), 38);
+                draw_button(
+                    canvas,
+                    &mut a11y,
+                    save_r,
+                    &ButtonSpec {
+                        id: WidgetId(212),
+                        label: &save_lbl,
+                        variant: ButtonVariant::Primary,
+                        size: ControlSize::Large,
+                        icon: None,
+                        state: ControlState {
+                            hovered: hovered(save_r),
+                            ..Default::default()
+                        },
+                        spinner_tick: 0,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.lang_save_btn = Some(save_r);
+            }
+            Section::Display => {
+                let card = Rect(main_x, y, main_w, 250);
+                draw_settings_card(canvas, card, theme, appearance);
+                let ix = card.0 + 18;
+                let iw = card.2 - 36;
+                let mut cy = card.1 + 18;
+
+                let out_lbl = format!(
+                    "{}: {} ({} @ {} Hz)",
+                    self.messages.get("settings-display-output"),
+                    self.output.name,
+                    self.output.resolution,
+                    self.output.refresh_hz
+                );
+                canvas.label(
+                    Rect(ix, cy, iw, 22),
+                    &out_lbl,
+                    Metrics::FONT_BODY,
+                    theme.text,
+                );
+                cy += 38;
+
+                canvas.label(
+                    Rect(ix, cy, iw, 20),
+                    &self.messages.get("settings-display-scale"),
+                    Metrics::FONT_SECONDARY,
+                    theme.secondary,
+                );
+                cy += 24;
+                let scale_r = Rect(ix, cy, iw.min(260), 36);
+                let scale_opts = ["100%", "200%"];
+                draw_segmented_control(
+                    canvas,
+                    &mut a11y,
+                    scale_r,
+                    &SegmentedSpec {
+                        id: WidgetId(220),
+                        labels: &scale_opts,
+                        selected: usize::from(self.output.scale >= 2),
+                        focused: false,
+                        animated_index: None,
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.scale_seg = Some(scale_r);
+                cy += 54;
+
+                canvas.label(
+                    Rect(ix, cy, iw, 20),
+                    &self.messages.get("settings-display-rotation"),
+                    Metrics::FONT_SECONDARY,
+                    theme.secondary,
+                );
+                cy += 24;
+                let rot_r = Rect(ix, cy, iw.min(400), 36);
+                let r0 = self.messages.get("settings-display-rot-normal");
+                let r1 = self.messages.get("settings-display-rot-90");
+                let r2 = self.messages.get("settings-display-rot-180");
+                let r3 = self.messages.get("settings-display-rot-270");
+                let rot_opts = [r0.as_str(), r1.as_str(), r2.as_str(), r3.as_str()];
+                let rot_idx = ROTATIONS
+                    .iter()
+                    .position(|t| *t == self.output.transform)
+                    .unwrap_or(0);
+                draw_segmented_control(
+                    canvas,
+                    &mut a11y,
+                    rot_r,
+                    &SegmentedSpec {
+                        id: WidgetId(221),
+                        labels: &rot_opts,
+                        selected: rot_idx,
+                        focused: false,
+                        animated_index: None,
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.rot_seg = Some(rot_r);
+            }
+            Section::Network => {
+                if !self.network.available {
+                    draw_alert(
+                        canvas,
+                        &mut a11y,
+                        Rect(main_x, y, main_w, 44),
+                        WidgetId(230),
+                        AlertKind::Warning,
+                        &self.messages.get("settings-net-unavailable"),
+                        theme,
+                    );
+                } else {
+                    let card_h =
+                        (160 + self.network.devices.len() as i32 * 44).min(height - y - 24);
+                    let card = Rect(main_x, y, main_w, card_h);
+                    draw_settings_card(canvas, card, theme, appearance);
+                    let ix = card.0 + 18;
+                    let iw = card.2 - 36;
+                    let mut cy = card.1 + 16;
+
+                    let status_line = format!(
+                        "{}: {}",
+                        self.messages.get("settings-net-status"),
+                        self.network.state
+                    );
+                    canvas.label(
+                        Rect(ix, cy, iw - 120, 28),
+                        &status_line,
+                        Metrics::FONT_BODY,
+                        theme.text,
+                    );
+                    let ref_lbl = self.messages.get("settings-net-refresh");
+                    let rw = (canvas.measure_text(&ref_lbl, Face::Interface, 13) + 36).max(100);
+                    let ref_r = Rect(ix + iw - rw, cy - 2, rw, 32);
+                    draw_button(
+                        canvas,
+                        &mut a11y,
+                        ref_r,
+                        &ButtonSpec {
+                            id: WidgetId(231),
+                            label: &ref_lbl,
+                            variant: ButtonVariant::Glass,
+                            size: ControlSize::Default,
+                            icon: Some(UiIcon::Refresh),
+                            state: ControlState {
+                                hovered: hovered(ref_r),
+                                ..Default::default()
+                            },
+                            spinner_tick: 0,
+                        },
+                        theme,
+                        appearance,
+                    );
+                    hits.net_refresh_btn = Some(ref_r);
+                    cy += 42;
+
+                    let wifi_r = Rect(ix, cy, iw, 36);
+                    let wifi_lbl = self.messages.get("settings-net-wifi");
+                    draw_switch_row(
+                        canvas,
+                        &mut a11y,
+                        wifi_r,
+                        &wifi_lbl,
+                        None,
+                        &ToggleSpec {
+                            id: WidgetId(232),
+                            label: &wifi_lbl,
+                            checked: self.network.wifi_enabled,
+                            indeterminate: false,
+                            state: ControlState {
+                                hovered: hovered(wifi_r),
+                                ..Default::default()
+                            },
+                            progress: Some(self.wifi_anim.value()),
+                            lift: None,
+                        },
+                        theme,
+                    );
+                    hits.wifi_switch = Some(wifi_r);
+                    cy += 44;
+                    draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                    cy += 10;
+
+                    canvas.text(
+                        Rect(ix, cy, iw, 20),
+                        &self.messages.get("settings-net-devices"),
+                        Face::Interface,
+                        12,
+                        theme.secondary,
+                    );
+                    cy += 24;
+
+                    if self.network.devices.is_empty() {
+                        canvas.text(
+                            Rect(ix, cy, iw, 22),
+                            &self.messages.get("settings-net-no-devices"),
+                            Face::Interface,
+                            13,
+                            theme.secondary,
+                        );
+                    } else {
+                        for (i, dev) in self.network.devices.iter().enumerate() {
+                            if cy + 36 > card.1 + card.3 - 10 {
+                                break;
+                            }
+                            let is_conn = dev.state == "connected";
+                            let info = if dev.connection.is_empty() {
+                                format!("{} ({}) · {}", dev.device, dev.kind, dev.state)
+                            } else {
+                                format!("{} · {} ({})", dev.device, dev.connection, dev.state)
+                            };
+                            canvas.text(
+                                Rect(ix, cy, iw - 140, 32),
+                                &info,
+                                Face::Interface,
+                                13,
+                                theme.text,
+                            );
+                            let act_lbl = if is_conn {
+                                self.messages.get("settings-net-disconnect")
+                            } else {
+                                self.messages.get("settings-net-connect")
+                            };
+                            let bw =
+                                (canvas.measure_text(&act_lbl, Face::Interface, 13) + 28).max(110);
+                            let br = Rect(ix + iw - bw, cy, bw, 32);
+                            draw_button(
+                                canvas,
+                                &mut a11y,
+                                br,
+                                &ButtonSpec {
+                                    id: WidgetId(240 + i as u64),
+                                    label: &act_lbl,
+                                    variant: ButtonVariant::Glass,
+                                    size: ControlSize::Default,
+                                    icon: None,
+                                    state: ControlState {
+                                        hovered: hovered(br),
+                                        ..Default::default()
+                                    },
+                                    spinner_tick: 0,
+                                },
+                                theme,
+                                appearance,
+                            );
+                            hits.net_device_btns.push((dev.device.clone(), is_conn, br));
+                            cy += 42;
+                        }
+                    }
+                }
+            }
+            Section::Sound => {
+                if !self.audio.available {
+                    draw_alert(
+                        canvas,
+                        &mut a11y,
+                        Rect(main_x, y, main_w, 44),
+                        WidgetId(250),
+                        AlertKind::Warning,
+                        &self.messages.get("settings-sound-unavailable"),
+                        theme,
+                    );
+                    y += 56;
+                }
+                let card = Rect(main_x, y, main_w, 218);
+                draw_settings_card(canvas, card, theme, appearance);
+                let ix = card.0 + 18;
+                let iw = card.2 - 36;
+                let mut cy = card.1 + 18;
+
+                let dev_line = format!(
+                    "{}: {}",
+                    self.messages.get("settings-sound-device"),
+                    self.audio.sink_name
+                );
+                canvas.label(
+                    Rect(ix, cy, iw, 22),
+                    &dev_line,
+                    Metrics::FONT_BODY,
+                    theme.text,
+                );
+                cy += 38;
+
+                let vol_lbl = self.messages.get("settings-sound-output");
+                canvas.label(
+                    Rect(ix, cy, iw - 80, 20),
+                    &vol_lbl,
+                    Metrics::FONT_SECONDARY,
+                    theme.secondary,
+                );
+                cy += 24;
+                let pct_txt = format!("{}%", self.audio.volume_pct);
+                let slider_r = Rect(ix, cy, iw.min(420), 40);
+                draw_slider(
+                    canvas,
+                    &mut a11y,
+                    slider_r,
+                    &SliderSpec {
+                        id: WidgetId(251),
+                        label: &vol_lbl,
+                        value: if self.audio.muted {
+                            0.0
+                        } else {
+                            f32::from(self.audio.volume_pct) / 100.0
+                        },
+                        value_text: Some(&pct_txt),
+                        state: ControlState {
+                            pressed: self.dragging_vol,
+                            hovered: hovered(slider_r),
+                            ..Default::default()
+                        },
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.vol_slider = Some(slider_r);
+                cy += 56;
+
+                draw_settings_divider(canvas, Rect(ix, cy - 8, iw, 1), theme);
+                let mute_r = Rect(ix, cy + 4, iw, 36);
+                let mute_lbl = self.messages.get("settings-sound-mute");
+                draw_switch_row(
+                    canvas,
+                    &mut a11y,
+                    mute_r,
+                    &mute_lbl,
+                    None,
+                    &ToggleSpec {
+                        id: WidgetId(252),
+                        label: &mute_lbl,
+                        checked: self.audio.muted,
+                        indeterminate: false,
+                        state: ControlState {
+                            hovered: hovered(mute_r),
+                            ..Default::default()
+                        },
+                        progress: Some(self.mute_anim.value()),
+                        lift: None,
+                    },
+                    theme,
+                );
+                hits.mute_switch = Some(mute_r);
+            }
+        }
+
+        if self.menu.is_visible() {
+            hits.menu_rows = draw_menu(
+                canvas,
+                &mut a11y,
+                WidgetId(300),
+                &self.menu,
+                theme,
+                appearance,
+            )
+            .map(|(_, rows)| rows)
+            .unwrap_or_default();
+        }
+
+        *self.hits.borrow_mut() = hits;
+    }
+}
+
+fn dock_pos_index(pos: DockPosition) -> usize {
+    match pos {
+        DockPosition::Left => 0,
+        DockPosition::Bottom => 1,
+        DockPosition::Right => 2,
+    }
+}
+
+fn dock_size_to_norm(size: u8) -> f32 {
+    let clamped = size.clamp(DOCK_ICON_MIN, DOCK_ICON_MAX);
+    f32::from(clamped - DOCK_ICON_MIN) / f32::from(DOCK_ICON_MAX - DOCK_ICON_MIN)
+}
+
+fn dock_size_from_norm(value: f32) -> u8 {
+    let span = f32::from(DOCK_ICON_MAX - DOCK_ICON_MIN);
+    (f32::from(DOCK_ICON_MIN) + value.clamp(0.0, 1.0) * span)
+        .round()
+        .clamp(f32::from(DOCK_ICON_MIN), f32::from(DOCK_ICON_MAX)) as u8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_all_settings_sections_across_locales_and_themes() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let appearance = Appearance {
+                mode,
+                reduced_motion: false,
+                reduced_transparency: false,
+                glass_intensity: 50,
+                colored_window_controls: false,
+            };
+            for locale in ["en", "uk", "ru"] {
+                let mut app = SettingsApp::new(appearance, locale);
+                app.network.available = true;
+                app.network.state = "connected".to_owned();
+                app.audio.available = true;
+                for sec in Section::ALL {
+                    app.section = sec;
+                    let surface = render_offscreen(WIDTH, HEIGHT, 1, |c| app.draw(c)).unwrap();
+                    assert_eq!(surface.width, WIDTH);
+                }
+                app.search.set_text("dock");
+                assert_eq!(app.filtered_sections(), vec![Section::Dock]);
+                app.search.set_text("sound");
+                if locale == "en" {
+                    assert_eq!(app.filtered_sections(), vec![Section::Sound]);
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,121 @@
+pub mod anim;
+mod canvas;
+mod cursor;
+mod dock;
+#[cfg(feature = "icon-loader")]
+mod icon_loader;
+mod launcher;
+mod wayland;
+pub mod widgets;
+
+pub use anim::{AnimatedValue, SpringValue, ease_out_cubic, lerp, mix_color};
+pub use canvas::{
+    AppBadgeKind, AppIconImage, Appearance, Canvas, Color, Face, FrameCache, GlassStyle, Metrics,
+    OffscreenSurface, Rect, ShadowLevel, Theme, ThemeMode, ToolbarIcon, UiIcon, WindowSidebar,
+    render_offscreen,
+};
+pub use cursor::{CursorShape, CursorSprite};
+pub use dock::{
+    DOCK_HEIGHT, DOCK_ICON_DEFAULT, DOCK_ICON_MAX, DOCK_ICON_MIN, DOCK_MARGIN, DOCK_SURFACE_HEIGHT,
+    DockConfig, DockIndicator, DockItem, DockLayout, DockMetrics, DockMotion, DockPosition,
+    DockStyle, draw_dock, draw_dock_with_config, draw_dock_with_motion,
+};
+#[cfg(feature = "icon-loader")]
+pub use icon_loader::{
+    astraos_brand_icon, load_desktop_icon, load_icon_from_path, load_svg_icon_bytes,
+    resolve_icon_path,
+};
+pub use launcher::{
+    LauncherDir, LauncherItem, LauncherLayout, LauncherMetrics, LauncherSpec, draw_launcher,
+    move_launcher_selection,
+};
+pub use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
+pub use wayland::{
+    Anchor, KeyboardInteractivity, Layer, LayerOptions, LayerPlacement, WindowOptions, run,
+    run_layer, run_lock,
+};
+pub use widgets::{
+    A11yNode, A11yTree, AlertKind, ButtonSpec, ButtonVariant, CONTROL_CENTER_RADIUS, CcCircleSpec,
+    CenterTileSpec, ControlSize, ControlState, DialogLayout, DialogSpec, FocusManager, MenuItem,
+    MenuPlacement, MenuState, ModalLayout, ModalSpec, NotificationCardSpec, PANEL_HEIGHT,
+    POPOVER_RADIUS, PanelItemSpec, PanelStyle, PathBarItem, PillSliderSpec, PopoverRowSpec,
+    PopoverSpec, ProgressSpec, Role, SSD_TITLEBAR_HEIGHT, ScrollState, SearchFieldSpec,
+    SegmentedSpec, SelectSpec, SheetSpec, SidebarGroup, SidebarItem, SidebarLayout, SidebarSpec,
+    SidebarStyle, SliderSpec, SsdTitlebarSpec, StepItem, StepState, TabBarLayout, TabBarSpec,
+    TabItem, TextFieldSpec, TextInputState, TextKeyResult, ToggleSpec, ToolbarItemSpec, WidgetId,
+    WindowControlsLayout, WindowControlsSpec, draw_alert, draw_button, draw_cc_card,
+    draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface, draw_center_tile, draw_checkbox,
+    draw_compact_steps, draw_dialog, draw_lock_clock, draw_menu, draw_modal,
+    draw_named_icon_button, draw_notification_card, draw_panel_item, draw_path_bar,
+    draw_pill_slider, draw_popover, draw_popover_divider, draw_popover_row, draw_popover_section,
+    draw_popover_switch, draw_progress, draw_radio, draw_scroll_edge, draw_scrollbar,
+    draw_search_field, draw_segmented_control, draw_select, draw_settings_card,
+    draw_settings_divider, draw_sheet, draw_sidebar, draw_slider, draw_ssd_titlebar,
+    draw_step_sidebar, draw_switch, draw_switch_row, draw_tab_bar, draw_text_field,
+    draw_toolbar_group, draw_toolbar_title, draw_tooltip, draw_window_controls, menu_bounds,
+    notification_dismiss_bounds, panel_item_width, panel_item_width_ex, pill_slider_track,
+    pill_slider_value_from_x, slider_key_step, slider_value_from_x, ssd_controls_layout,
+};
+
+type Error = Box<dyn std::error::Error>;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pointer {
+    Move,
+    Press,
+    Release,
+    SecondaryPress,
+    SecondaryRelease,
+    Leave,
+    Scroll(f64),
+}
+
+pub enum Event<M> {
+    Resize(i32, i32),
+    Focus(bool),
+    Key(KeyEvent, Modifiers),
+    Pointer(Pointer, i32, i32),
+    Paste(String),
+    AppearanceChanged(Appearance),
+    Message(M),
+    Tick(f32),
+}
+
+#[derive(Default)]
+pub enum Action {
+    #[default]
+    Redraw,
+    Animate,
+    Ignore,
+    Close,
+    Minimize,
+    ToggleMaximize,
+    Move,
+    Copy(String),
+    Paste,
+}
+
+pub trait App {
+    type Message: Send + 'static;
+
+    fn event(&mut self, event: Event<Self::Message>) -> Action;
+    fn draw(&self, canvas: &mut Canvas<'_>);
+
+    fn input_region(&self) -> Option<Rect> {
+        None
+    }
+
+    fn layer_exclusive_zone(&self) -> Option<i32> {
+        None
+    }
+
+    fn layer_placement(&self) -> Option<LayerPlacement> {
+        None
+    }
+
+    fn cursor(&self) -> CursorShape {
+        CursorShape::Default
+    }
+}
+
+pub use smithay_client_toolkit::reexports::calloop::channel;

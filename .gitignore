@@ -1,0 +1,16 @@
+/out/
+/target/
+/work/
+__pycache__/
+*.pyc
+*.iso
+*.iso.sha256
+*.qcow2
+*.img
+*.pkg.tar.*
+*.db.tar.*
+*.files.tar.*
+packages/*/src/
+packages/*/pkg/
+packages/*/*.log
+.DS_Store

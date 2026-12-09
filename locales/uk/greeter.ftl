@@ -1,0 +1,17 @@
+greeter-title = AstraOS
+greeter-subtitle = Увійдіть, щоб запустити робочу сесію
+greeter-label-username = Ім'я користувача
+greeter-placeholder-username = Введіть ім'я користувача
+greeter-label-password = Пароль
+greeter-placeholder-password = Введіть пароль
+greeter-btn-signin = Увійти
+greeter-btn-signing-in = Вхід…
+greeter-btn-reboot = Перезавантажити
+greeter-btn-poweroff = Вимкнути
+greeter-label-language = Мова
+greeter-label-layout = Розкладка
+greeter-err-empty-username = Введіть ім'я користувача для продовження.
+greeter-err-empty-password = Введіть пароль для входу.
+greeter-err-auth-failed = Неправильне ім'я користувача або пароль. Перевірте розкладку й спробуйте ще раз.
+greeter-err-unavailable = Помилка служби входу: { $error }
+greeter-power-err = Не вдалося виконати дію живлення: { $error }

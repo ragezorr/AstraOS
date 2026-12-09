@@ -1,0 +1,13 @@
+post_install() {
+    if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+        plymouth-set-default-theme astraos >/dev/null 2>&1 || true
+    fi
+    cat <<'EOF'
+==> AstraOS Plymouth theme installed.
+==> Rebuild initramfs (`mkinitcpio -P`) after changing the Plymouth theme.
+EOF
+}
+
+post_upgrade() {
+    post_install
+}

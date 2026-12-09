@@ -1,0 +1,21 @@
+[Unit]
+Description=AstraOS live serial console
+ConditionKernelCommandLine=archisobasedir=astraos
+After=astra-live-setup.service astra-live-ready.service
+Conflicts=serial-getty@ttyS0.service
+
+[Service]
+ExecStart=/usr/bin/agetty --noclear --keep-baud 115200,57600,38400,9600 --autologin root ttyS0 linux
+Type=idle
+Restart=always
+UtmpIdentifier=ttyS0
+StandardInput=tty
+StandardOutput=tty
+TTYPath=/dev/ttyS0
+TTYReset=yes
+TTYVHangup=yes
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+
+[Install]
+WantedBy=multi-user.target

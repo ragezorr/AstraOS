@@ -1,0 +1,14 @@
+[package]
+name = "astra-installer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+astra-i18n = { path = "../astra-i18n" }
+astra-install-core = { path = "../astra-install-core" }
+astra-ui = { path = "../astra-ui" }
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

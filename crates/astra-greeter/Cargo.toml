@@ -1,0 +1,10 @@
+[package]
+name = "astra-greeter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+astra-i18n = { path = "../astra-i18n" }
+astra-ui = { path = "../astra-ui" }
+libc = "0.2"

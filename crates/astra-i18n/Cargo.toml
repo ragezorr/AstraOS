@@ -1,0 +1,11 @@
+[package]
+name = "astra-i18n"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fluent-bundle = "0.16"
+
+[dev-dependencies]
+fluent-syntax = "0.12"
