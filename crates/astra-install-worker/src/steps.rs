@@ -1,17 +1,21 @@
+use crate::alongside;
 use crate::mounts::MountGuard;
 use astra_install_core::{
     EFI_PART_SIZE_MIB, InstallPlan, InstallSecrets, discover_disks, format_system_config_toml,
     generate_fstab, generate_locale_gen_entries, partition_path, validate_plan,
 };
-use std::fs;
+use std::fs::{self, File};
 use std::io::Write;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
 
-const DEFAULT_SOURCE_SFS: &str = "/run/archiso/bootmnt/astraos/x86_64/airootfs.sfs";
+const LIVE_SOURCE_IMAGES: &[&str] = &[
+    "/run/archiso/copytoram/airootfs.sfs",
+    "/run/archiso/bootmnt/astraos/x86_64/airootfs.sfs",
+];
 const REQUIRED_HOST_TOOLS: &[&str] = &[
     "wipefs",
     "sfdisk",
@@ -27,34 +31,36 @@ const REQUIRED_HOST_TOOLS: &[&str] = &[
 
 pub struct RuntimeState {
     pub source_sfs: PathBuf,
+    pub shared_efi: bool,
     pub efi_part: String,
     pub root_part: String,
     pub efi_uuid: String,
     pub root_uuid: String,
     pub machine_id: String,
     pub mounts: Option<MountGuard>,
+    disk_lock: Option<File>,
 }
 
 impl RuntimeState {
     pub fn new(plan: &InstallPlan) -> Self {
-        let source_sfs = plan
-            .source_image
-            .as_deref()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_SOURCE_SFS));
         Self {
-            source_sfs,
+            source_sfs: PathBuf::new(),
+            shared_efi: plan.alongside.is_some(),
             efi_part: partition_path(&plan.disk.device_path, 1),
-            root_part: partition_path(&plan.disk.device_path, 2),
+            root_part: partition_path(
+                &plan.disk.device_path,
+                if plan.alongside.is_some() { 3 } else { 2 },
+            ),
             efi_uuid: String::new(),
             root_uuid: String::new(),
             machine_id: String::new(),
             mounts: None,
+            disk_lock: None,
         }
     }
 }
 
-pub fn preflight(plan: &InstallPlan, state: &RuntimeState) -> Result<(), String> {
+fn revalidate_plan(plan: &InstallPlan) -> Result<(), String> {
     let disks = discover_disks().map_err(|e| format!("disk discovery failed: {e}"))?;
     validate_plan(plan, &disks, Path::new("/usr/share/zoneinfo")).map_err(|errs| {
         errs.into_iter()
@@ -62,13 +68,38 @@ pub fn preflight(plan: &InstallPlan, state: &RuntimeState) -> Result<(), String>
             .collect::<Vec<_>>()
             .join("; ")
     })?;
+    Ok(())
+}
 
-    if !state.source_sfs.is_file() {
-        return Err(format!(
-            "base squashfs image not found: {}",
-            state.source_sfs.display()
-        ));
+pub fn preflight(plan: &InstallPlan, state: &mut RuntimeState) -> Result<(), String> {
+    let metadata = fs::metadata(&plan.disk.device_path)
+        .map_err(|e| format!("Could not check the target disk device: {e}"))?;
+    if !metadata.file_type().is_block_device() {
+        return Err("The target is not a block device".into());
     }
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(format!("/run/astra-disk-{}.lock", metadata.rdev()))
+        .map_err(|e| format!("Could not open the installer lock: {e}"))?;
+    lock.try_lock()
+        .map_err(|e| format!("The target disk cannot be locked for installation: {e}"))?;
+    state.disk_lock = Some(lock);
+    revalidate_plan(plan)?;
+    let explicit_source = plan.source_image.as_deref();
+    let candidates = match explicit_source {
+        Some(_) => explicit_source.as_slice(),
+        None => LIVE_SOURCE_IMAGES,
+    };
+    state.source_sfs = candidates
+        .iter()
+        .map(Path::new)
+        .find(|path| path.is_file())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("base squashfs image not found: {}", candidates.join(", ")))?;
 
     for tool in REQUIRED_HOST_TOOLS {
         if !command_exists(tool) {
@@ -76,11 +107,23 @@ pub fn preflight(plan: &InstallPlan, state: &RuntimeState) -> Result<(), String>
         }
     }
 
+    if let Some(alongside) = &plan.alongside {
+        alongside::check(&plan.disk.device_path, alongside)?;
+    }
     Ok(())
 }
 
 pub fn partition_disk(plan: &InstallPlan, state: &RuntimeState) -> Result<(), String> {
     let disk = &plan.disk.device_path;
+    revalidate_plan(plan)?;
+    if let Some(alongside) = &plan.alongside {
+        alongside::partition(disk, alongside)?;
+        wait_for_block_node(&state.root_part)?;
+        if !alongside.matches_partitioned_disk(disk) {
+            return Err("The resulting partition table differs from the confirmed plan".into());
+        }
+        return Ok(());
+    }
     run_cmd("wipefs", &["-a", disk], None)?;
 
     let script = format!(
@@ -100,12 +143,19 @@ pub fn partition_disk(plan: &InstallPlan, state: &RuntimeState) -> Result<(), St
     Ok(())
 }
 
-pub fn format_partitions(state: &mut RuntimeState) -> Result<(), String> {
-    run_cmd(
-        "mkfs.fat",
-        &["-F", "32", "-n", "ASTRA_EFI", &state.efi_part],
-        None,
-    )?;
+pub fn format_partitions(plan: &InstallPlan, state: &mut RuntimeState) -> Result<(), String> {
+    if let Some(alongside) = &plan.alongside
+        && !alongside.matches_partitioned_disk(&plan.disk.device_path)
+    {
+        return Err("The resulting partition table changed before formatting".into());
+    }
+    if !state.shared_efi {
+        run_cmd(
+            "mkfs.fat",
+            &["-F", "32", "-n", "ASTRA_EFI", &state.efi_part],
+            None,
+        )?;
+    }
     run_cmd(
         "mkfs.ext4",
         &["-F", "-L", "astraos-root", &state.root_part],
@@ -122,8 +172,10 @@ pub fn mount_target(state: &mut RuntimeState) -> Result<(), String> {
     let mut guard = MountGuard::new()?;
     let target = guard.root().to_path_buf();
     guard.mount(&state.root_part, &target, Some("ext4"), false)?;
-    let efi_dir = target.join("boot/efi");
-    guard.mount(&state.efi_part, &efi_dir, Some("vfat"), false)?;
+    if !state.shared_efi {
+        let efi_dir = target.join("boot/efi");
+        guard.mount(&state.efi_part, &efi_dir, Some("vfat"), false)?;
+    }
     state.mounts = Some(guard);
     Ok(())
 }
@@ -401,7 +453,16 @@ pub fn build_initramfs(state: &RuntimeState) -> Result<(), String> {
     Ok(())
 }
 
-pub fn install_bootloader(state: &RuntimeState) -> Result<(), String> {
+pub fn install_bootloader(plan: &InstallPlan, state: &mut RuntimeState) -> Result<(), String> {
+    if state.shared_efi {
+        let guard = state
+            .mounts
+            .as_mut()
+            .ok_or("Target filesystem is not mounted")?;
+        let efi = guard.root().join("boot/efi");
+        guard.mount(&state.efi_part, &efi, Some("vfat"), false)?;
+        alongside::check_efi_directory(&efi)?;
+    }
     let target = target_root(state)?;
     let has_plymouth = target.join("usr/lib/initcpio/install/plymouth").is_file()
         && target
@@ -413,19 +474,22 @@ pub fn install_bootloader(state: &RuntimeState) -> Result<(), String> {
     let grub_default = format_grub_default(has_plymouth, has_grub_theme);
     write_file_mode(&target.join("etc/default/grub"), &grub_default, 0o644)?;
 
-    let primary_res = run_chroot(
-        target,
-        &[
-            "/usr/bin/grub-install",
-            "--target=x86_64-efi",
-            "--efi-directory=/boot/efi",
-            "--bootloader-id=AstraOS",
-            "--recheck",
-        ],
-        None,
-    );
-    if primary_res.is_err() {
+    if state.shared_efi {
+        let loader_id = format!("--bootloader-id={}", alongside::bootloader_id());
         run_chroot(
+            target,
+            &[
+                "/usr/bin/grub-install",
+                "--target=x86_64-efi",
+                "--efi-directory=/boot/efi",
+                &loader_id,
+                "--no-nvram",
+                "--recheck",
+            ],
+            None,
+        )?;
+    } else {
+        let primary_res = run_chroot(
             target,
             &[
                 "/usr/bin/grub-install",
@@ -433,23 +497,36 @@ pub fn install_bootloader(state: &RuntimeState) -> Result<(), String> {
                 "--efi-directory=/boot/efi",
                 "--bootloader-id=AstraOS",
                 "--recheck",
+            ],
+            None,
+        );
+        if primary_res.is_err() {
+            run_chroot(
+                target,
+                &[
+                    "/usr/bin/grub-install",
+                    "--target=x86_64-efi",
+                    "--efi-directory=/boot/efi",
+                    "--bootloader-id=AstraOS",
+                    "--recheck",
+                    "--no-nvram",
+                ],
+                None,
+            )?;
+        }
+
+        run_chroot(
+            target,
+            &[
+                "/usr/bin/grub-install",
+                "--target=x86_64-efi",
+                "--efi-directory=/boot/efi",
+                "--removable",
                 "--no-nvram",
             ],
             None,
         )?;
     }
-
-    run_chroot(
-        target,
-        &[
-            "/usr/bin/grub-install",
-            "--target=x86_64-efi",
-            "--efi-directory=/boot/efi",
-            "--removable",
-            "--no-nvram",
-        ],
-        None,
-    )?;
 
     run_chroot(
         target,
@@ -465,7 +542,17 @@ pub fn install_bootloader(state: &RuntimeState) -> Result<(), String> {
     {
         return Err("generated grub.cfg is missing kernel, initramfs, or root UUID".to_owned());
     }
-    if !target.join("boot/efi/EFI/BOOT/BOOTX64.EFI").is_file() {
+    if state.shared_efi {
+        let loader = target
+            .join("boot/efi/EFI")
+            .join(alongside::bootloader_id())
+            .join("grubx64.efi");
+        if !loader.is_file() {
+            return Err("The separate AstraOS EFI loader was not created".into());
+        }
+        run_cmd("sync", &["-f", &loader.to_string_lossy()], None)?;
+        alongside::register_bootloader(&plan.disk.device_path)?;
+    } else if !target.join("boot/efi/EFI/BOOT/BOOTX64.EFI").is_file() {
         return Err(
             "removable fallback EFI binary /boot/efi/EFI/BOOT/BOOTX64.EFI missing".to_owned(),
         );
@@ -597,7 +684,7 @@ fn wait_for_block_node(device: &str) -> Result<(), String> {
     Err(format!("partition device node did not appear: {device}"))
 }
 
-fn query_uuid(device: &str) -> Result<String, String> {
+pub(crate) fn query_uuid(device: &str) -> Result<String, String> {
     let out = run_cmd("blkid", &["-s", "UUID", "-o", "value", device], None)?;
     let uuid = out.trim().to_owned();
     if uuid.is_empty() {
@@ -611,7 +698,11 @@ fn command_exists(program: &str) -> bool {
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
 }
 
-fn run_cmd(program: &str, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String, String> {
+pub(crate) fn run_cmd(
+    program: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+) -> Result<String, String> {
     run_command_inner(program, args, stdin_data, false)
 }
 
@@ -631,6 +722,7 @@ fn run_command_inner(
 ) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    cmd.env("LC_ALL", "C");
     if clean_env {
         cmd.env_clear();
         cmd.env("PATH", "/usr/local/sbin:/usr/local/bin:/usr/bin");

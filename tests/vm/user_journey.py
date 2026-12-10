@@ -110,13 +110,13 @@ def wait_for_exit(proc, timeout=90):
     raise RuntimeError(f"QEMU did not exit within {timeout} s")
 
 
-def base_qmp_cmd(args, variables, serial, qmp_sock):
+def base_qmp_cmd(args, variables, serial, qmp_sock, memory_mib=2048):
     cmd = [args.qemu]
     if args.qemu_data:
         cmd.extend(["-L", str(args.qemu_data)])
     cmd.extend([
         "-machine", "q35,accel=kvm:tcg",
-        "-smp", "2", "-m", "2048",
+        "-smp", "2", "-m", str(memory_mib),
         "-drive", drive(args.ovmf_code, "if=pflash,format=raw,readonly=on"),
         "-drive", drive(variables, "if=pflash,format=raw"),
         "-display", "none", "-nic", "none", "-no-reboot",
@@ -195,7 +195,7 @@ def wait_for_installer_step7(monitor, sample, win_x, win_y, timeout=360):
     wait_for(step7_visible, "graphical installation completion screen", timeout=timeout)
 
 
-def run_graphical_install(args, run_dir, profile, target_img, ovmf_vars):
+def run_graphical_install(args, run_dir, profile, target_img, ovmf_vars, *, use_boot_next=False):
     lang = profile["lang"]
     serial = run_dir / f"serial-live-{lang}.log"
     serial.touch()
@@ -206,18 +206,24 @@ def run_graphical_install(args, run_dir, profile, target_img, ovmf_vars):
         run_dir / f"qemu-live-{lang}.log"
     ).open("wb") as qemu_log:
         qmp_sock = Path(tmpdir) / "qmp.sock"
-        cmd = base_qmp_cmd(args, ovmf_vars, serial, qmp_sock)
+        # With enough memory Archiso copies the image from USB to RAM by default.
+        cmd = base_qmp_cmd(args, ovmf_vars, serial, qmp_sock, memory_mib=4096 if args.usb else 2048)
         cmd.extend([
             "-drive", drive(target_img, "if=none,id=target,format=raw"),
             "-device", "virtio-blk-pci,drive=target,serial=ASTRA-TARGET-01",
         ])
         if args.usb:
+            # The alongside fixture uses UEFI BootNext to leave the existing BootOrder intact.
+            usb = "usb-storage,drive=live"
+            if not use_boot_next:
+                usb += ",bootindex=1"
             cmd.extend([
                 "-device", "qemu-xhci",
                 "-drive", drive(args.iso, "if=none,id=live,format=raw,readonly=on"),
-                "-device", "usb-storage,drive=live,bootindex=1",
-                "-boot", "strict=on",
+                "-device", usb,
             ])
+            if not use_boot_next:
+                cmd.extend(["-boot", "strict=on"])
         else:
             cmd.extend(["-cdrom", str(args.iso), "-boot", "order=d,strict=on"])
         proc = subprocess.Popen(cmd, stdout=qemu_log, stderr=subprocess.STDOUT)
@@ -267,6 +273,13 @@ def run_graphical_install(args, run_dir, profile, target_img, ovmf_vars):
                     time.sleep(0.35)
 
                     # Step 3: Target Disk (first eligible disk pre-selected)
+                    if "alongside_gib" in profile:
+                        x, y = win_x + 260, win_y + 144
+                        monitor.pointer(width, height, x, y, True)
+                        time.sleep(0.12)
+                        monitor.pointer(width, height, x, y, False)
+                        time.sleep(0.25)
+                        qmp_type(monitor, str(profile["alongside_gib"]), enter=False)
                     monitor.call(
                         "screendump",
                         filename=str(run_dir / f"installer-step3-{lang}.png"),
@@ -473,6 +486,14 @@ def run_installed_session(args, run_dir, profile, target_img, ovmf_vars):
                         timeout=25,
                     )
                     result["verified_env"] = expected_line.decode("utf-8")
+                    if expected_root := profile.get("expected_root"):
+                        qmp_type(
+                            monitor,
+                            f"printf '%s\\n' '{TEST_PASSWORD}' | sudo -S sh -c 'findmnt -n -o SOURCE / > /dev/ttyS0'",
+                        )
+                        wait_for(lambda: expected_root.encode() in serial.read_bytes(),
+                                 f"mounted {expected_root} as root", timeout=15)
+                        result["verified_root"] = expected_root
 
                     # 4. Clean poweroff from inside the graphical terminal
                     qmp_type(

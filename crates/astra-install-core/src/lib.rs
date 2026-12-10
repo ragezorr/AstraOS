@@ -1,8 +1,10 @@
+pub mod alongside;
 pub mod disk;
 pub mod plan;
 pub mod protocol;
 pub mod secret;
 
+pub use alongside::{ALONGSIDE_PLAN_VERSION, AlongsideLayout, AlongsidePlan, MIN_ALONGSIDE_GIB};
 pub use disk::{
     DiskEligibility, DiskInfo, DiskRejectReason, EFI_PART_SIZE_MIB, MIN_DISK_BYTES,
     MountedPartition, PartitionInfo, check_disk_eligibility, discover_disks, discover_disks_from,

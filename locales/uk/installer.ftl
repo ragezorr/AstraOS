@@ -12,7 +12,7 @@ installer-failed = Помилка встановлення на етапі { $st
 
 installer-stage-preflight = Перевірка плану встановлення та цільового диска
 installer-stage-partition = Розмітка цільового диска
-installer-stage-format = Форматування розділів EFI та кореневого розділу
+installer-stage-format = Форматування нових розділів
 installer-stage-mount = Монтування цільових файлових систем
 installer-stage-extract = Розгортання базового образу системи
 installer-stage-configure = Налаштування локалі, користувача та системи
@@ -113,3 +113,16 @@ installer-cannot-close-installing = Не можна закрити вікно п
 
 installer-dialog-erase-title = Стерти цільовий диск і почати встановлення?
 installer-dialog-erase-body = Усі дані на { $device } ({ $model }, { $size }, ID: { $disk-id }) буде остаточно видалено. Цю дію неможливо скасувати.
+
+installer-alongside-option = Встановити поруч
+installer-alongside-size = Місце для AstraOS (ГіБ)
+installer-alongside-size-range = Введіть розмір від { $min } до { $max } ГіБ. Вільне місце в ext4 буде перевірено перед записом.
+installer-alongside-unavailable = На цьому диску встановлення поруч недоступне. Виберіть диск GPT із відмонтованими розділами EFI та ext4.
+installer-alongside-invalid-size = Введіть припустимий розмір розділу AstraOS.
+installer-alongside-summary = { $size } ГіБ для AstraOS
+installer-alongside-warning = Зменшити { $device } на { $size } ГіБ, форматувати новий { $root } в ext4 і використати { $efi }. Зробіть резервну копію наявної системи.
+installer-dialog-alongside-title = Зменшити розділ і встановити AstraOS?
+installer-btn-alongside-confirm = Зменшити й встановити
+installer-alongside-confirm-prompt = Введіть «yes», щоб зменшити наявний розділ і розпочати встановлення:
+installer-alongside-disk-subtitle = Виберіть цільовий диск. Щоб зберегти наявну систему, виберіть «Встановити поруч».
+installer-alongside-complete = Вийміть live-носій і виберіть AstraOS-Secondary в меню завантаження UEFI.

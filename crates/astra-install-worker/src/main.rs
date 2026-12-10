@@ -1,3 +1,4 @@
+mod alongside;
 mod mounts;
 mod steps;
 
@@ -132,7 +133,7 @@ fn main() -> ExitCode {
         InstallStage::Preflight,
         DiskWriteState::Untouched,
         fail_ref,
-        || steps::preflight(&request.plan, &state),
+        || steps::preflight(&request.plan, &mut state),
     )
     .is_err()
     {
@@ -154,7 +155,7 @@ fn main() -> ExitCode {
         InstallStage::Format,
         DiskWriteState::ModifiedIncomplete,
         fail_ref,
-        || steps::format_partitions(&mut state),
+        || steps::format_partitions(&request.plan, &mut state),
     )
     .is_err()
     {
@@ -209,7 +210,7 @@ fn main() -> ExitCode {
         InstallStage::Bootloader,
         DiskWriteState::ModifiedIncomplete,
         fail_ref,
-        || steps::install_bootloader(&state),
+        || steps::install_bootloader(&request.plan, &mut state),
     )
     .is_err()
     {

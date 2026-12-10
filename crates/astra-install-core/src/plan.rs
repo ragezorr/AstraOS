@@ -1,3 +1,4 @@
+use crate::alongside::{ALONGSIDE_PLAN_VERSION, AlongsideLayout, AlongsidePlan};
 use crate::disk::{
     DiskEligibility, DiskInfo, DiskRejectReason, EFI_PART_SIZE_MIB, check_disk_eligibility,
     partition_path,
@@ -57,6 +58,8 @@ pub struct InstallPlan {
     pub disk: TargetDiskSpec,
     pub user: UserSpec,
     pub source_image: Option<String>,
+    #[serde(default)]
+    pub alongside: Option<AlongsidePlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +77,7 @@ pub struct InstallPreview {
     pub target: DiskInfo,
     pub partitions: Vec<PartitionPlan>,
     pub summary_size: String,
+    pub alongside: Option<AlongsidePlan>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -102,6 +106,10 @@ pub enum ValidationError {
     DiskMismatch(String),
     #[error("target disk is not eligible ({0})")]
     DiskIneligible(String),
+    #[error("the existing GPT/EFI/ext4 layout changed or is unsupported")]
+    AlongsideLayout,
+    #[error("invalid space requested for AstraOS")]
+    AlongsideSize,
 }
 
 pub fn default_locale_for_language(language: &str) -> &'static str {
@@ -141,7 +149,12 @@ pub fn validate_plan(
 ) -> Result<InstallPreview, Vec<ValidationError>> {
     let mut errors = Vec::new();
 
-    if plan.version != PLAN_VERSION {
+    let expected_version = if plan.alongside.is_some() {
+        ALONGSIDE_PLAN_VERSION
+    } else {
+        PLAN_VERSION
+    };
+    if plan.version != expected_version {
         errors.push(ValidationError::UnsupportedVersion(plan.version));
     }
     if !SUPPORTED_LANGUAGES.contains(&plan.language.as_str()) {
@@ -194,11 +207,27 @@ pub fn validate_plan(
         }
     }
 
+    if errors.is_empty()
+        && let Some(alongside) = &plan.alongside
+    {
+        if AlongsideLayout::inspect(&plan.disk.device_path).as_ref() != Some(&alongside.layout) {
+            errors.push(ValidationError::AlongsideLayout);
+        }
+        if alongside.geometry().is_none() {
+            errors.push(ValidationError::AlongsideSize);
+        }
+    }
     if !errors.is_empty() {
         return Err(errors);
     }
 
-    let target = matched_disk.expect("verified above").clone();
+    Ok(preview_plan(plan, matched_disk.expect("verified above")))
+}
+
+pub fn preview_plan(plan: &InstallPlan, disk: &DiskInfo) -> InstallPreview {
+    let target = disk.clone();
+    let alongside = plan.alongside.clone();
+    let root_number = if alongside.is_some() { 3 } else { 2 };
     let partitions = vec![
         PartitionPlan {
             number: 1,
@@ -209,21 +238,22 @@ pub fn validate_plan(
             mountpoint: "/boot/efi".to_owned(),
         },
         PartitionPlan {
-            number: 2,
-            device_path: partition_path(&target.device_path, 2),
+            number: root_number,
+            device_path: partition_path(&target.device_path, root_number),
             label: "AstraOS".to_owned(),
             filesystem: "ext4".to_owned(),
-            size_mib: None,
+            size_mib: alongside.as_ref().map(|plan| plan.size_gib * 1024),
             mountpoint: "/".to_owned(),
         },
     ];
     let summary_size = format_size_gib(target.size_bytes);
 
-    Ok(InstallPreview {
+    InstallPreview {
         target,
         partitions,
         summary_size,
-    })
+        alongside,
+    }
 }
 
 fn is_valid_locale(locale: &str) -> bool {
@@ -356,6 +386,25 @@ pub fn format_plan_toml(plan: &InstallPlan) -> String {
     let _ = writeln!(out, "username = {}", toml_quote(&plan.user.username));
     let _ = writeln!(out, "full_name = {}", toml_quote(&plan.user.full_name));
     let _ = writeln!(out, "admin = {}", plan.user.admin);
+    if let Some(alongside) = &plan.alongside {
+        let _ = writeln!(out, "\n[alongside]\nsize_gib = {}", alongside.size_gib);
+        let layout = &alongside.layout;
+        let _ = writeln!(
+            out,
+            "\n[alongside.layout]\ndisk_uuid = {}",
+            toml_quote(&layout.disk_uuid)
+        );
+        for (name, partition) in [("efi", &layout.efi), ("existing", &layout.existing)] {
+            let _ = writeln!(out, "\n[alongside.layout.{name}]");
+            let _ = writeln!(out, "uuid = {}", toml_quote(&partition.uuid));
+            let _ = writeln!(out, "part_uuid = {}", toml_quote(&partition.part_uuid));
+            let _ = writeln!(
+                out,
+                "start = {}\nsectors = {}",
+                partition.start, partition.sectors
+            );
+        }
+    }
     out
 }
 
@@ -483,6 +532,7 @@ mod tests {
                 admin: true,
             },
             source_image: None,
+            alongside: None,
         }
     }
 
@@ -564,6 +614,42 @@ mod tests {
             errs.iter()
                 .any(|e| matches!(e, ValidationError::DiskIneligible(_)))
         );
+    }
+
+    #[test]
+    fn alongside_round_trips_without_downgrading_to_an_erase_plan() {
+        use crate::alongside::PartitionIdentity;
+        let disk = sample_disk();
+        let mut plan = sample_plan(&disk);
+        let efi = PartitionIdentity {
+            uuid: "1234-5678".into(),
+            part_uuid: "e1".into(),
+            start: 2048,
+            sectors: 1048576,
+        };
+        let mut existing = efi.clone();
+        existing.part_uuid = "e2".into();
+        existing.start = 1050624;
+        existing.sectors = 200000000;
+        plan.alongside = Some(AlongsidePlan {
+            size_gib: 50,
+            layout: AlongsideLayout {
+                disk_uuid: "abc".into(),
+                efi,
+                existing,
+            },
+        });
+        assert!(
+            validate_plan(&plan, std::slice::from_ref(&disk), fake_zoneinfo().path())
+                .unwrap_err()
+                .contains(&ValidationError::UnsupportedVersion(PLAN_VERSION))
+        );
+        plan.version = ALONGSIDE_PLAN_VERSION;
+        let encoded = format_plan_toml(&plan);
+        assert_eq!(parse_plan_toml(&encoded).unwrap(), plan);
+        let preview = preview_plan(&plan, &disk);
+        assert_eq!(preview.partitions[1].number, 3);
+        assert_eq!(preview.partitions[1].size_mib, Some(50 * 1024));
     }
 
     #[test]

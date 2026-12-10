@@ -4,7 +4,7 @@ use smithay::{
         KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
-        keyboard::{FilterResult, keysyms},
+        keyboard::{FilterResult, Keycode, keysyms},
         pointer::{
             AxisFrame, ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
             RelativeMotionEvent,
@@ -33,100 +33,7 @@ impl Astra {
         self.needs_redraw = true;
         match event {
             InputEvent::Keyboard { event, .. } => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let time = Event::time_msec(&event);
-
-                #[derive(Clone, Copy)]
-                enum Shortcut {
-                    Terminal,
-                    Files,
-                    Installer,
-                    Launcher,
-                    Panel,
-                    Dock,
-                    Lock,
-                    Close,
-                    Minimize,
-                }
-                let block_shortcuts = self.greeter_mode || self.lock_active;
-                let action = self.seat.get_keyboard().unwrap().input(
-                    self,
-                    event.key_code(),
-                    event.state(),
-                    serial,
-                    time,
-                    |_, modifiers, key| {
-                        if block_shortcuts {
-                            return FilterResult::Forward;
-                        }
-                        match (modifiers.logo, key.modified_sym().raw()) {
-                            (true, keysyms::KEY_Return) => {
-                                FilterResult::Intercept(Shortcut::Terminal)
-                            }
-                            (true, keysyms::KEY_e | keysyms::KEY_E) => {
-                                FilterResult::Intercept(Shortcut::Files)
-                            }
-                            (true, keysyms::KEY_i | keysyms::KEY_I) => {
-                                FilterResult::Intercept(Shortcut::Installer)
-                            }
-                            (true, keysyms::KEY_space | keysyms::KEY_d | keysyms::KEY_D) => {
-                                FilterResult::Intercept(Shortcut::Launcher)
-                            }
-                            (true, keysyms::KEY_F2) => FilterResult::Intercept(Shortcut::Panel),
-                            (true, keysyms::KEY_F3) => FilterResult::Intercept(Shortcut::Dock),
-                            (true, keysyms::KEY_l | keysyms::KEY_L) => {
-                                FilterResult::Intercept(Shortcut::Lock)
-                            }
-                            (true, keysyms::KEY_q | keysyms::KEY_Q) => {
-                                FilterResult::Intercept(Shortcut::Close)
-                            }
-                            (true, _)
-                                if key.raw_latin_sym_or_raw_current_sym().is_some_and(|sym| {
-                                    matches!(sym.raw(), keysyms::KEY_m | keysyms::KEY_M)
-                                }) =>
-                            {
-                                FilterResult::Intercept(Shortcut::Minimize)
-                            }
-                            _ => FilterResult::Forward,
-                        }
-                    },
-                );
-                if event.state() == KeyState::Pressed {
-                    match action {
-                        Some(Shortcut::Terminal) => self.open_terminal = true,
-                        Some(Shortcut::Files) => self.open_files = true,
-                        Some(Shortcut::Installer) => self.open_installer = true,
-                        Some(Shortcut::Launcher) => self.open_launcher = true,
-                        Some(Shortcut::Panel) => {
-                            self.focus_shell_bar(crate::state::PANEL_NAMESPACE, true)
-                        }
-                        Some(Shortcut::Dock) => {
-                            self.focus_shell_bar(crate::dock::DOCK_NAMESPACE, true)
-                        }
-                        Some(Shortcut::Lock) => self.open_lock = true,
-                        Some(action @ (Shortcut::Close | Shortcut::Minimize)) => {
-                            let surface = self
-                                .seat
-                                .get_keyboard()
-                                .and_then(|keyboard| keyboard.current_focus())
-                                .and_then(|focus| {
-                                    self.space
-                                        .elements()
-                                        .filter_map(smithay::desktop::Window::toplevel)
-                                        .find(|surface| surface.wl_surface() == &focus)
-                                        .cloned()
-                                });
-                            if let Some(surface) = surface {
-                                if matches!(action, Shortcut::Minimize) {
-                                    self.minimize_dock_window(&surface);
-                                } else {
-                                    surface.send_close();
-                                }
-                            }
-                        }
-                        None => {}
-                    }
-                }
+                self.process_key_event(event.key_code(), event.state(), Event::time_msec(&event));
             }
             InputEvent::PointerMotion { event, .. } => {
                 if let Some(pointer) = self.seat.get_pointer() {
@@ -340,6 +247,105 @@ impl Astra {
         }
     }
 
+    pub(crate) fn process_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
+        #[derive(Clone, Copy)]
+        enum Shortcut {
+            Terminal,
+            Files,
+            Installer,
+            Launcher,
+            Panel,
+            Dock,
+            Lock,
+            Close,
+            Minimize,
+        }
+
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let serial = SERIAL_COUNTER.next_serial();
+        let prev_layout = keyboard.modifier_state().serialized.layout_effective;
+        let block_shortcuts = self.greeter_mode || self.lock_active;
+        let action = keyboard.input(
+            self,
+            keycode,
+            key_state,
+            serial,
+            time,
+            |_, modifiers, key| {
+                if block_shortcuts {
+                    return FilterResult::Forward;
+                }
+                match (modifiers.logo, key.modified_sym().raw()) {
+                    (true, keysyms::KEY_Return) => FilterResult::Intercept(Shortcut::Terminal),
+                    (true, keysyms::KEY_e | keysyms::KEY_E) => {
+                        FilterResult::Intercept(Shortcut::Files)
+                    }
+                    (true, keysyms::KEY_i | keysyms::KEY_I) => {
+                        FilterResult::Intercept(Shortcut::Installer)
+                    }
+                    (true, keysyms::KEY_space | keysyms::KEY_d | keysyms::KEY_D) => {
+                        FilterResult::Intercept(Shortcut::Launcher)
+                    }
+                    (true, keysyms::KEY_F2) => FilterResult::Intercept(Shortcut::Panel),
+                    (true, keysyms::KEY_F3) => FilterResult::Intercept(Shortcut::Dock),
+                    (true, keysyms::KEY_l | keysyms::KEY_L) => {
+                        FilterResult::Intercept(Shortcut::Lock)
+                    }
+                    (true, keysyms::KEY_q | keysyms::KEY_Q) => {
+                        FilterResult::Intercept(Shortcut::Close)
+                    }
+                    (true, _)
+                        if key.raw_latin_sym_or_raw_current_sym().is_some_and(|sym| {
+                            matches!(sym.raw(), keysyms::KEY_m | keysyms::KEY_M)
+                        }) =>
+                    {
+                        FilterResult::Intercept(Shortcut::Minimize)
+                    }
+                    _ => FilterResult::Forward,
+                }
+            },
+        );
+        if keyboard.modifier_state().serialized.layout_effective != prev_layout {
+            self.notify_panel_refresh();
+        }
+        if key_state == KeyState::Pressed {
+            match action {
+                Some(Shortcut::Terminal) => self.open_terminal = true,
+                Some(Shortcut::Files) => self.open_files = true,
+                Some(Shortcut::Installer) => self.open_installer = true,
+                Some(Shortcut::Launcher) => self.open_launcher = true,
+                Some(Shortcut::Panel) => self.focus_shell_bar(crate::state::PANEL_NAMESPACE, true),
+                Some(Shortcut::Dock) => {
+                    self.focus_shell_bar(crate::dock::DOCK_NAMESPACE, true)
+                }
+                Some(Shortcut::Lock) => self.open_lock = true,
+                Some(action @ (Shortcut::Close | Shortcut::Minimize)) => {
+                    let surface = self
+                        .seat
+                        .get_keyboard()
+                        .and_then(|keyboard| keyboard.current_focus())
+                        .and_then(|focus| {
+                            self.space
+                                .elements()
+                                .filter_map(smithay::desktop::Window::toplevel)
+                                .find(|surface| surface.wl_surface() == &focus)
+                                .cloned()
+                        });
+                    if let Some(surface) = surface {
+                        if matches!(action, Shortcut::Minimize) {
+                            self.minimize_dock_window(&surface);
+                        } else {
+                            surface.send_close();
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
     fn move_pointer_with_relative(
         &mut self,
         mut location: smithay::utils::Point<f64, smithay::utils::Logical>,
@@ -413,5 +419,51 @@ impl Astra {
             }
             pointer.frame(self);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
+
+    #[test]
+    fn alt_shift_toggles_xkb_layout_and_notifies_panel_refresh() {
+        let runtime = std::env::temp_dir().join(format!("astra-xkb-test-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        // Safe in unit test setup: sets a dedicated runtime directory for Wayland socket binding.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let mut state = Astra::new(&mut event_loop, display, None, false).unwrap();
+        state.set_xkb_layout("us,ru").unwrap();
+        let base_seq = state.panel_refresh_seq;
+        assert_eq!(state.active_xkb(), "us");
+
+        // Evdev keycodes (+8 for XKB): LeftAlt = 56 -> 64, LeftShift = 42 -> 50.
+        let alt_l = Keycode::from(56u32 + 8);
+        let shift_l = Keycode::from(42u32 + 8);
+        state.process_key_event(alt_l, KeyState::Pressed, 1);
+        state.process_key_event(shift_l, KeyState::Pressed, 2);
+        state.process_key_event(shift_l, KeyState::Released, 3);
+        state.process_key_event(alt_l, KeyState::Released, 4);
+
+        assert_eq!(state.active_xkb(), "ru");
+        assert!(state.panel_refresh_seq > base_seq);
+        assert!(state.panel_dirty);
+
+        let seq_after_first = state.panel_refresh_seq;
+        state.process_key_event(alt_l, KeyState::Pressed, 5);
+        state.process_key_event(shift_l, KeyState::Pressed, 6);
+        state.process_key_event(shift_l, KeyState::Released, 7);
+        state.process_key_event(alt_l, KeyState::Released, 8);
+
+        assert_eq!(state.active_xkb(), "us");
+        assert!(state.panel_refresh_seq > seq_after_first);
+
+        let _ = std::fs::remove_dir_all(&runtime);
     }
 }

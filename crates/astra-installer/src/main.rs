@@ -2,11 +2,12 @@ mod gui;
 
 use astra_i18n::Messages;
 use astra_install_core::{
-    DiskInfo, DiskRejectReason, DiskWriteState, InstallPlan, InstallPreview, InstallSecrets,
-    InstallStage, SecretString, TargetDiskSpec, UserSpec, WorkerEvent, WorkerRequest,
-    check_disk_eligibility, default_console_keymap, default_keymap_for_language,
-    default_locale_for_language, discover_disks, encode_worker_request, format_disks_toml,
-    format_size_gib, parse_plan_toml, parse_worker_event, validate_password, validate_plan,
+    ALONGSIDE_PLAN_VERSION, AlongsideLayout, AlongsidePlan, DiskInfo, DiskRejectReason,
+    DiskWriteState, InstallPlan, InstallPreview, InstallSecrets, InstallStage, SecretString,
+    TargetDiskSpec, UserSpec, WorkerEvent, WorkerRequest, check_disk_eligibility,
+    default_console_keymap, default_keymap_for_language, default_locale_for_language,
+    discover_disks, encode_worker_request, format_disks_toml, format_size_gib, parse_plan_toml,
+    parse_worker_event, validate_password, validate_plan,
 };
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -40,6 +41,7 @@ struct PlanArgs {
     username: Option<String>,
     full_name: Option<String>,
     source_image: Option<String>,
+    alongside_gib: Option<u64>,
     admin: bool,
 }
 
@@ -74,8 +76,8 @@ fn print_usage() {
          \t(default) Launch graphical installation wizard\n\
          \tgui [--locale en|uk|ru] [--theme light|dark] [--mock-disks] [--snapshot FILE]\n\
          \tdisks [--format text|toml]\n\
-         \tpreview [--plan FILE | --disk DEV --username USER ...]\n\
-         \tinstall [--plan FILE | --disk DEV --username USER ...] [--yes] [--password-fd N | --password-stdin]"
+         \tpreview [--plan FILE | --disk DEV --username USER [--alongside-gib GIB] ...]\n\
+         \tinstall [--plan FILE | --disk DEV --username USER [--alongside-gib GIB] ...] [--yes] [--password-fd N | --password-stdin]"
     );
 }
 
@@ -222,7 +224,12 @@ fn cmd_install_with(
     write_preview(output, &messages, &preview);
 
     if !auto_yes {
-        let _ = write!(output, "{} ", messages.get("installer-confirm-prompt"));
+        let key = if plan.alongside.is_some() {
+            "installer-alongside-confirm-prompt"
+        } else {
+            "installer-confirm-prompt"
+        };
+        let _ = write!(output, "{} ", messages.get(key));
         let _ = output.flush();
         let mut reply = String::new();
         let read_ok = input.read_line(&mut reply).is_ok();
@@ -279,6 +286,10 @@ fn parse_plan_flags(
             }
             "--disk" => {
                 plan.disk = Some(take_value(args, &mut i, "--disk")?);
+            }
+            "--alongside-gib" => {
+                let raw = take_value(args, &mut i, "--alongside-gib")?;
+                plan.alongside_gib = Some(raw.parse().map_err(|_| "invalid --alongside-gib")?);
             }
             "--language" => {
                 plan.language = Some(take_value(args, &mut i, "--language")?);
@@ -365,6 +376,10 @@ fn build_and_validate_plan(
     zoneinfo_dir: &Path,
 ) -> Result<(InstallPlan, InstallPreview), ExitCode> {
     let plan = if let Some(path) = &args.plan_file {
+        if args.alongside_gib.is_some() {
+            eprintln!("--alongside-gib cannot override the layout in --plan");
+            return Err(ExitCode::from(1));
+        }
         let content = match fs::read_to_string(path) {
             Ok(c) => c,
             Err(err) => {
@@ -422,8 +437,23 @@ fn build_and_validate_plan(
             }
         };
 
+        let alongside = match args.alongside_gib {
+            Some(size_gib) => {
+                let Some(layout) = AlongsideLayout::inspect(disk_dev) else {
+                    let messages = Messages::new(&language);
+                    eprintln!("{}", messages.get("installer-alongside-unavailable"));
+                    return Err(ExitCode::from(1));
+                };
+                Some(AlongsidePlan { size_gib, layout })
+            }
+            None => None,
+        };
         InstallPlan {
-            version: 1,
+            version: if alongside.is_some() {
+                ALONGSIDE_PLAN_VERSION
+            } else {
+                astra_install_core::plan::PLAN_VERSION
+            },
             language,
             locale,
             keymap,
@@ -437,6 +467,7 @@ fn build_and_validate_plan(
                 admin: args.admin,
             },
             source_image: args.source_image.clone(),
+            alongside,
         }
     };
 
@@ -473,6 +504,10 @@ fn write_preview(output: &mut dyn Write, messages: &Messages, preview: &InstallP
         )
     );
     let _ = writeln!(output, "{}", messages.get("installer-partitions-header"));
+    if let Some(text) = alongside_warning(messages, preview) {
+        let _ = writeln!(output, "  {text}");
+        return;
+    }
     let _ = writeln!(output, "  {}", messages.get("installer-partition-efi"));
     let _ = writeln!(output, "  {}", messages.get("installer-partition-root"));
     let _ = writeln!(
@@ -488,6 +523,20 @@ fn write_preview(output: &mut dyn Write, messages: &Messages, preview: &InstallP
             ]
         )
     );
+}
+
+fn alongside_warning(messages: &Messages, preview: &InstallPreview) -> Option<String> {
+    let plan = preview.alongside.as_ref()?;
+    let disk = &preview.target.device_path;
+    Some(messages.get_with_args(
+        "installer-alongside-warning",
+        &[
+            ("device", &astra_install_core::partition_path(disk, 2)),
+            ("size", &plan.size_gib.to_string()),
+            ("root", &astra_install_core::partition_path(disk, 3)),
+            ("efi", &astra_install_core::partition_path(disk, 1)),
+        ],
+    ))
 }
 
 fn read_password(source: &PasswordSource, input: &mut dyn BufRead) -> Result<SecretString, String> {
@@ -705,6 +754,8 @@ pub(crate) fn format_validation_error(
         E::DiskMismatch(v) => {
             messages.get_with_args("installer-err-disk-mismatch", &[("device", v)])
         }
+        E::AlongsideLayout => messages.get("installer-alongside-unavailable"),
+        E::AlongsideSize => messages.get("installer-alongside-invalid-size"),
         E::DiskIneligible(v) => {
             messages.get_with_args("installer-err-disk-ineligible", &[("reason", v)])
         }

@@ -359,6 +359,19 @@ impl Astra {
         self.panel_dirty = true;
     }
 
+    pub fn active_xkb(&self) -> &str {
+        let group = self.seat.get_keyboard().map_or(0, |keyboard| {
+            keyboard.modifier_state().serialized.layout_effective as usize
+        });
+        let mut layouts = self.current_xkb.split(',');
+        let first = layouts.next().unwrap_or("us");
+        if group == 0 {
+            first
+        } else {
+            layouts.nth(group - 1).unwrap_or(first)
+        }
+    }
+
     pub fn publish_panel(&mut self) {
         if !std::mem::take(&mut self.panel_dirty) || self.panel_watchers.is_empty() {
             return;
@@ -786,17 +799,7 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
         } else if trimmed == "get-xkb" {
             let _ = writeln!(stream, "{}", state.current_xkb);
         } else if trimmed == "get-active-xkb" {
-            let group = state.seat.get_keyboard().map_or(0, |keyboard| {
-                keyboard.modifier_state().serialized.layout_effective as usize
-            });
-            let mut layouts = state.current_xkb.split(',');
-            let first = layouts.next().unwrap_or("us");
-            let active = if group == 0 {
-                first
-            } else {
-                layouts.nth(group - 1).unwrap_or(first)
-            };
-            let _ = writeln!(stream, "{active}");
+            let _ = writeln!(stream, "{}", state.active_xkb());
         } else if trimmed == "unfocus-panel" {
             state.focus_shell_bar(PANEL_NAMESPACE, false);
         } else if trimmed == "unfocus-dock" {

@@ -14,6 +14,8 @@ const LIVE_MOUNTPOINTS: &[&str] = &[
     "/run/archiso/airootfs",
     "/",
 ];
+const LIVE_RAM_MOUNTPOINT: &str = "/run/archiso/copytoram";
+const LIVE_USB_LABEL_LINK: &str = "/dev/disk/by-label/ASTRAOS_LIVE";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountedPartition {
@@ -224,6 +226,21 @@ pub fn discover_disks_from(
         {
             live_disks.insert(live_disk);
         }
+    }
+
+    // Archiso releases the boot mount after copying the filesystem to RAM.
+    if mounts
+        .iter()
+        .any(|mount| mount.mountpoint == LIVE_RAM_MOUNTPOINT)
+        && let Some(live_disk) = trace_live_disk(
+            LIVE_USB_LABEL_LINK,
+            &mounts,
+            &part_to_disk,
+            &sys_block,
+            dev_root,
+        )
+    {
+        live_disks.insert(live_disk);
     }
 
     let by_id_map = collect_by_id_map(by_id_dir, dev_root);

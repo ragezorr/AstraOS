@@ -309,6 +309,7 @@ mod tests {
                     admin: true,
                 },
                 source_image: None,
+                alongside: None,
             },
             secrets: InstallSecrets {
                 user_password: SecretString::new("pass\"with\\specials!"),

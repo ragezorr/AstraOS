@@ -42,15 +42,34 @@ impl MountGuard {
         fstype: Option<&str>,
         bind: bool,
     ) -> Result<(), String> {
+        let mut options = Vec::new();
+        if bind {
+            options.push("--bind");
+        } else if let Some(fs_name) = fstype {
+            options.extend(["-t", fs_name]);
+        }
+        self.mount_with_options(source, target, &options)
+    }
+
+    pub fn mount_read_only(
+        &mut self,
+        source: &str,
+        target: &Path,
+        fstype: &str,
+    ) -> Result<(), String> {
+        self.mount_with_options(source, target, &["-t", fstype, "-o", "ro"])
+    }
+
+    fn mount_with_options(
+        &mut self,
+        source: &str,
+        target: &Path,
+        options: &[&str],
+    ) -> Result<(), String> {
         fs::create_dir_all(target)
             .map_err(|e| format!("failed to create mountpoint {}: {e}", target.display()))?;
         let mut cmd = Command::new("mount");
-        if bind {
-            cmd.arg("--bind");
-        } else if let Some(fs_name) = fstype {
-            cmd.args(["-t", fs_name]);
-        }
-        cmd.arg(source).arg(target);
+        cmd.args(options).arg(source).arg(target);
 
         let output = cmd
             .output()

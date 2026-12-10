@@ -679,44 +679,126 @@ pub fn set_bluetooth_enabled(enable: bool) -> bool {
 }
 
 pub fn probe_backlight() -> Option<u8> {
-    let dir = fs::read_dir("/sys/class/backlight").ok()?;
-    for entry in dir.flatten() {
-        let p = entry.path();
-        let cur: u64 = fs::read_to_string(p.join("brightness"))
-            .ok()?
+    probe_backlight_in(Path::new("/sys/class/backlight"))
+}
+
+pub fn set_backlight_pct(pct: u8) -> bool {
+    set_backlight_pct_in(
+        Path::new("/sys/class/backlight"),
+        pct,
+        set_backlight_via_logind,
+    )
+}
+
+fn backlight_entries(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<PathBuf> = read_dir
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.join("max_brightness").is_file())
+        .collect();
+    entries.sort_by_key(|path| {
+        let rank = match fs::read_to_string(path.join("type"))
+            .unwrap_or_default()
             .trim()
-            .parse()
-            .ok()?;
-        let max: u64 = fs::read_to_string(p.join("max_brightness"))
-            .ok()?
-            .trim()
-            .parse()
-            .ok()?;
-        if max > 0 {
-            return Some(((cur * 100 + max / 2) / max).min(100) as u8);
-        }
+        {
+            "raw" => 0u8,
+            "platform" => 1,
+            "firmware" => 2,
+            _ => 3,
+        };
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_owned();
+        (rank, name)
+    });
+    entries
+}
+
+fn probe_backlight_in(dir: &Path) -> Option<u8> {
+    for p in backlight_entries(dir) {
+        let Some(cur) = fs::read_to_string(p.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(max) = fs::read_to_string(p.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&m| m > 0)
+        else {
+            continue;
+        };
+        return Some(((cur * 100 + max / 2) / max).min(100) as u8);
     }
     None
 }
 
-pub fn set_backlight_pct(pct: u8) -> bool {
-    let Ok(dir) = fs::read_dir("/sys/class/backlight") else {
-        return false;
-    };
+fn set_backlight_pct_in(
+    dir: &Path,
+    pct: u8,
+    mut logind_fallback: impl FnMut(&str, u32) -> bool,
+) -> bool {
     let clamped = u64::from(pct.clamp(5, 100));
-    for entry in dir.flatten() {
-        let p = entry.path();
-        if let Ok(max_s) = fs::read_to_string(p.join("max_brightness"))
-            && let Ok(max) = max_s.trim().parse::<u64>()
-            && max > 0
+    for p in backlight_entries(dir) {
+        let Ok(max_s) = fs::read_to_string(p.join("max_brightness")) else {
+            continue;
+        };
+        let Ok(max) = max_s.trim().parse::<u64>() else {
+            continue;
+        };
+        if max == 0 {
+            continue;
+        }
+        let target = (max * clamped / 100).max(1).min(max);
+        if fs::write(p.join("brightness"), target.to_string()).is_ok() {
+            return true;
+        }
+        if let Some(name) = p.file_name().and_then(|n| n.to_str())
+            && let Ok(target_u32) = u32::try_from(target)
+            && logind_fallback(name, target_u32)
         {
-            let target = (max * clamped / 100).max(1).min(max);
-            if fs::write(p.join("brightness"), target.to_string()).is_ok() {
-                return true;
-            }
+            return true;
         }
     }
     false
+}
+
+fn set_backlight_via_logind(name: &str, brightness: u32) -> bool {
+    let Ok(conn) = zbus::blocking::Connection::system() else {
+        return false;
+    };
+    let session_path = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .ok()
+    .and_then(|mgr| {
+        mgr.call::<_, _, zbus::zvariant::OwnedObjectPath>("GetSessionByPID", &(std::process::id(),))
+            .ok()
+    })
+    .unwrap_or_else(|| {
+        zbus::zvariant::OwnedObjectPath::try_from("/org/freedesktop/login1/session/auto")
+            .expect("valid static logind session path")
+    });
+    let Ok(session) = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.login1",
+        session_path,
+        "org.freedesktop.login1.Session",
+    ) else {
+        return false;
+    };
+    session
+        .call::<_, _, ()>("SetBrightness", &("backlight", name, brightness))
+        .is_ok()
 }
 
 pub fn probe_low_power() -> Option<bool> {
@@ -1316,5 +1398,48 @@ Video
         assert!(sinks[0].active);
         assert_eq!(sinks[1].id, 58);
         assert!(!sinks[1].active);
+    }
+
+    #[test]
+    fn backlight_prefers_raw_device_and_falls_back_to_logind_when_unwritable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = env::temp_dir().join(format!("astra-backlight-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let fw = root.join("acpi_video0");
+        let raw = root.join("intel_backlight");
+        fs::create_dir_all(&fw).unwrap();
+        fs::create_dir_all(&raw).unwrap();
+
+        fs::write(fw.join("type"), "firmware\n").unwrap();
+        fs::write(fw.join("brightness"), "10\n").unwrap();
+        fs::write(fw.join("max_brightness"), "100\n").unwrap();
+
+        fs::write(raw.join("type"), "raw\n").unwrap();
+        fs::write(raw.join("brightness"), "500\n").unwrap();
+        fs::write(raw.join("max_brightness"), "1000\n").unwrap();
+
+        assert_eq!(probe_backlight_in(&root), Some(50));
+
+        assert!(set_backlight_pct_in(&root, 75, |_, _| panic!(
+            "should write directly"
+        )));
+        assert_eq!(fs::read_to_string(raw.join("brightness")).unwrap(), "750");
+
+        let mut perms = fs::metadata(raw.join("brightness")).unwrap().permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(raw.join("brightness"), perms).unwrap();
+
+        let mut called = None;
+        assert!(set_backlight_pct_in(&root, 40, |name, value| {
+            called = Some((name.to_owned(), value));
+            true
+        }));
+        assert_eq!(called, Some(("intel_backlight".to_owned(), 400)));
+
+        let mut perms = fs::metadata(raw.join("brightness")).unwrap().permissions();
+        perms.set_mode(0o644);
+        let _ = fs::set_permissions(raw.join("brightness"), perms);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -12,7 +12,7 @@ installer-failed = Installation failed at stage { $stage }: { $error }. Disk sta
 
 installer-stage-preflight = Verifying installation plan and target disk
 installer-stage-partition = Partitioning target disk
-installer-stage-format = Formatting EFI and root partitions
+installer-stage-format = Formatting new partitions
 installer-stage-mount = Mounting target filesystems
 installer-stage-extract = Extracting base system image
 installer-stage-configure = Configuring locale, user, and system settings
@@ -113,3 +113,16 @@ installer-cannot-close-installing = Cannot close window while writing to disk.
 
 installer-dialog-erase-title = Erase target disk and install?
 installer-dialog-erase-body = All data on { $device } ({ $model }, { $size }, ID: { $disk-id }) will be permanently destroyed. This action cannot be undone.
+
+installer-alongside-option = Install alongside
+installer-alongside-size = Space for AstraOS (GiB)
+installer-alongside-size-range = Enter a size from { $min } to { $max } GiB. Available space on ext4 is checked before writing.
+installer-alongside-unavailable = This layout is unavailable for installation alongside. Select an unmounted GPT disk with EFI and ext4 partitions.
+installer-alongside-invalid-size = Enter a valid partition size for AstraOS.
+installer-alongside-summary = { $size } GiB for AstraOS
+installer-alongside-warning = Shrink { $device } by { $size } GiB, format the new { $root } as ext4 and reuse { $efi }. Back up the existing system before continuing.
+installer-dialog-alongside-title = Resize the partition and install AstraOS?
+installer-btn-alongside-confirm = Resize & Install
+installer-alongside-confirm-prompt = Type 'yes' to resize the existing partition and start installation:
+installer-alongside-disk-subtitle = Choose the target disk. To keep the existing system, select Install alongside.
+installer-alongside-complete = Remove the live media and choose AstraOS-Secondary in the UEFI boot menu.

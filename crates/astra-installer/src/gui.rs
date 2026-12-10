@@ -11,11 +11,12 @@ use std::{
 
 use astra_i18n::Messages;
 use astra_install_core::{
-    DiskInfo, DiskWriteState, InstallPlan, InstallPreview, InstallSecrets, InstallStage,
-    MountedPartition, SecretString, TargetDiskSpec, UserSpec, WorkerEvent, WorkerRequest,
-    check_disk_eligibility, default_console_keymap, default_keymap_for_language,
-    default_locale_for_language, discover_disks, encode_worker_request, format_size_gib,
-    parse_worker_event, plan::PLAN_VERSION, validate_password, validate_plan,
+    ALONGSIDE_PLAN_VERSION, AlongsideLayout, AlongsidePlan, DiskInfo, DiskWriteState, InstallPlan,
+    InstallPreview, InstallSecrets, InstallStage, MIN_ALONGSIDE_GIB, MountedPartition,
+    SecretString, TargetDiskSpec, UserSpec, WorkerEvent, WorkerRequest, check_disk_eligibility,
+    default_console_keymap, default_keymap_for_language, default_locale_for_language,
+    discover_disks, encode_worker_request, format_size_gib, parse_worker_event, plan::PLAN_VERSION,
+    validate_password, validate_plan,
 };
 use astra_ui::{
     A11yTree, Action, AlertKind, AnimatedValue, App, Appearance, ButtonSpec, ButtonVariant, Canvas,
@@ -27,7 +28,9 @@ use astra_ui::{
     draw_text_field, draw_window_controls, render_offscreen,
 };
 
-use crate::{disk_state_label, format_validation_error, reject_reason_label, stage_label};
+use crate::{
+    alongside_warning, disk_state_label, format_validation_error, reject_reason_label, stage_label,
+};
 
 const DEFAULT_SIZE: (i32, i32) = (900, 640);
 const MIN_SIZE: (u32, u32) = (680, 500);
@@ -117,6 +120,8 @@ struct HitRegions {
     timezone_select: Rect,
     disk_rows: [Option<Rect>; 6],
     refresh_btn: Rect,
+    alongside_check: Rect,
+    alongside_size: Rect,
     full_name_rect: Rect,
     username_rect: Rect,
     hostname_rect: Rect,
@@ -147,6 +152,8 @@ mod ids {
     pub const KEYMAP: WidgetId = WidgetId(20);
     pub const TIMEZONE: WidgetId = WidgetId(21);
     pub const REFRESH_DISKS: WidgetId = WidgetId(30);
+    pub const ALONGSIDE: WidgetId = WidgetId(31);
+    pub const ALONGSIDE_SIZE: WidgetId = WidgetId(32);
     pub const DISK_BASE: u64 = 40;
     pub const FULL_NAME: WidgetId = WidgetId(60);
     pub const USERNAME: WidgetId = WidgetId(61);
@@ -363,6 +370,9 @@ struct InstallerGui {
     disks: Vec<DiskInfo>,
     selected_disk: Option<usize>,
     mock_disks: bool,
+    alongside_layout: Option<AlongsideLayout>,
+    alongside_selected: bool,
+    alongside_size: TextInputState,
 
     full_name: TextInputState,
     username: TextInputState,
@@ -442,6 +452,9 @@ impl InstallerGui {
             disks: Vec::new(),
             selected_disk: None,
             mock_disks,
+            alongside_layout: None,
+            alongside_selected: false,
+            alongside_size: TextInputState::new("", false),
             full_name: TextInputState::new("", false),
             username: TextInputState::new("", false),
             hostname: TextInputState::new("astraos", false),
@@ -518,16 +531,83 @@ impl InstallerGui {
     }
 
     fn refresh_disks(&mut self) {
+        let previous = self.selected_disk().cloned();
         self.disks = if self.mock_disks {
             mock_disk_inventory()
         } else {
             discover_disks().unwrap_or_default()
         };
-        self.selected_disk = self
-            .disks
-            .iter()
-            .position(|disk| check_disk_eligibility(disk).is_eligible());
+        self.selected_disk = previous
+            .and_then(|old| {
+                self.disks.iter().position(|disk| {
+                    disk.device_path == old.device_path
+                        && disk.disk_id == old.disk_id
+                        && check_disk_eligibility(disk).is_eligible()
+                })
+            })
+            .or_else(|| {
+                if self.alongside_selected {
+                    None
+                } else {
+                    self.disks
+                        .iter()
+                        .position(|disk| check_disk_eligibility(disk).is_eligible())
+                }
+            });
+        self.refresh_alongside_layout();
         self.banner_error = None;
+    }
+
+    fn refresh_alongside_layout(&mut self) {
+        self.alongside_layout = self
+            .selected_disk()
+            .and_then(|disk| {
+                if self.mock_disks {
+                    let efi = astra_install_core::alongside::PartitionIdentity {
+                        uuid: "2026-1206".to_owned(),
+                        part_uuid: "a".to_owned(),
+                        start: 2048,
+                        sectors: 1048576,
+                    };
+                    let mut existing = efi.clone();
+                    existing.part_uuid = "b".to_owned();
+                    existing.start = 1050624;
+                    existing.sectors = disk.size_bytes / 512 - existing.start - 2048;
+                    Some(AlongsideLayout {
+                        disk_uuid: "c".to_owned(),
+                        efi,
+                        existing,
+                    })
+                } else if disk.existing_partitions.len() == 2 {
+                    AlongsideLayout::inspect(&disk.device_path)
+                } else {
+                    None
+                }
+            })
+            .filter(|layout| layout.max_gib() >= MIN_ALONGSIDE_GIB);
+    }
+
+    fn alongside_plan(&self) -> Result<Option<AlongsidePlan>, String> {
+        if !self.alongside_selected {
+            return Ok(None);
+        }
+        let layout = self
+            .alongside_layout
+            .clone()
+            .ok_or_else(|| self.messages.get("installer-alongside-unavailable"))?;
+        let size_gib = self.alongside_size.text().trim().parse().ok();
+        if let Some(size_gib) = size_gib
+            && (MIN_ALONGSIDE_GIB..=layout.max_gib()).contains(&size_gib)
+        {
+            return Ok(Some(AlongsidePlan { size_gib, layout }));
+        }
+        Err(self.messages.get_with_args(
+            "installer-alongside-size-range",
+            &[
+                ("min", &MIN_ALONGSIDE_GIB.to_string()),
+                ("max", &layout.max_gib().to_string()),
+            ],
+        ))
     }
 
     fn selected_disk(&self) -> Option<&DiskInfo> {
@@ -542,8 +622,13 @@ impl InstallerGui {
         let Some(disk) = self.selected_disk() else {
             return Err(self.messages.get("installer-err-no-disk"));
         };
+        let alongside = self.alongside_plan()?;
         Ok(InstallPlan {
-            version: PLAN_VERSION,
+            version: if alongside.is_some() {
+                ALONGSIDE_PLAN_VERSION
+            } else {
+                PLAN_VERSION
+            },
             language: self.language.clone(),
             locale: default_locale_for_language(&self.language).to_owned(),
             keymap: self.keymap.clone(),
@@ -562,46 +647,23 @@ impl InstallerGui {
                 admin: self.admin,
             },
             source_image: None,
+            alongside,
         })
     }
 
     fn rebuild_preview(&mut self) -> Result<(), (WidgetId, String)> {
-        if self.mock_disks && !self.zoneinfo_dir().join(&self.timezone).is_file() {
-            let disk = self.selected_disk().cloned().ok_or_else(|| {
-                (
-                    WidgetId(ids::DISK_BASE),
-                    self.messages.get("installer-err-no-disk"),
-                )
-            })?;
-            let preview = InstallPreview {
-                summary_size: format_size_gib(disk.size_bytes),
-                partitions: vec![
-                    astra_install_core::PartitionPlan {
-                        number: 1,
-                        device_path: astra_install_core::partition_path(&disk.device_path, 1),
-                        label: "EFI".to_owned(),
-                        filesystem: "FAT32".to_owned(),
-                        size_mib: Some(512),
-                        mountpoint: "/boot/efi".to_owned(),
-                    },
-                    astra_install_core::PartitionPlan {
-                        number: 2,
-                        device_path: astra_install_core::partition_path(&disk.device_path, 2),
-                        label: "AstraOS".to_owned(),
-                        filesystem: "ext4".to_owned(),
-                        size_mib: None,
-                        mountpoint: "/".to_owned(),
-                    },
-                ],
-                target: disk,
-            };
-            self.preview = Some(preview);
-            return Ok(());
-        }
-
         let plan = self
             .build_plan()
             .map_err(|msg| (WidgetId(ids::DISK_BASE), msg))?;
+        if self.mock_disks
+            && (plan.alongside.is_some() || !self.zoneinfo_dir().join(&self.timezone).is_file())
+        {
+            let disk = self
+                .selected_disk()
+                .expect("build_plan requires a selected disk");
+            self.preview = Some(astra_install_core::plan::preview_plan(&plan, disk));
+            return Ok(());
+        }
         match validate_plan(&plan, &self.disks, &self.zoneinfo_dir()) {
             Ok(preview) => {
                 self.preview = Some(preview);
@@ -809,6 +871,11 @@ impl InstallerGui {
                     self.banner_error = Some(self.messages.get("installer-err-no-disk"));
                     return Action::Redraw;
                 }
+                if let Err(message) = self.alongside_plan() {
+                    self.banner_error = Some(message);
+                    self.focus.borrow_mut().focus(ids::ALONGSIDE_SIZE);
+                    return Action::Redraw;
+                }
                 self.step = Step::User;
                 self.sync_focus_for_step();
             }
@@ -875,7 +942,16 @@ impl InstallerGui {
     }
 
     fn active_text_mut(&mut self) -> Option<&mut TextInputState> {
-        if self.step != Step::User || self.confirm_dialog_open || self.open_menu != OpenMenu::None {
+        if self.confirm_dialog_open || self.open_menu != OpenMenu::None {
+            return None;
+        }
+        if self.step == Step::Disk
+            && self.alongside_selected
+            && self.focus.borrow().is_focused(ids::ALONGSIDE_SIZE)
+        {
+            return Some(&mut self.alongside_size);
+        }
+        if self.step != Step::User {
             return None;
         }
         match self.focus.borrow().current() {
@@ -949,6 +1025,12 @@ impl InstallerGui {
                 }
             }
             Step::Disk => {
+                if h.alongside_check.contains(x, y) {
+                    return Some(ids::ALONGSIDE);
+                }
+                if h.alongside_size.contains(x, y) {
+                    return Some(ids::ALONGSIDE_SIZE);
+                }
                 if h.refresh_btn.contains(x, y) {
                     return Some(ids::REFRESH_DISKS);
                 }
@@ -1069,6 +1151,22 @@ impl InstallerGui {
             }
             return Action::Animate;
         }
+        if id == ids::ALONGSIDE {
+            if self.alongside_selected || self.alongside_layout.is_some() {
+                self.alongside_selected = !self.alongside_selected;
+                self.banner_error = None;
+                if self.alongside_selected {
+                    self.focus.borrow_mut().focus(ids::ALONGSIDE_SIZE);
+                } else {
+                    self.focus.borrow_mut().focus(ids::ALONGSIDE);
+                }
+            }
+            return Action::Redraw;
+        }
+        if id == ids::ALONGSIDE_SIZE {
+            self.focus.borrow_mut().focus(id);
+            return Action::Redraw;
+        }
         if id == ids::REFRESH_DISKS {
             self.refresh_disks();
             return Action::Redraw;
@@ -1079,6 +1177,7 @@ impl InstallerGui {
                 && check_disk_eligibility(disk).is_eligible()
             {
                 self.selected_disk = Some(idx);
+                self.refresh_alongside_layout();
                 self.banner_error = None;
                 self.focus.borrow_mut().focus(id);
             }
@@ -1427,6 +1526,7 @@ impl App for InstallerGui {
                                 eligible[(pos + eligible.len() - 1) % eligible.len()]
                             };
                             self.selected_disk = Some(next);
+                            self.refresh_alongside_layout();
                             self.focus
                                 .borrow_mut()
                                 .focus(WidgetId(ids::DISK_BASE + next as u64));
@@ -1449,6 +1549,7 @@ impl App for InstallerGui {
                                 ids::KEYMAP
                                     | ids::TIMEZONE
                                     | ids::REFRESH_DISKS
+                                    | ids::ALONGSIDE
                                     | ids::BACK
                                     | ids::REBOOT
                                     | ids::RETURN_LIVE
@@ -1551,7 +1652,12 @@ impl App for InstallerGui {
                 (win_h - (compact.1 + compact.3 + 12) - FOOTER_H).max(160),
             )
         } else {
-            let sidebar = Rect(1, HEADER_H, (SIDEBAR_W - 1).max(0), (win_h - HEADER_H - 1).max(0));
+            let sidebar = Rect(
+                1,
+                HEADER_H,
+                (SIDEBAR_W - 1).max(0),
+                (win_h - HEADER_H - 1).max(0),
+            );
             let sidebar_tint = theme.background.mix(
                 theme.sidebar,
                 appearance.effective_glass_alpha(if theme.is_dark() { 215 } else { 225 }),
@@ -1598,6 +1704,10 @@ impl App for InstallerGui {
         let (heading_key, subtitle_key) = match self.step {
             Step::Language => ("installer-heading-language", "installer-subtitle-language"),
             Step::Region => ("installer-heading-region", "installer-subtitle-region"),
+            Step::Disk if self.alongside_layout.is_some() || self.alongside_selected => (
+                "installer-heading-disk",
+                "installer-alongside-disk-subtitle",
+            ),
             Step::Disk => ("installer-heading-disk", "installer-subtitle-disk"),
             Step::User => ("installer-heading-user", "installer-subtitle-user"),
             Step::Confirm => ("installer-heading-confirm", "installer-subtitle-confirm"),
@@ -1605,6 +1715,9 @@ impl App for InstallerGui {
                 ("installer-heading-install", "installer-failure-subtitle")
             }
             Step::Installing => ("installer-heading-install", "installer-installing-subtitle"),
+            Step::Complete if self.alongside_selected => {
+                ("installer-heading-complete", "installer-alongside-complete")
+            }
             Step::Complete => ("installer-heading-complete", "installer-complete-subtitle"),
         };
         canvas.label(
@@ -1744,6 +1857,53 @@ impl App for InstallerGui {
                 );
                 hits.refresh_btn = refresh_rect;
 
+                if self.alongside_selected || self.alongside_layout.is_some() {
+                    let check = Rect(body.0, body.1, body.2 - refresh_w - 8, 36);
+                    self.focus.borrow_mut().register(ids::ALONGSIDE, true);
+                    draw_checkbox(
+                        canvas,
+                        &mut a11y,
+                        check,
+                        &ToggleSpec {
+                            id: ids::ALONGSIDE,
+                            label: &self.messages.get("installer-alongside-option"),
+                            checked: self.alongside_selected,
+                            indeterminate: false,
+                            progress: None,
+                            lift: None,
+                            state: self.control_state(ids::ALONGSIDE, check, false),
+                        },
+                        theme,
+                    );
+                    hits.alongside_check = check;
+                }
+                let mut disk_y = body.1 + 44;
+                if self.alongside_selected {
+                    let size = Rect(body.0, disk_y, body.2.min(350), 62);
+                    self.focus.borrow_mut().register(ids::ALONGSIDE_SIZE, true);
+                    draw_text_field(
+                        canvas,
+                        &mut a11y,
+                        size,
+                        &self.alongside_size,
+                        &TextFieldSpec {
+                            id: ids::ALONGSIDE_SIZE,
+                            label: &self.messages.get("installer-alongside-size"),
+                            placeholder: "",
+                            error: None,
+                            size: ControlSize::Default,
+                            focused: self.focus.borrow().is_focused(ids::ALONGSIDE_SIZE)
+                                && self.window_focused,
+                            disabled: false,
+                            reveal_hovered: false,
+                        },
+                        theme,
+                        appearance,
+                    );
+                    hits.alongside_size = size;
+                    disk_y += 66;
+                }
+
                 if self.disks.is_empty() {
                     draw_alert(
                         canvas,
@@ -1755,7 +1915,7 @@ impl App for InstallerGui {
                         theme,
                     );
                 } else {
-                    let mut y = body.1 + 44;
+                    let mut y = disk_y;
                     for (idx, disk) in self.disks.iter().take(hits.disk_rows.len()).enumerate() {
                         let eligibility = check_disk_eligibility(disk);
                         let eligible = eligibility.is_eligible();
@@ -2034,11 +2194,21 @@ impl App for InstallerGui {
                         preview.target.disk_id
                     );
                     rows.push((self.messages.get("installer-step-disk"), disk_line));
-                    rows.push((
-                        self.messages.get("installer-partitions-header"),
-                        self.messages.get("installer-partition-efi"),
-                    ));
-                    rows.push((String::new(), self.messages.get("installer-partition-root")));
+                    if let Some(alongside) = &preview.alongside {
+                        rows.push((
+                            self.messages.get("installer-alongside-option"),
+                            self.messages.get_with_args(
+                                "installer-alongside-summary",
+                                &[("size", &alongside.size_gib.to_string())],
+                            ),
+                        ));
+                    } else {
+                        rows.push((
+                            self.messages.get("installer-partitions-header"),
+                            self.messages.get("installer-partition-efi"),
+                        ));
+                        rows.push((String::new(), self.messages.get("installer-partition-root")));
+                    }
                 }
 
                 let mut ry = summary_card.1 + 12;
@@ -2066,15 +2236,17 @@ impl App for InstallerGui {
                 }
 
                 let warning_text = if let Some(preview) = &self.preview {
-                    self.messages.get_with_args(
-                        "installer-erase-warning",
-                        &[
-                            ("device", &preview.target.device_path),
-                            ("model", &preview.target.model),
-                            ("size", &preview.summary_size),
-                            ("disk-id", &preview.target.disk_id),
-                        ],
-                    )
+                    alongside_warning(&self.messages, preview).unwrap_or_else(|| {
+                        self.messages.get_with_args(
+                            "installer-erase-warning",
+                            &[
+                                ("device", &preview.target.device_path),
+                                ("model", &preview.target.model),
+                                ("size", &preview.summary_size),
+                                ("disk-id", &preview.target.disk_id),
+                            ],
+                        )
+                    })
                 } else {
                     self.messages.get("installer-err-no-disk")
                 };
@@ -2330,16 +2502,22 @@ impl App for InstallerGui {
         }
 
         if self.confirm_dialog_open || self.confirm_dialog_anim.value() > 0.01 {
+            let alongside = self
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.alongside.is_some());
             let body_msg = if let Some(preview) = &self.preview {
-                self.messages.get_with_args(
-                    "installer-dialog-erase-body",
-                    &[
-                        ("device", &preview.target.device_path),
-                        ("model", &preview.target.model),
-                        ("size", &preview.summary_size),
-                        ("disk-id", &preview.target.disk_id),
-                    ],
-                )
+                alongside_warning(&self.messages, preview).unwrap_or_else(|| {
+                    self.messages.get_with_args(
+                        "installer-dialog-erase-body",
+                        &[
+                            ("device", &preview.target.device_path),
+                            ("model", &preview.target.model),
+                            ("size", &preview.summary_size),
+                            ("disk-id", &preview.target.disk_id),
+                        ],
+                    )
+                })
             } else {
                 self.messages.get("installer-err-no-disk")
             };
@@ -2350,10 +2528,18 @@ impl App for InstallerGui {
                     id: ids::DIALOG,
                     cancel_id: ids::DIALOG_CANCEL,
                     confirm_id: ids::DIALOG_CONFIRM,
-                    title: &self.messages.get("installer-dialog-erase-title"),
+                    title: &self.messages.get(if alongside {
+                        "installer-dialog-alongside-title"
+                    } else {
+                        "installer-dialog-erase-title"
+                    }),
                     body: &body_msg,
                     cancel_label: &self.messages.get("installer-btn-cancel"),
-                    confirm_label: &self.messages.get("installer-btn-erase-confirm"),
+                    confirm_label: &self.messages.get(if alongside {
+                        "installer-btn-alongside-confirm"
+                    } else {
+                        "installer-btn-erase-confirm"
+                    }),
                     dangerous: true,
                     open_progress: self.confirm_dialog_anim.value(),
                     pointer: self.pointer,
@@ -2605,6 +2791,55 @@ mod tests {
             for (cx, cy) in [(0, 0), (899, 0), (0, 639), (899, 639)] {
                 let alpha = surface.pixels[((cy * surface.width + cx) * 4 + 3) as usize];
                 assert_eq!(alpha, 0, "corner ({cx}, {cy}) must stay transparent");
+            }
+        }
+    }
+
+    #[test]
+    fn alongside_requires_a_supported_disk_and_an_explicit_size() {
+        let mut app = test_app("en");
+        app.prepare_snapshot_state(3, false);
+        assert!(app.build_plan().unwrap().alongside.is_none());
+
+        let _ = app.activate_widget(ids::ALONGSIDE, 0, 0);
+        let _ = app.go_next();
+        assert_eq!(app.step, Step::Disk);
+        assert_eq!(app.focus.borrow().current(), Some(ids::ALONGSIDE_SIZE));
+        app.alongside_size.set_text("8");
+        let plan = app.build_plan().unwrap();
+        assert_eq!(plan.version, ALONGSIDE_PLAN_VERSION);
+        assert_eq!(plan.alongside.unwrap().size_gib, 8);
+        app.alongside_layout = None;
+        assert!(app.build_plan().is_err());
+    }
+
+    #[test]
+    fn alongside_controls_render_in_all_locales_and_themes() {
+        let output_dir = std::env::var_os("ASTRA_INSTALLER_TEST_SCREENSHOTS").map(PathBuf::from);
+        for lang in ["en", "uk", "ru"] {
+            for (appearance_name, mode) in [("light", ThemeMode::Light), ("dark", ThemeMode::Dark)]
+            {
+                let (sender, _rx) = channel::channel();
+                let mut app = InstallerGui::new(Some(lang), Some(mode), true, sender);
+                app.alongside_selected = true;
+                app.alongside_size.set_text("8");
+                app.prepare_snapshot_state(3, false);
+                let disk = render_offscreen(900, 640, 1, |canvas| app.draw(canvas)).unwrap();
+                assert!(app.hits.borrow().alongside_size.2 > 0);
+                app.prepare_snapshot_state(5, true);
+                let confirm = render_offscreen(900, 640, 1, |canvas| app.draw(canvas)).unwrap();
+                assert_eq!(app.focus.borrow().current(), Some(ids::DIALOG_CANCEL));
+                if let Some(dir) = &output_dir {
+                    disk.save_png(
+                        &dir.join(format!("alongside-disk-{lang}-{appearance_name}.png")),
+                    )
+                    .unwrap();
+                    confirm
+                        .save_png(
+                            &dir.join(format!("alongside-confirm-{lang}-{appearance_name}.png")),
+                        )
+                        .unwrap();
+                }
             }
         }
     }

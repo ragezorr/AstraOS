@@ -9,6 +9,7 @@ inter-font
 libinput
 libxkbcommon
 linux
+linux-firmware-intel
 mesa
 mkinitcpio
 mkinitcpio-archiso

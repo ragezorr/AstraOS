@@ -129,13 +129,13 @@ def wait_for_poweroff(console, process, timeout=120):
     raise RuntimeError(f"QEMU did not power off within {timeout} s")
 
 
-def build_base_cmd(args, ovmf_vars, serial_sock):
+def build_base_cmd(args, ovmf_vars, serial_sock, memory_mib=2048):
     cmd = [args.qemu]
     if args.qemu_data:
         cmd.extend(["-L", str(args.qemu_data)])
     cmd.extend([
         "-machine", "q35,accel=kvm:tcg",
-        "-smp", "2", "-m", "2048",
+        "-smp", "2", "-m", str(memory_mib),
         "-drive", drive(args.ovmf_code, "if=pflash,format=raw,readonly=on"),
         "-drive", drive(ovmf_vars, "if=pflash,format=raw"),
         "-display", "none", "-monitor", "none", "-nic", "none", "-no-reboot",
@@ -161,18 +161,33 @@ def sha256_head(path, length=4 * 1024 * 1024):
 
 def run_live_phase(args, run_dir, target_img, keep_img, small_img, ovmf_vars):
     sock_path = run_dir / "live.sock"
-    cmd = build_base_cmd(args, ovmf_vars, sock_path)
+    cmd = build_base_cmd(args, ovmf_vars, sock_path, memory_mib=4096 if args.copy_to_ram else 2048)
+    live_usb = None
+    if args.copy_to_ram:
+        # Boot through GRUB with Archiso's default policy on a writable USB large enough to install onto.
+        live_usb = run_dir / "live-usb.img"
+        shutil.copyfile(args.iso, live_usb)
+        with live_usb.open("r+b") as image:
+            image.truncate(12 * 1024**3)
+    if args.cd:
+        cmd.extend(["-cdrom", str(args.iso.resolve()), "-boot", "order=d,strict=on"])
+    else:
+        live_drive = "if=none,id=live,format=raw"
+        if live_usb is None:
+            live_drive += ",readonly=on"
+        cmd.extend([
+            "-device", "qemu-xhci",
+            "-drive", drive(live_usb or args.iso, live_drive),
+            "-device", "usb-storage,drive=live,bootindex=1",
+            "-boot", "strict=on",
+        ])
     cmd.extend([
-        "-device", "qemu-xhci",
-        "-drive", drive(args.iso, "if=none,id=live,format=raw,readonly=on"),
-        "-device", "usb-storage,drive=live,bootindex=1",
         "-drive", drive(target_img, "if=none,id=target,format=raw"),
         "-device", "virtio-blk-pci,drive=target,serial=ASTRA-TARGET-01",
         "-drive", drive(keep_img, "if=none,id=keep,format=raw"),
         "-device", "virtio-blk-pci,drive=keep,serial=ASTRA-KEEP-02",
         "-drive", drive(small_img, "if=none,id=small,format=raw"),
         "-device", "virtio-blk-pci,drive=small,serial=ASTRA-SMALL-03",
-        "-boot", "strict=on",
     ])
 
     with (run_dir / "qemu-live.log").open("wb") as qemu_log:
@@ -190,6 +205,13 @@ def run_live_phase(args, run_dir, target_img, keep_img, small_img, ovmf_vars):
                 assert rc == 0, f"failed reading live machine-id: {live_machine_id}"
                 live_machine_id = live_machine_id.strip()
                 assert len(live_machine_id) == 32, f"unexpected live machine-id: {live_machine_id}"
+                if args.copy_to_ram:
+                    rc, layout = console.run(
+                        "findmnt --mountpoint /run/archiso/copytoram && "
+                        "test -f /run/archiso/copytoram/airootfs.sfs && "
+                        "! mountpoint -q /run/archiso/bootmnt"
+                    )
+                    assert rc == 0, f"expected Archiso to copy the image to RAM: {layout}"
 
                 # 1. Disk discovery & safety classification
                 rc, disks_toml = console.run("astra-installer disks --format toml")
@@ -203,6 +225,10 @@ def run_live_phase(args, run_dir, target_img, keep_img, small_img, ovmf_vars):
                 assert keep_disk["eligible"] is True, keep_disk
                 assert small_disk["eligible"] is False and "too-small" in small_disk["reject_reasons"], small_disk
                 live_disks = [d for d in parsed_disks if d["is_live_media"]]
+                if args.copy_to_ram:
+                    usb_disks = [d for d in parsed_disks if d["transport"] == "usb"]
+                    assert len(usb_disks) == 1, parsed_disks
+                    assert usb_disks[0].get("reject_reasons") == ["live-media"], usb_disks[0]
                 assert len(live_disks) >= 1 and all(not d["eligible"] for d in live_disks), live_disks
                 live_dev = live_disks[0]["device_path"]
                 target_dev = target_disk["device_path"]
@@ -277,6 +303,7 @@ def run_live_phase(args, run_dir, target_img, keep_img, small_img, ovmf_vars):
                     "installed_machine_id": installed_machine_id,
                     "target_dev": target_dev,
                     "live_dev": live_dev,
+                    "copied_live_image_to_ram": args.copy_to_ram,
                 }
             finally:
                 console.close()
@@ -382,7 +409,12 @@ def run_installed_boot_phase(args, run_dir, target_img, ovmf_vars, installed_mac
 
 
 def main():
-    args = ready_arguments(vm_arguments(__doc__))
+    parser = vm_arguments(__doc__)
+    parser.add_argument("--cd", action="store_true", help="boot the ISO as a virtual CD-ROM")
+    parser.add_argument("--copy-to-ram", action="store_true", help="exercise the default RAM copy from a writable USB")
+    args = ready_arguments(parser)
+    if args.cd and (args.usb or args.copy_to_ram):
+        parser.error("--cd cannot be used with --usb or --copy-to-ram")
     run_dir = Path(tempfile.mkdtemp(prefix="install-", dir=args.artifacts)).resolve()
     target_img = run_dir / "target.img"
     keep_img = run_dir / "keep.img"
@@ -429,9 +461,8 @@ def main():
     except Exception as error:
         result["error"] = str(error)
     finally:
-        for img in (target_img, keep_img, small_img):
-            if img.exists():
-                img.unlink()
+        for img in (target_img, keep_img, small_img, run_dir / "live-usb.img"):
+            img.unlink(missing_ok=True)
 
     result["seconds"] = round(time.monotonic() - started, 2)
     (run_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
