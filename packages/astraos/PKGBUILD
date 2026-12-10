@@ -11,7 +11,7 @@ pkgname=(
     astra-installer
     astra-desktop
 )
-pkgver=0.6.0
+pkgver=0.6.1
 pkgrel=1
 pkgdesc='AstraOS Rust desktop environment and system components'
 arch=('x86_64')
@@ -190,6 +190,7 @@ package_astra-installer() {
     pkgdesc='AstraOS offline graphical and CLI system installer'
     depends=(
         'dosfstools'
+        'e2fsprogs'
         'efibootmgr'
         'gcc-libs'
         'glibc'
