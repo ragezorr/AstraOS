@@ -74,7 +74,10 @@ work_dir=$(mktemp -d "${TMPDIR:-/tmp}/astraos-repo.XXXXXXXX")
 trap 'rm -rf -- "$work_dir"' EXIT
 pkg_stage="$work_dir/pkgs"
 build_stage="$work_dir/build"
-mkdir -p -- "$pkg_stage" "$build_stage"
+src_stage="$work_dir/src"
+srcpkg_stage="$work_dir/srcpkgs"
+log_stage="$work_dir/log"
+mkdir -p -- "$pkg_stage" "$build_stage" "$src_stage" "$srcpkg_stage" "$log_stage"
 
 if [[ $(id -u) -eq 0 ]]; then
     id -u astrabuild >/dev/null 2>&1 || useradd -m -r -s /bin/bash astrabuild
@@ -99,6 +102,9 @@ run_makepkg() {
             PKGEXT='.pkg.tar.zst' \
             PKGDEST='$pkg_stage' \
             BUILDDIR='$build_stage' \
+            SRCDEST='$src_stage' \
+            SRCPKGDEST='$srcpkg_stage' \
+            LOGDEST='$log_stage' \
             ASTRA_SOURCE_DIR='$repo_dir' \
             ASTRA_BINARY_DIR='$binary_dir' \
             $epoch_env \
@@ -110,6 +116,9 @@ run_makepkg() {
             PKGEXT='.pkg.tar.zst' \
             PKGDEST="$pkg_stage" \
             BUILDDIR="$build_stage" \
+            SRCDEST="$src_stage" \
+            SRCPKGDEST="$srcpkg_stage" \
+            LOGDEST="$log_stage" \
             ASTRA_SOURCE_DIR="$repo_dir" \
             ASTRA_BINARY_DIR="$binary_dir" \
             makepkg "${args[@]}"
