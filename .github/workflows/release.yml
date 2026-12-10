@@ -35,7 +35,8 @@ jobs:
       - name: Install Arch build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            rustup pkgconf libinput libxkbcommon mesa pixman seatd wayland gnupg
+            rustup pkgconf libinput libxkbcommon mesa pixman seatd wayland gnupg \
+            inter-font noto-fonts ttf-jetbrains-mono
 
       - name: Cache Cargo registry and release target
         uses: actions/cache@v4
