@@ -1402,8 +1402,6 @@ Video
 
     #[test]
     fn backlight_prefers_raw_device_and_falls_back_to_logind_when_unwritable() {
-        use std::os::unix::fs::PermissionsExt;
-
         let root = env::temp_dir().join(format!("astra-backlight-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let fw = root.join("acpi_video0");
@@ -1426,9 +1424,9 @@ Video
         )));
         assert_eq!(fs::read_to_string(raw.join("brightness")).unwrap(), "750");
 
-        let mut perms = fs::metadata(raw.join("brightness")).unwrap().permissions();
-        perms.set_mode(0o444);
-        fs::set_permissions(raw.join("brightness"), perms).unwrap();
+        // Replacing the file with a directory forces fs::write to fail even when tests run as root in CI.
+        fs::remove_file(raw.join("brightness")).unwrap();
+        fs::create_dir(raw.join("brightness")).unwrap();
 
         let mut called = None;
         assert!(set_backlight_pct_in(&root, 40, |name, value| {
@@ -1437,9 +1435,6 @@ Video
         }));
         assert_eq!(called, Some(("intel_backlight".to_owned(), 400)));
 
-        let mut perms = fs::metadata(raw.join("brightness")).unwrap().permissions();
-        perms.set_mode(0o644);
-        let _ = fs::set_permissions(raw.join("brightness"), perms);
         let _ = fs::remove_dir_all(&root);
     }
 }
