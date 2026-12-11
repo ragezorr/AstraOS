@@ -7,7 +7,7 @@ use astra_ui::{
     widgets::{InputDialogLayout, draw_input_dialog},
 };
 
-use super::{PopupMessage, StatusPopup, WifiNetwork, connect_wifi_network};
+use super::{PopupMessage, StatusPopup, WifiError, WifiNetwork, connect_wifi_network};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Target {
@@ -20,7 +20,7 @@ enum Target {
 pub(super) struct PasswordPrompt {
     network: WifiNetwork,
     password: TextInputState,
-    failed: bool,
+    error: Option<WifiError>,
     focus: Target,
     pressed: Option<Target>,
     pointer: Option<(i32, i32)>,
@@ -32,7 +32,7 @@ impl PasswordPrompt {
         Self {
             network,
             password: TextInputState::new("", true),
-            failed: false,
+            error: None,
             focus: Target::Field,
             pressed: None,
             pointer: None,
@@ -77,7 +77,7 @@ impl PasswordPrompt {
             disabled: target == Target::Connect && (busy || self.password.text().is_empty()),
             ..Default::default()
         };
-        let error = self.failed.then(|| m.get("shell-wifi-retry"));
+        let error = self.error.map(|e| m.get(e.label()));
         let label = if self.password.caps_lock_hint && self.focus == Target::Field {
             format!("{} · Caps Lock", m.get("settings-net-password"))
         } else {
@@ -143,23 +143,28 @@ impl StatusPopup {
     fn start_connection(&mut self, network: WifiNetwork, password: Option<String>) {
         let Some(tx) = self.tx.clone() else { return };
         self.connecting = true;
-        std::thread::spawn(move || {
-            let ok = connect_wifi_network(&network.ssid, password.as_deref());
-            let _ = tx.send(PopupMessage::Connected(network, ok));
+        let worker = std::thread::spawn(move || {
+            let result = connect_wifi_network(&network.ssid, password.as_deref());
+            let _ = tx.send(PopupMessage::Connected(network, result));
         });
+        self.worker.set(Some(worker));
     }
 
-    pub(super) fn connection_result(&mut self, network: WifiNetwork, ok: bool) -> Action {
+    pub(super) fn connection_result(
+        &mut self,
+        network: WifiNetwork,
+        result: Result<(), WifiError>,
+    ) -> Action {
         self.connecting = false;
-        if ok {
+        let Err(error) = result else {
             self.password_prompt = None;
             return Action::Close;
-        }
+        };
         if network.secured {
             let prompt = self
                 .password_prompt
                 .get_or_insert_with(|| PasswordPrompt::new(network));
-            prompt.failed = true;
+            prompt.error = Some(error);
             prompt.password.select_all();
             prompt.focus(Target::Field);
         } else {
@@ -199,7 +204,7 @@ impl StatusPopup {
             _ if self.connecting => None,
             Event::Paste(text) if prompt.focus == Target::Field => {
                 prompt.password.paste(&text);
-                prompt.failed = false;
+                prompt.error = None;
                 None
             }
             Event::Key(key, mods) => match key.keysym {
@@ -224,7 +229,7 @@ impl StatusPopup {
                 _ if prompt.focus == Target::Field => {
                     match prompt.password.handle_key(&key, mods) {
                         TextKeyResult::RequestPaste => return Action::Paste,
-                        TextKeyResult::Changed => prompt.failed = false,
+                        TextKeyResult::Changed => prompt.error = None,
                         _ => {}
                     }
                     None
@@ -246,7 +251,7 @@ impl StatusPopup {
             }
             Some(Target::Connect) if !self.connecting && !prompt.password.text().is_empty() => {
                 prompt.password.on_blur();
-                prompt.failed = false;
+                prompt.error = None;
                 let network = prompt.network.clone();
                 let password = prompt.password.text().to_owned();
                 self.start_connection(network, Some(password));
@@ -310,9 +315,12 @@ mod tests {
         assert!(!popup.password_prompt.as_ref().unwrap().password.revealed);
         popup.event(key(Keysym::Tab));
         assert!(popup.password_prompt.as_ref().unwrap().focus == Target::Cancel);
-        popup.event(Event::Message(PopupMessage::Connected(network, false)));
+        popup.event(Event::Message(PopupMessage::Connected(
+            network,
+            Err(WifiError::Authentication),
+        )));
         let prompt = popup.password_prompt.as_ref().unwrap();
-        assert!(prompt.failed && prompt.focus == Target::Field);
+        assert!(prompt.error.is_some() && prompt.focus == Target::Field);
         assert_eq!(
             prompt.password.selected_text().as_deref(),
             Some("Test password")
@@ -337,16 +345,16 @@ mod tests {
             known: false,
         };
         popup.select_network(network.clone());
-        popup.connection_result(network.clone(), false);
+        popup.connection_result(network.clone(), Err(WifiError::Authentication));
         assert!(popup.error && popup.password_prompt.is_none());
         network.known = true;
         network.secured = true;
         popup.select_network(network.clone());
         assert!(popup.password_prompt.is_none());
-        popup.connection_result(network.clone(), false);
+        popup.connection_result(network.clone(), Err(WifiError::Authentication));
         assert!(popup.password_prompt.is_some());
         assert!(matches!(
-            popup.connection_result(network, true),
+            popup.connection_result(network, Ok(())),
             Action::Close
         ));
         assert!(popup.password_prompt.is_none());

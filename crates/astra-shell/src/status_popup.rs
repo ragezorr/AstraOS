@@ -13,7 +13,7 @@ use crate::{
     battery::{self, Battery},
     centers::{Controls, OverlayGlass, overlay_input_region, overlay_options, popover_bounds},
     sys::{
-        AudioSink, AudioSummary, KeyboardLayoutOption, NetworkSummary, WifiNetwork,
+        AudioSink, AudioSummary, KeyboardLayoutOption, NetworkSummary, WifiError, WifiNetwork,
         connect_wifi_network, probe_audio, probe_audio_sinks, probe_keyboard_layouts,
         probe_low_power, probe_network, probe_wifi_networks, select_keyboard_layout, send_ctl,
         set_audio_volume, set_default_audio_sink, set_low_power, set_wifi_enabled, spawn_app,
@@ -25,7 +25,7 @@ mod wifi;
 
 enum PopupMessage {
     Battery(Option<Battery>),
-    Connected(WifiNetwork, bool),
+    Connected(WifiNetwork, Result<(), WifiError>),
 }
 
 const NAMESPACE: &str = "astra-status-popup";
@@ -109,6 +109,7 @@ struct StatusPopup {
     show_other_networks: bool,
     password_prompt: Option<wifi::PasswordPrompt>,
     connecting: bool,
+    worker: std::rc::Rc<Cell<Option<std::thread::JoinHandle<()>>>>,
     tx: Option<channel::Sender<PopupMessage>>,
     battery: Option<Battery>,
     low_power: Option<bool>,
@@ -165,6 +166,7 @@ impl StatusPopup {
             show_other_networks: kind == StatusKind::Wifi && anchor_x == 0,
             password_prompt: None,
             connecting: false,
+            worker: Default::default(),
             tx: None,
             battery,
             low_power,
@@ -886,8 +888,8 @@ impl App for StatusPopup {
             Event::Message(PopupMessage::Battery(next)) if next != self.battery => {
                 self.battery = next
             }
-            Event::Message(PopupMessage::Connected(network, ok)) => {
-                return self.connection_result(network, ok);
+            Event::Message(PopupMessage::Connected(network, result)) => {
+                return self.connection_result(network, result);
             }
             event if self.password_prompt.is_some() => return self.password_event(event),
             Event::Key(key, _) if self.connecting && key.keysym == Keysym::Escape => {
@@ -1094,7 +1096,13 @@ pub fn run_status_popup(
                 }
             });
         }
-        run_layer(overlay_options(NAMESPACE), app, rx)
+        let worker = app.worker.clone();
+        let result = run_layer(overlay_options(NAMESPACE), app, rx);
+        // Hiding the dialog must not abort the final save after authentication.
+        if let Some(handle) = worker.take() {
+            let _ = handle.join();
+        }
+        result
     };
     if let Err(err) = result {
         eprintln!("astra-shell status popup: {err}");

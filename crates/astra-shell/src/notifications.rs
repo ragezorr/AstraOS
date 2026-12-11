@@ -20,7 +20,32 @@ const MAX_HISTORY: usize = 64;
 const BANNER_DURATION: Duration = Duration::from_secs(5);
 
 // Wire types shared by the panel service and the two layer-shell clients.
-pub type Notice = (u32, String, String, String, u64);
+type Actions = Vec<(String, String)>;
+pub type Notice = (u32, String, String, String, u64, Actions);
+
+fn parse_actions(pairs: &[&str]) -> Actions {
+    // Keep room for the default click even if it follows the visible buttons.
+    let mut actions = Actions::new();
+    let mut buttons = 0;
+    for &[key, title] in pairs.as_chunks::<2>().0 {
+        if key.is_empty() || key.len() > 256 || actions.iter().any(|(k, _)| k == key) {
+            continue;
+        }
+        let label: String = title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect();
+        if key != "default" {
+            if buttons >= 3 || label.trim().is_empty() {
+                continue;
+            }
+            buttons += 1;
+        }
+        actions.push((key.to_owned(), label));
+    }
+    actions
+}
 
 pub fn now_seconds() -> u64 {
     std::time::SystemTime::UNIX_EPOCH
@@ -35,6 +60,7 @@ struct Entry {
     expires: Option<Instant>,
     active: bool,
     transient: bool,
+    resident: bool,
 }
 
 #[derive(Default)]
@@ -46,6 +72,19 @@ struct History {
 }
 
 impl History {
+    fn invoke(&mut self, id: u32, key: &str) -> Option<bool> {
+        let entry = self.entries.iter().find(|entry| {
+            entry.active && entry.notice.0 == id && entry.notice.5.iter().any(|(k, _)| k == key)
+        })?;
+        let close = !entry.resident;
+        if close {
+            self.remove(id);
+        } else if self.banner.is_some_and(|(shown, _)| shown == id) {
+            self.banner = None;
+        }
+        Some(close)
+    }
+
     fn remove(&mut self, id: u32) -> Option<Entry> {
         let index = self.entries.iter().position(|entry| entry.notice.0 == id)?;
         if self.banner.is_some_and(|(shown, _)| shown == id) {
@@ -60,6 +99,7 @@ impl History {
             if entry.expires.is_some_and(|deadline| deadline <= now) {
                 entry.expires = None;
                 entry.active = false;
+                entry.notice.5.clear();
                 expired.push(entry.notice.0);
                 !entry.transient
             } else {
@@ -145,7 +185,7 @@ struct Notifications(Store);
 #[zbus::interface(name = "org.freedesktop.Notifications")]
 impl Notifications {
     fn get_capabilities(&self) -> Vec<&str> {
-        vec!["body", "persistence"]
+        vec!["actions", "body", "persistence"]
     }
 
     #[zbus(out_args("name", "vendor", "version", "spec_version"))]
@@ -161,15 +201,20 @@ impl Notifications {
         _app_icon: &str,
         summary: &str,
         body: &str,
-        _actions: Vec<&str>,
+        actions: Vec<&str>,
         hints: HashMap<&str, OwnedValue>,
         expire_timeout: i32,
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> u32 {
-        let transient = hints
-            .get("transient")
-            .and_then(|value| bool::try_from(value).ok())
-            .unwrap_or(false);
+        let hint = |name: &str| {
+            hints
+                .get(name)
+                .and_then(|value| bool::try_from(value).ok())
+                .unwrap_or(false)
+        };
+        let transient = hint("transient");
+        let resident = hint("resident");
+        let actions = parse_actions(&actions);
         let now = Instant::now();
         let (id, show, evicted) = self.0.update(|history| {
             let id = if history
@@ -215,10 +260,12 @@ impl Notifications {
                         .take(4096)
                         .collect(),
                     now_seconds(),
+                    actions,
                 ),
                 expires,
                 active: true,
                 transient,
+                resident,
             });
             let evicted = (history.entries.len() > MAX_HISTORY)
                 .then(|| history.entries.pop_back().unwrap())
@@ -264,6 +311,13 @@ impl Notifications {
         Center::changed(&emitter).await?;
         Ok(())
     }
+
+    #[zbus(signal)]
+    async fn action_invoked(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        action_key: &str,
+    ) -> zbus::Result<()>;
 
     #[zbus(signal)]
     async fn notification_closed(
@@ -312,6 +366,22 @@ impl Center {
         });
         let _ = Self::changed(&emitter).await;
         dnd
+    }
+
+    async fn invoke(
+        &self,
+        id: u32,
+        key: &str,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        if let Some(close) = self.0.update(|history| history.invoke(id, key)) {
+            Notifications::action_invoked(&emitter, id, key).await?;
+            if close {
+                Notifications::notification_closed(&emitter, id, 2).await?;
+            }
+            Self::changed(&emitter).await?;
+        }
+        Ok(())
     }
 
     async fn dismiss(
@@ -416,16 +486,50 @@ mod tests {
                     String::new(),
                     String::new(),
                     now_seconds(),
+                    parse_actions(&["default", "Activate"]),
                 ),
                 expires: Some(now),
                 active: true,
                 transient,
+                resident: false,
             });
         }
         assert_eq!(history.close(now), (true, vec![1, 2]));
         assert_eq!(history.entries.len(), 1);
         assert!(!history.entries[0].active);
+        assert!(history.entries[0].notice.5.is_empty());
+        assert_eq!(history.invoke(1, "default"), None);
         assert!(history.banner.is_none());
         assert!(history.next_deadline().is_none());
+    }
+
+    #[test]
+    fn only_offered_actions_can_be_invoked_and_resident_notices_remain() {
+        let actions = parse_actions(&["0", "Read", "0", "Duplicate", "default", "", "odd"]);
+        assert_eq!(actions.len(), 2);
+        let mut history = History::default();
+        history.entries.push_back(Entry {
+            notice: (
+                7,
+                String::new(),
+                String::new(),
+                String::new(),
+                now_seconds(),
+                actions,
+            ),
+            expires: None,
+            active: true,
+            transient: false,
+            resident: true,
+        });
+        history.banner = Some((7, Instant::now() + BANNER_DURATION));
+        assert_eq!(history.invoke(7, "other"), None);
+        assert!(history.banner.is_some());
+        assert_eq!(history.invoke(7, "0"), Some(false));
+        assert!(history.banner.is_none());
+        history.entries[0].resident = false;
+        assert_eq!(history.invoke(7, "default"), Some(true));
+        assert_eq!(history.invoke(7, "default"), None);
+        assert!(history.entries.is_empty());
     }
 }
