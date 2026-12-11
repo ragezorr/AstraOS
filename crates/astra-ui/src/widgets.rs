@@ -2297,6 +2297,7 @@ pub struct DialogSpec<'a> {
     pub confirm_state: ControlState,
 }
 
+#[derive(Clone, Copy)]
 pub struct DialogLayout {
     pub card: Rect,
     pub cancel_rect: Rect,
@@ -2310,6 +2311,59 @@ pub fn draw_dialog(
     spec: &DialogSpec<'_>,
     theme: Theme,
     appearance: Appearance,
+) -> DialogLayout {
+    draw_dialog_inner(canvas, a11y, spec, theme, appearance, 0)
+}
+
+#[derive(Clone, Copy)]
+pub struct InputDialogLayout {
+    pub dialog: DialogLayout,
+    pub field: Rect,
+    pub reveal: Option<Rect>,
+}
+
+/// A short dialog with one editable field and a reserved line for validation.
+pub fn draw_input_dialog(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    spec: &DialogSpec<'_>,
+    input: &TextInputState,
+    field: &TextFieldSpec<'_>,
+    theme: Theme,
+    appearance: Appearance,
+) -> InputDialogLayout {
+    let label_h = if field.label.is_empty() {
+        0
+    } else {
+        20 + Metrics::SPACE_XS
+    };
+    let h = label_h + field.size.height() + Metrics::SPACE_XL;
+    let dialog = draw_dialog_inner(canvas, a11y, spec, theme, appearance, h);
+    let bounds = Rect(
+        dialog.card.0 + 20,
+        dialog.cancel_rect.1 - h - Metrics::SPACE_SM,
+        dialog.card.2 - 40,
+        h,
+    );
+    let reveal = if spec.open_progress > 0.3 {
+        draw_text_field(canvas, a11y, bounds, input, field, theme, appearance)
+    } else {
+        None
+    };
+    InputDialogLayout {
+        dialog,
+        field: Rect(bounds.0, bounds.1 + label_h, bounds.2, field.size.height()),
+        reveal,
+    }
+}
+
+fn draw_dialog_inner(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    spec: &DialogSpec<'_>,
+    theme: Theme,
+    appearance: Appearance,
+    field_height: i32,
 ) -> DialogLayout {
     let (win_w, win_h) = canvas.logical_size();
     let p = spec.open_progress.clamp(0.0, 1.0);
@@ -2337,7 +2391,7 @@ pub fn draw_dialog(
         Face::Interface,
         Metrics::FONT_SECONDARY,
     );
-    let base_h = (128 + body_lines.len() as i32 * 19).min(win_h - 32);
+    let base_h = (128 + body_lines.len() as i32 * 19 + field_height).min(win_h - 32);
     let scale = 0.94 + 0.06 * p;
     let anim_w = (card_w as f32 * scale).round() as i32;
     let anim_h = (base_h as f32 * scale).round() as i32;
@@ -2378,6 +2432,7 @@ pub fn draw_dialog(
     );
     let (title_r, rest) = content.split_top(22, Metrics::SPACE_SM);
     let (body_r, btn_row) = rest.split_bottom(Metrics::CONTROL_LARGE, Metrics::SPACE_LG);
+    let (body_r, _) = body_r.split_bottom(field_height, 0);
 
     if p > 0.25 {
         canvas.label(

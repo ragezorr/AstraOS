@@ -21,6 +21,13 @@ use crate::{
     },
 };
 
+mod wifi;
+
+enum PopupMessage {
+    Battery(Option<Battery>),
+    Connected(WifiNetwork, bool),
+}
+
 const NAMESPACE: &str = "astra-status-popup";
 const MAX_KNOWN_NETS: usize = 4;
 const MAX_OTHER_NETS: usize = 4;
@@ -100,6 +107,9 @@ struct StatusPopup {
     net: NetworkSummary,
     wifi_networks: Vec<WifiNetwork>,
     show_other_networks: bool,
+    password_prompt: Option<wifi::PasswordPrompt>,
+    connecting: bool,
+    tx: Option<channel::Sender<PopupMessage>>,
     battery: Option<Battery>,
     low_power: Option<bool>,
     audio: AudioSummary,
@@ -151,7 +161,11 @@ impl StatusPopup {
             messages: Messages::new(locale),
             net,
             wifi_networks,
-            show_other_networks: false,
+            // Settings has no panel anchor. Show available choices immediately.
+            show_other_networks: kind == StatusKind::Wifi && anchor_x == 0,
+            password_prompt: None,
+            connecting: false,
+            tx: None,
             battery,
             low_power,
             audio,
@@ -210,12 +224,10 @@ impl StatusPopup {
                 Action::Redraw
             }
             Control::WifiNetwork(idx) => {
-                if let Some(ssid) = self.known_networks().get(idx).map(|n| n.ssid.clone()) {
-                    self.error = !connect_wifi_network(&ssid);
-                    self.net = probe_network();
-                    self.wifi_networks = probe_wifi_networks(false);
+                if let Some(&network) = self.known_networks().get(idx) {
+                    return self.select_network(network.clone());
                 }
-                Action::Redraw
+                Action::Ignore
             }
             Control::OtherNetworksToggle => {
                 self.show_other_networks = !self.show_other_networks;
@@ -225,12 +237,10 @@ impl StatusPopup {
                 Action::Redraw
             }
             Control::OtherWifiNetwork(idx) => {
-                if let Some(ssid) = self.other_networks().get(idx).map(|n| n.ssid.clone()) {
-                    self.error = !connect_wifi_network(&ssid);
-                    self.net = probe_network();
-                    self.wifi_networks = probe_wifi_networks(false);
+                if let Some(&network) = self.other_networks().get(idx) {
+                    return self.select_network(network.clone());
                 }
-                Action::Redraw
+                Action::Ignore
             }
             Control::LowPower => {
                 if let Some(cur) = self.low_power {
@@ -320,7 +330,11 @@ impl StatusPopup {
 
     fn draw_wifi(&self, canvas: &mut Canvas<'_>, a11y: &mut A11yTree, inner: Rect, theme: Theme) {
         let mut y = inner.1;
-        let title = self.messages.get("shell-wifi");
+        let title = self.messages.get(if self.connecting {
+            "shell-wifi-connecting"
+        } else {
+            "shell-wifi"
+        });
 
         // Header: "Wi-Fi" left + accent toggle switch right.
         canvas.label(
@@ -856,9 +870,12 @@ fn ControlStateDisabled() -> astra_ui::ControlState {
 }
 
 impl App for StatusPopup {
-    type Message = Option<Battery>;
+    type Message = PopupMessage;
 
     fn input_region(&self) -> Option<Rect> {
+        if self.password_prompt.is_some() {
+            return Some(Rect(0, 0, self.size.0, self.size.1));
+        }
         overlay_input_region(self.size)
     }
 
@@ -866,7 +883,17 @@ impl App for StatusPopup {
         match event {
             Event::Resize(w, h) => self.size = (w, h),
             Event::AppearanceChanged(next) => self.appearance = next,
-            Event::Message(next) if next != self.battery => self.battery = next,
+            Event::Message(PopupMessage::Battery(next)) if next != self.battery => {
+                self.battery = next
+            }
+            Event::Message(PopupMessage::Connected(network, ok)) => {
+                return self.connection_result(network, ok);
+            }
+            event if self.password_prompt.is_some() => return self.password_event(event),
+            Event::Key(key, _) if self.connecting && key.keysym == Keysym::Escape => {
+                return Action::Close;
+            }
+            _ if self.connecting => return Action::Ignore,
             Event::Pointer(Pointer::Move, x, y) => {
                 self.controls.pointer = Some((x, y));
                 if self.volume_preview.is_some() {
@@ -934,8 +961,18 @@ impl App for StatusPopup {
     }
 
     fn draw(&self, canvas: &mut Canvas<'_>) {
+        if let Some(prompt) = &self.password_prompt {
+            self.glass.clear();
+            prompt.draw(canvas, &self.messages, self.appearance, self.connecting);
+            return;
+        }
         let preferred = self.preferred_size();
-        let rect = popover_bounds(self.size, self.anchor_x, preferred);
+        let anchor = if self.anchor_x == 0 {
+            self.size.0
+        } else {
+            self.anchor_x
+        };
+        let rect = popover_bounds(self.size, anchor, preferred);
         self.bounds.set(rect);
         self.glass.sync_radius(rect, POPOVER_RADIUS, self.appearance);
         self.controls.begin_frame();
@@ -1046,19 +1083,17 @@ pub fn run_status_popup(
         })
     } else {
         let (tx, rx) = channel::channel();
-        let _tx = if matches!(kind, StatusKind::Battery) {
+        app.tx = Some(tx.clone());
+        if matches!(kind, StatusKind::Battery) {
             std::thread::spawn(move || {
                 loop {
                     std::thread::sleep(Duration::from_secs(5));
-                    if tx.send(battery::probe()).is_err() {
+                    if tx.send(PopupMessage::Battery(battery::probe())).is_err() {
                         break;
                     }
                 }
             });
-            None
-        } else {
-            Some(tx)
-        };
+        }
         run_layer(overlay_options(NAMESPACE), app, rx)
     };
     if let Err(err) = result {

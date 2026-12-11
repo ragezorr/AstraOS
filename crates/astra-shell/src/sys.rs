@@ -412,7 +412,7 @@ pub fn parse_wifi_networks(wifi_list: &str, saved_connections: &str) -> Vec<Wifi
             && kind.trim() == "802-11-wireless"
             && !name.trim().is_empty()
         {
-            known_names.insert(name.trim().to_owned());
+            known_names.insert(name.to_owned());
         }
     }
 
@@ -428,14 +428,13 @@ pub fn parse_wifi_networks(wifi_list: &str, saved_connections: &str) -> Vec<Wifi
         let Some((ssid, signal_str)) = ssid_and_sig.rsplit_once(':') else {
             continue;
         };
-        let ssid = ssid.trim();
         if ssid.is_empty() || ssid == "--" {
             continue;
         }
         let active = in_use.trim() == "*";
         let signal = signal_str.trim().parse::<u8>().unwrap_or(0).min(100);
         let sec = security.trim();
-        let secured = !sec.is_empty() && sec != "--";
+        let secured = !matches!(sec, "" | "--" | "OWE" | "OWE-TM");
         let known = active || known_names.contains(ssid);
 
         by_ssid
@@ -499,23 +498,39 @@ pub fn probe_wifi_networks(rescan: bool) -> Vec<WifiNetwork> {
     parse_wifi_networks(&list_out, &saved_out)
 }
 
-pub fn connect_wifi_network(ssid: &str) -> bool {
-    let ok = Command::new("nmcli")
-        .env("LC_ALL", "C")
-        .args(["connection", "up", "id", ssid])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-        || Command::new("nmcli")
-            .env("LC_ALL", "C")
-            .args(["device", "wifi", "connect", ssid])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+pub fn connect_wifi_network(ssid: &str, password: Option<&str>) -> bool {
+    let ok = run_wifi_connect(&mut Command::new("nmcli"), ssid, password).unwrap_or(false);
     if ok {
         send_ctl("panel-refresh");
     }
     ok
+}
+
+fn run_wifi_connect(
+    command: &mut Command,
+    ssid: &str,
+    password: Option<&str>,
+) -> std::io::Result<bool> {
+    command
+        .env("LC_ALL", "C.UTF-8")
+        .args(["--wait", "30"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Some(secret) = password {
+        // One line for nmcli's secret agent. Never expose the key in argv or a file.
+        if secret.is_empty() || secret.len() > 64 || secret.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        command.arg("--ask").stdin(Stdio::piped());
+    }
+    // NetworkManager reuses a matching Wi-Fi profile, regardless of its display name.
+    let mut child = command.args(["device", "wifi", "connect", ssid]).spawn()?;
+    if let (Some(mut stdin), Some(secret)) = (child.stdin.take(), password) {
+        // A saved profile may have completed before reading the pipe.
+        let _ = writeln!(stdin, "{secret}");
+    }
+    Ok(child.wait()?.success())
 }
 
 pub fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
@@ -1360,6 +1375,38 @@ mod tests {
             Some("Astra123!")
         ));
         assert!(!verify_user_password("astra", "wrong", Some("Astra123!")));
+    }
+
+    #[test]
+    fn wifi_password_is_one_stdin_line_and_never_a_process_argument() {
+        let mut fake = Command::new("sh");
+        fake.args([
+            "-c",
+            r#"
+            test "$#" = 7 && test "$3" = --ask && test "$7" = "Lab: 2" || exit 1
+            IFS= read -r key && test "${#key}" = 12 && ! read -r extra
+        "#,
+            "nmcli",
+        ]);
+        assert!(run_wifi_connect(&mut fake, "Lab: 2", Some(" Demo $key! ")).unwrap());
+        assert!(run_wifi_connect(&mut fake, "Lab: 2", Some("bad\nsecond")).is_ok_and(|ok| !ok));
+        let mut open = Command::new("sh");
+        open.args([
+            "-c",
+            r#"test "$#" = 6 && test "$3" = device && ! read -r key"#,
+            "nmcli",
+        ]);
+        assert!(run_wifi_connect(&mut open, "Free", None).unwrap());
+    }
+
+    #[test]
+    fn enhanced_open_does_not_ask_for_a_passphrase_or_trim_the_ssid() {
+        let list =
+            parse_wifi_networks(" : Cafe :62:OWE\n :Lab:2:77:WPA3", " Cafe :802-11-wireless");
+        assert_eq!(list[0].ssid, " Cafe ");
+        assert!(list[0].known && !list[0].secured);
+        assert_eq!(list[1].ssid, "Lab:2");
+        assert!(list[1].secured);
     }
 
     #[test]

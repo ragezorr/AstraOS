@@ -30,6 +30,7 @@ enum PanelMsg {
     Network(NetworkSummary),
     Audio(AudioSummary),
     Battery(Option<Battery>),
+    NotificationCount(usize),
     ActiveOverlay(Option<PanelAction>),
 }
 
@@ -104,6 +105,8 @@ struct PanelApp {
     net: NetworkSummary,
     audio: AudioSummary,
     battery: Option<Battery>,
+    notifications: Option<zbus::blocking::Connection>,
+    notification_count: usize,
     active_overlay: Option<PanelAction>,
     hovered: Option<PanelAction>,
     pressed: Option<PanelAction>,
@@ -135,6 +138,8 @@ impl PanelApp {
             net: NetworkSummary::default(),
             audio: AudioSummary::default(),
             battery: None,
+            notifications: None,
+            notification_count: 0,
             active_overlay: None,
             hovered: None,
             pressed: None,
@@ -142,6 +147,17 @@ impl PanelApp {
             focus: RefCell::new(FocusManager::default()),
             hits: RefCell::new(Vec::new()),
             announced: Cell::new(false),
+        }
+    }
+
+    fn notify(&self, app: &str, title: &str, body: String) {
+        if let Some(bus) = &self.notifications {
+            crate::notifications::send_system(
+                bus,
+                self.messages.get(app),
+                self.messages.get(title),
+                body,
+            );
         }
     }
 
@@ -177,9 +193,29 @@ impl App for PanelApp {
             Event::Message(msg) => match msg {
                 PanelMsg::Clock(clock) if self.clock != clock => self.clock = clock,
                 PanelMsg::Layout(layout) if self.layout != layout => self.layout = layout,
-                PanelMsg::Network(net) if self.net != net => self.net = net,
+                PanelMsg::Network(net) if self.net != net => {
+                    if let Some((title, name)) = wifi_change(&self.net, &net) {
+                        self.notify("shell-wifi", title, name.to_owned());
+                    }
+                    self.net = net;
+                }
+                PanelMsg::NotificationCount(count) => self.notification_count = count,
                 PanelMsg::Audio(audio) if self.audio != audio => self.audio = audio,
-                PanelMsg::Battery(next) if self.battery != next => self.battery = next,
+                PanelMsg::Battery(next) if self.battery != next => {
+                    if let Some(battery) = next.filter(|b| low_battery(*b))
+                        && !self.battery.is_some_and(low_battery)
+                    {
+                        self.notify(
+                            "shell-battery",
+                            "shell-battery-low-title",
+                            self.messages.get_with_args(
+                                "shell-battery-low-body",
+                                &[("percent", &battery.percent.to_string())],
+                            ),
+                        );
+                    }
+                    self.battery = next;
+                }
                 PanelMsg::ActiveOverlay(next) if self.active_overlay != next => {
                     self.active_overlay = next;
                 }
@@ -377,6 +413,11 @@ impl App for PanelApp {
         } else {
             format!("{}  {}", self.clock.1, self.clock.0)
         };
+        let clock = if self.notification_count > 0 {
+            format!("● {}   {clock}", self.notification_count)
+        } else {
+            clock
+        };
         let mut clock_label = clock.as_str();
         let mut clock_width = panel_item_width_ex(canvas, Some(clock_label), None, false);
         let fixed_width = right_width + 2 * pad + group_gap + clock_gap;
@@ -473,13 +514,30 @@ impl App for PanelApp {
     }
 }
 
+fn wifi_change<'a>(
+    old: &'a NetworkSummary,
+    new: &'a NetworkSummary,
+) -> Option<(&'static str, &'a str)> {
+    if !new.available || !new.wifi_enabled || old.wifi_ssid == new.wifi_ssid {
+        return None;
+    }
+    match new.wifi_ssid.as_deref() {
+        Some(name) => Some(("shell-wifi-connected", name)),
+        None => Some(("shell-wifi-lost", old.wifi_ssid.as_deref()?)),
+    }
+}
+
+fn low_battery(battery: Battery) -> bool {
+    !battery.on_ac_power() && battery.percent <= 15
+}
+
 pub(super) fn run_panel(
     appearance: Appearance,
     locale: &str,
     live: bool,
     snapshot: Option<PathBuf>,
 ) -> ExitCode {
-    let app = PanelApp::new(appearance, locale, live);
+    let mut app = PanelApp::new(appearance, locale, live);
     if let Some(path) = snapshot {
         let surface = match render_offscreen(1280, PANEL_HEIGHT, 1, |c| {
             super::draw_astra_wallpaper(c, 1280, PANEL_HEIGHT);
@@ -498,11 +556,16 @@ pub(super) fn run_panel(
         return ExitCode::SUCCESS;
     }
 
-    let _notifications = crate::notifications::start().map_err(|err| {
-        eprintln!("astra-shell notification service: {err}");
-    });
-    send_ctl("ensure-dock");
     let (tx, rx) = channel::channel();
+    let counts = tx.clone();
+    app.notifications = crate::notifications::start(move |count| {
+        let _ = counts.send(PanelMsg::NotificationCount(count));
+    })
+    .map_err(|err| {
+        eprintln!("astra-shell notification service: {err}");
+    })
+    .ok();
+    send_ctl("ensure-dock");
 
     // Compositor overlay & instant state-refresh watcher.
     let tx_watch = tx.clone();
@@ -589,6 +652,40 @@ pub(super) fn run_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notify_only_on_wifi_transitions_and_low_battery_off_ac() {
+        let mut net = NetworkSummary {
+            available: true,
+            wifi_enabled: true,
+            wifi_ssid: Some("Lab".into()),
+            ..Default::default()
+        };
+        let connected = net.clone();
+        net.wifi_signal = Some(51);
+        assert_eq!(wifi_change(&connected, &net), None);
+        net.wifi_ssid = None;
+        assert_eq!(
+            wifi_change(&connected, &net),
+            Some(("shell-wifi-lost", "Lab"))
+        );
+        assert_eq!(
+            wifi_change(&net, &connected),
+            Some(("shell-wifi-connected", "Lab"))
+        );
+        net.wifi_enabled = false;
+        assert_eq!(wifi_change(&connected, &net), None);
+        let mut battery = Battery {
+            percent: 16,
+            state: battery::ChargeState::Discharging,
+            ac_online: false,
+        };
+        assert!(!low_battery(battery));
+        battery.percent = 15;
+        assert!(low_battery(battery));
+        battery.ac_online = true;
+        assert!(!low_battery(battery));
+    }
 
     #[test]
     fn battery_is_an_independent_control_only_when_present() {

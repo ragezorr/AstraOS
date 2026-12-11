@@ -240,6 +240,7 @@ pub fn parse_nmcli_wifi(raw: &str) -> Vec<WifiNetwork> {
 
 pub fn probe_network() -> NetworkState {
     let Ok(general) = Command::new("nmcli")
+        .env("LC_ALL", "C")
         .args(["-t", "-f", "STATE", "general"])
         .output()
     else {
@@ -250,6 +251,7 @@ pub fn probe_network() -> NetworkState {
     }
     let state = String::from_utf8_lossy(&general.stdout).trim().to_owned();
     let wifi_enabled = Command::new("nmcli")
+        .env("LC_ALL", "C")
         .args(["-t", "-f", "WIFI", "radio"])
         .output()
         .ok()
@@ -260,6 +262,7 @@ pub fn probe_network() -> NetworkState {
         })
         .unwrap_or(false);
     let devices = Command::new("nmcli")
+        .env("LC_ALL", "C")
         .args(["-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device"])
         .output()
         .ok()
@@ -268,6 +271,7 @@ pub fn probe_network() -> NetworkState {
         .unwrap_or_default();
     let networks = if wifi_enabled {
         Command::new("nmcli")
+            .env("LC_ALL", "C")
             .args([
                 "-t",
                 "-f",

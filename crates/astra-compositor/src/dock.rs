@@ -166,6 +166,30 @@ pub(crate) struct DockState {
     starting: [Option<Instant>; DockApp::ALL.len()],
 }
 
+#[derive(Debug, PartialEq)]
+enum DockTarget<T> {
+    Raise(T),
+    Restore(usize),
+}
+
+fn dock_target<T>(
+    mut visible: impl DoubleEndedIterator<Item = T>,
+    focused: impl FnOnce(&T) -> bool,
+    minimized: Option<usize>,
+) -> Option<DockTarget<T>> {
+    let Some(top) = visible.next_back() else {
+        return minimized.map(DockTarget::Restore);
+    };
+    if !focused(&top) {
+        return Some(DockTarget::Raise(top));
+    }
+    if let Some(index) = minimized {
+        return Some(DockTarget::Restore(index));
+    }
+    // Raising the bottom sibling rotates the entire stack, even with three or more windows.
+    Some(DockTarget::Raise(visible.next().unwrap_or(top)))
+}
+
 impl Astra {
     pub(crate) fn dock_changed(&mut self) {
         self.dock.dirty = true;
@@ -383,49 +407,61 @@ impl Astra {
     }
 
     fn activate_matching_window(&mut self, matches: &dyn Fn(&Window) -> bool) -> bool {
-        let visible = self
-            .space
-            .elements()
-            .rev()
-            .find(|window| matches(window))
-            .cloned();
         let active = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
         let minimized = self
             .dock
             .minimized
             .iter()
             .rposition(|(window, _)| matches(window));
-        // If a matching window is already active, a second click can restore a minimized sibling.
-        let restore = minimized.filter(|_| {
-            visible.as_ref().is_none_or(|window| {
-                window.toplevel().map(ToplevelSurface::wl_surface) == active.as_ref()
-            })
-        });
-        let window = if let Some(index) = restore {
-            let (window, mut location) = self.dock.minimized.remove(index);
-            if let Some(area) = work_area(&self.space) {
-                let top_inset = self.window_top_inset(&window);
-                location.y = location.y.max(area.loc.y + top_inset);
+        let target = dock_target(
+            self.space.elements().filter(|window| matches(window)),
+            |window| {
+                window
+                    .toplevel()
+                    .is_some_and(|s| Some(s.wl_surface()) == active.as_ref())
+            },
+            minimized,
+        );
+        let window = match target {
+            None => return false,
+            Some(DockTarget::Raise(window)) => window.clone(),
+            Some(DockTarget::Restore(index)) => {
+                let (window, mut location) = self.dock.minimized.remove(index);
+                if let Some(area) = work_area(&self.space) {
+                    let top_inset = self.window_top_inset(&window);
+                    location.y = location.y.max(area.loc.y + top_inset);
+                }
+                self.space.map_element(window.clone(), location, true);
+                self.reflow_windows();
+                window
             }
-            self.space.map_element(window.clone(), location, true);
-            self.reflow_windows();
-            Some(window)
-        } else {
-            visible
         };
-        if let Some(window) = window {
-            self.focus_window(&window, SERIAL_COUNTER.next_serial());
-            self.dock_changed();
-            true
-        } else {
-            false
-        }
+        self.focus_window(&window, SERIAL_COUNTER.next_serial());
+        self.dock_changed();
+        true
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_click_raises_restores_then_cycles_every_sibling() {
+        use DockTarget::*;
+        let pick = |stack: &[u8], active, hidden| {
+            dock_target(stack.iter().copied(), |w| *w == active, hidden)
+        };
+        assert_eq!(pick(&[], 0, None), None);
+        assert_eq!(pick(&[], 0, Some(1)), Some(Restore(1)));
+        assert_eq!(pick(&[1], 1, None), Some(Raise(1)));
+        assert_eq!(pick(&[1, 2], 0, Some(0)), Some(Raise(2)));
+        assert_eq!(pick(&[1, 2], 2, Some(0)), Some(Restore(0)));
+        assert_eq!(pick(&[1, 2], 2, None), Some(Raise(1)));
+        assert_eq!(pick(&[1, 2, 3], 3, None), Some(Raise(1)));
+        assert_eq!(pick(&[2, 3, 1], 1, None), Some(Raise(2)));
+        assert_eq!(pick(&[3, 1, 2], 2, None), Some(Raise(3)));
+    }
 
     #[test]
     fn encodes_dynamic_dock_keys_and_friendly_labels() {

@@ -11,7 +11,7 @@ use zbus::blocking::Proxy;
 
 use crate::{
     centers::{Controls, OverlayGlass, overlay_input_region, overlay_options},
-    notifications::{Notice, Snapshot, proxy},
+    notifications::{Notice, Snapshot, now_seconds, proxy},
 };
 
 const CENTER: &str = "astra-notification-center";
@@ -25,6 +25,7 @@ type Update = Option<Snapshot>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Button {
+    OpenCenter,
     Clear,
     Prev,
     Next,
@@ -34,6 +35,7 @@ enum Button {
 impl Button {
     fn id(self) -> WidgetId {
         WidgetId(match self {
+            Self::OpenCenter => 1,
             Self::Clear => 2,
             Self::Prev => 3,
             Self::Next => 4,
@@ -42,10 +44,25 @@ impl Button {
     }
 }
 
+fn notification_age(messages: &Messages, seconds: u64) -> String {
+    let (key, value) = match seconds {
+        0..60 => return messages.get("shell-notification-now"),
+        60..3600 => ("shell-notification-minutes", seconds / 60),
+        3600..86400 => ("shell-notification-hours", seconds / 3600),
+        _ => ("shell-notification-days", seconds / 86400),
+    };
+    messages.get_with_args(key, &[("count", &value.to_string())])
+}
+
 fn app_icon_for_name(app: &str) -> UiIcon {
-    let lower = app.to_ascii_lowercase();
+    let lower = app.to_lowercase();
     if lower.contains("file") || lower.contains("файл") {
         UiIcon::Folder
+    } else if lower == "wi-fi" {
+        UiIcon::Wifi
+    } else if matches!(lower.as_str(), "battery" | "аккумулятор" | "акумулятор")
+    {
+        UiIcon::Battery(15, false)
     } else if lower.contains("term") || lower.contains("терм") {
         UiIcon::Terminal
     } else if lower.contains("setting") || lower.contains("настр") || lower.contains("налашт") {
@@ -96,6 +113,11 @@ impl NotificationCenter {
 
     fn activate(&mut self, button: Button) -> Action {
         match button {
+            Button::OpenCenter => {
+                if crate::sys::send_ctl("notification-center") {
+                    return Action::Close;
+                }
+            }
             Button::Prev => self.offset = self.offset.saturating_sub(self.page_size.get()),
             Button::Next => {
                 self.offset = (self.offset + self.page_size.get()).min(self.last_page())
@@ -122,20 +144,25 @@ impl NotificationCenter {
         canvas: &mut Canvas<'_>,
         a11y: &mut A11yTree,
         rect: Rect,
-        (id, app, summary, body): &Notice,
+        (id, app, summary, body, received): &Notice,
         theme: Theme,
     ) {
         let action = Button::Dismiss(*id);
         let state =
             self.controls
                 .state(action, action.id(), notification_dismiss_bounds(rect), true);
+        if self.banner {
+            // Register the body after × so the smaller dismiss target wins hit testing.
+            self.controls
+                .state(Button::OpenCenter, Button::OpenCenter.id(), rect, true);
+        }
         let fallback = self.messages.get("shell-notification-unknown-app");
         let app_name = if app.is_empty() {
             fallback.as_str()
         } else {
             app.as_str()
         };
-        let now_lbl = self.messages.get("shell-notification-now");
+        let timestamp = notification_age(&self.messages, now_seconds().saturating_sub(*received));
         draw_notification_card(
             canvas,
             a11y,
@@ -145,7 +172,7 @@ impl NotificationCenter {
                 app: app_name,
                 summary,
                 body,
-                timestamp: Some(&now_lbl),
+                timestamp: Some(&timestamp),
                 icon: Some(app_icon_for_name(app_name)),
                 floating: true,
                 dismiss_label: &self.messages.get("shell-notification-dismiss"),
@@ -439,12 +466,14 @@ pub fn run_notifications(
                     "Astra Files".into(),
                     "Files synced".into(),
                     "Documents folder is up to date.".into(),
+                    now_seconds(),
                 ),
                 (
                     2,
                     "Astra Terminal".into(),
                     "Build completed".into(),
                     "astra-shell compiled cleanly in 6.2s.".into(),
+                    now_seconds().saturating_sub(300),
                 ),
             ],
             vec![],
@@ -500,4 +529,49 @@ pub fn run_notifications(
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_notices_do_not_keep_the_now_label() {
+        let m = Messages::new("ru");
+        assert_eq!(notification_age(&m, 59), "Сейчас");
+        for (seconds, unit) in [(60, "мин"), (3600, "ч"), (86400, "дн")] {
+            let age = notification_age(&m, seconds);
+            assert!(age.contains('1') && age.contains(unit));
+        }
+    }
+
+    #[test]
+    fn banner_body_opens_history_but_close_button_dismisses_only_its_notice() {
+        let mut app = NotificationCenter::new(Appearance::default(), "ru", true, true);
+        let notice = (
+            41,
+            "Wi-Fi".into(),
+            "Connected".into(),
+            "Lab".into(),
+            now_seconds(),
+        );
+        app.event(Event::Message(Some((
+            false,
+            vec![notice.clone()],
+            vec![notice],
+        ))));
+        render_offscreen(376, 100, 1, |canvas| app.draw(canvas)).unwrap();
+        let close = notification_dismiss_bounds(app.bounds.get());
+        for (x, y, expected) in [
+            (100, 40, Button::OpenCenter),
+            (close.0 + 8, close.1 + 8, Button::Dismiss(41)),
+        ] {
+            app.controls.press(x, y);
+            assert!(app.controls.release(x, y) == Some(expected));
+        }
+        assert!(matches!(
+            app.event(Event::Message(Some((true, vec![], vec![])))),
+            Action::Close
+        ));
+    }
 }

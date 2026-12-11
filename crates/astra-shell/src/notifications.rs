@@ -20,7 +20,14 @@ const MAX_HISTORY: usize = 64;
 const BANNER_DURATION: Duration = Duration::from_secs(5);
 
 // Wire types shared by the panel service and the two layer-shell clients.
-pub type Notice = (u32, String, String, String);
+pub type Notice = (u32, String, String, String, u64);
+
+pub fn now_seconds() -> u64 {
+    std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_secs()
+}
 pub type Snapshot = (bool, Vec<Notice>, Vec<Notice>);
 
 struct Entry {
@@ -77,25 +84,33 @@ impl History {
     }
 }
 
-#[derive(Default)]
 struct Shared {
     history: Mutex<History>,
     timer: Condvar,
+    on_count: Box<dyn Fn(usize) + Send + Sync>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Store(Arc<Shared>);
 
 impl Store {
     fn update<R>(&self, f: impl FnOnce(&mut History) -> R) -> R {
-        let Shared { history, timer } = &*self.0;
-        let result = f(&mut history.lock().unwrap());
-        timer.notify_one();
+        let mut state = self.0.history.lock().unwrap();
+        let before = state.entries.len();
+        let result = f(&mut state);
+        if before != state.entries.len() {
+            (self.0.on_count)(state.entries.len());
+        }
+        self.0.timer.notify_one();
         result
     }
 
     fn run_timer(self, bus: Connection) {
-        let Shared { history, timer } = &*self.0;
+        let Shared {
+            history,
+            timer,
+            on_count,
+        } = &*self.0;
         let mut state = history.lock().unwrap();
         loop {
             let Some(deadline) = state.next_deadline() else {
@@ -107,7 +122,11 @@ impl Store {
                 state = timer.wait_timeout(state, deadline - now).unwrap().0;
                 continue;
             }
+            let before = state.entries.len();
             let (changed, expired) = state.close(now);
+            if before != state.entries.len() {
+                on_count(state.entries.len());
+            }
             drop(state);
             for id in expired {
                 let _ =
@@ -195,6 +214,7 @@ impl Notifications {
                         .filter(|&ch| ch == '\n' || !ch.is_control())
                         .take(4096)
                         .collect(),
+                    now_seconds(),
                 ),
                 expires,
                 active: true,
@@ -324,8 +344,12 @@ impl Center {
     async fn changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
-pub fn start() -> zbus::Result<Connection> {
-    let store = Store::default();
+pub fn start(on_count: impl Fn(usize) + Send + Sync + 'static) -> zbus::Result<Connection> {
+    let store = Store(Arc::new(Shared {
+        history: Mutex::default(),
+        timer: Condvar::new(),
+        on_count: Box::new(on_count),
+    }));
     let connection = Builder::session()?
         .serve_at(PATH, Notifications(store.clone()))?
         .serve_at(PATH, Center(store.clone()))?
@@ -336,6 +360,37 @@ pub fn start() -> zbus::Result<Connection> {
         .name("astra-notifications".into())
         .spawn(move || store.run_timer(bus))?;
     Ok(connection)
+}
+
+/// Route system messages through the same DND, expiry and history rules as applications.
+pub fn send_system(bus: &Connection, app: String, summary: String, body: String) {
+    let bus = bus.inner().clone();
+    bus.executor()
+        .spawn(
+            {
+                let bus = bus.clone();
+                async move {
+                    let args = (
+                        app,
+                        0u32,
+                        "",
+                        summary,
+                        body,
+                        Vec::<&str>::new(),
+                        HashMap::<&str, OwnedValue>::new(),
+                        -1i32,
+                    );
+                    if let Err(err) = bus
+                        .call_method(Some(NAME), PATH, Some(NAME), "Notify", &args)
+                        .await
+                    {
+                        eprintln!("astra-shell system notification: {err}");
+                    }
+                }
+            },
+            "system notification",
+        )
+        .detach();
 }
 
 pub fn proxy() -> zbus::Result<Proxy<'static>> {
@@ -355,7 +410,13 @@ mod tests {
         };
         for (id, transient) in [(1, false), (2, true)] {
             history.entries.push_back(Entry {
-                notice: (id, String::new(), String::new(), String::new()),
+                notice: (
+                    id,
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    now_seconds(),
+                ),
                 expires: Some(now),
                 active: true,
                 transient,

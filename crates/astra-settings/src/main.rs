@@ -1021,6 +1021,17 @@ impl SettingsApp {
                 }
                 for (dev, is_conn, rect) in &h.net_device_btns {
                     if rect.contains(x, y) {
+                        if !is_conn
+                            && self
+                                .network
+                                .devices
+                                .iter()
+                                .any(|d| d.device == *dev && d.kind == "wifi")
+                            && send_ctl("status-popup wifi 0")
+                        {
+                            self.banner = None;
+                            return Action::Redraw;
+                        }
                         match toggle_device_connection(dev, *is_conn) {
                             Ok(()) => {
                                 self.network = probe_network();
@@ -1080,6 +1091,11 @@ impl App for SettingsApp {
                 Action::Redraw
             }
             Event::Focus(focused) => {
+                if focused && !self.window_focused && self.section == Section::Network {
+                    self.network = probe_network();
+                    self.wifi_anim
+                        .snap(if self.network.wifi_enabled { 1.0 } else { 0.0 });
+                }
                 self.window_focused = focused;
                 Action::Redraw
             }
@@ -1933,19 +1949,28 @@ impl App for SettingsApp {
                     let iw = card.2 - 36;
                     let mut cy = card.1 + 16;
 
+                    let state_label = |state: &str| match state {
+                        "connected" => self.messages.get("shell-network-connected"),
+                        "disconnected" => self.messages.get("shell-network-disconnected"),
+                        "connecting" => self.messages.get("shell-wifi-connecting"),
+                        "unavailable" => self.messages.get("shell-control-unavailable"),
+                        _ => state.to_owned(),
+                    };
                     let status_line = format!(
                         "{}: {}",
                         self.messages.get("settings-net-status"),
-                        self.network.state
+                        state_label(&self.network.state)
                     );
+                    let ref_lbl = self.messages.get("settings-net-refresh");
+                    let rw = (canvas.measure_text(&ref_lbl, Face::Interface, Metrics::FONT_BODY)
+                        + 64)
+                        .max(110);
                     canvas.label(
-                        Rect(ix, cy, iw - 120, 28),
+                        Rect(ix, cy, iw - rw - 8, 28),
                         &status_line,
                         Metrics::FONT_BODY,
                         theme.text,
                     );
-                    let ref_lbl = self.messages.get("settings-net-refresh");
-                    let rw = (canvas.measure_text(&ref_lbl, Face::Interface, 13) + 36).max(100);
                     let ref_r = Rect(ix + iw - rw, cy - 2, rw, 32);
                     draw_button(
                         canvas,
@@ -2018,11 +2043,12 @@ impl App for SettingsApp {
                             if cy + 36 > card.1 + card.3 - 10 {
                                 break;
                             }
-                            let is_conn = dev.state == "connected";
+                            let is_conn = dev.state.starts_with("connected");
+                            let state = state_label(&dev.state);
                             let info = if dev.connection.is_empty() {
-                                format!("{} ({}) · {}", dev.device, dev.kind, dev.state)
+                                format!("{} ({}) · {state}", dev.device, dev.kind)
                             } else {
-                                format!("{} · {} ({})", dev.device, dev.connection, dev.state)
+                                format!("{} · {} ({state})", dev.device, dev.connection)
                             };
                             canvas.text(
                                 Rect(ix, cy, iw - 140, 32),

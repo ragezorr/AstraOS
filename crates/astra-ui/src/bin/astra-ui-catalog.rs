@@ -1568,6 +1568,7 @@ fn main() -> ExitCode {
     let mut bench = false;
     let mut pointer: Option<(i32, i32)> = None;
     let mut snapshot: Option<PathBuf> = None;
+    let mut password_snapshot = None;
     let mut centers_snapshot: Option<PathBuf> = None;
     let mut stage4_snapshot: Option<PathBuf> = None;
     let mut panel_snapshot: Option<PathBuf> = None;
@@ -1668,6 +1669,21 @@ fn main() -> ExitCode {
                 snapshot = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--password-snapshot" => {
+                let (Some(state), Some(path)) = (args.get(i + 1), args.get(i + 2)) else {
+                    eprintln!("expected --password-snapshot empty|filled|revealed|error|busy PATH");
+                    return ExitCode::FAILURE;
+                };
+                if !matches!(
+                    state.as_str(),
+                    "empty" | "filled" | "revealed" | "error" | "busy"
+                ) {
+                    eprintln!("unknown password dialog state: {state}");
+                    return ExitCode::FAILURE;
+                }
+                password_snapshot = Some((state.as_str(), PathBuf::from(path)));
+                i += 3;
+            }
             "--centers-snapshot" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("missing --centers-snapshot path");
@@ -1718,7 +1734,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
-                    "astra-ui-catalog [--theme light|dark] [--locale en|uk|ru] [--scale 1|2|3|4] [--size WxH] [--dialog] [--mid-anim] [--press-hero] [--bench] [--pointer X,Y] [--snapshot PATH.png] [--stage4-snapshot PATH.png] [--centers-snapshot PATH.png] [--panel-snapshot PATH.png] [--status-icons-snapshot PATH.png] [--dock-snapshot PATH.png] [--launcher-snapshot PATH.png]"
+                    "astra-ui-catalog [--theme light|dark] [--locale en|uk|ru] [--scale 1|2|3|4] [--size WxH] [--dialog] [--mid-anim] [--press-hero] [--bench] [--pointer X,Y] [--snapshot PATH.png] [--stage4-snapshot PATH.png] [--centers-snapshot PATH.png] [--password-snapshot STATE PATH.png] [--panel-snapshot PATH.png] [--status-icons-snapshot PATH.png] [--dock-snapshot PATH.png] [--launcher-snapshot PATH.png]"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1764,6 +1780,77 @@ fn main() -> ExitCode {
             render_status_icons_catalog(scale, mode).and_then(|surface| surface.save_png(&path))
         {
             eprintln!("status icon catalog snapshot failed: {error}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some((state, path)) = password_snapshot {
+        let m = Messages::new(&locale);
+        let theme = Theme::for_mode(mode);
+        let appearance = Appearance {
+            mode,
+            ..Default::default()
+        };
+        let mut input = TextInputState::new(
+            if state == "empty" {
+                ""
+            } else {
+                "Test Wi-Fi 42"
+            },
+            true,
+        );
+        input.revealed = state == "revealed";
+        let busy = state == "busy";
+        let error = (state == "error").then(|| m.get("shell-wifi-retry"));
+        let result = render_offscreen(size.0, size.1, scale, |canvas| {
+            canvas.fill(Rect(0, 0, size.0, size.1), theme.background);
+            astra_ui::widgets::draw_input_dialog(
+                canvas,
+                &mut A11yTree::default(),
+                &DialogSpec {
+                    id: WidgetId(1),
+                    cancel_id: WidgetId(2),
+                    confirm_id: WidgetId(3),
+                    title: &m.get("shell-wifi-join"),
+                    body: "Astra Lab",
+                    cancel_label: &m.get(if busy {
+                        "shell-wifi-hide"
+                    } else {
+                        "shell-wifi-cancel"
+                    }),
+                    confirm_label: &m.get(if busy {
+                        "shell-wifi-connecting"
+                    } else {
+                        "settings-net-connect"
+                    }),
+                    dangerous: false,
+                    open_progress: 1.0,
+                    pointer,
+                    cancel_state: ControlState::default(),
+                    confirm_state: ControlState {
+                        disabled: busy || input.text().is_empty(),
+                        ..Default::default()
+                    },
+                },
+                &input,
+                &TextFieldSpec {
+                    id: WidgetId(4),
+                    label: &m.get("settings-net-password"),
+                    placeholder: &m.get("greeter-placeholder-password"),
+                    error: error.as_deref(),
+                    size: ControlSize::Large,
+                    focused: !busy,
+                    disabled: busy,
+                    reveal_hovered: input.revealed,
+                },
+                theme,
+                appearance,
+            );
+        })
+        .and_then(|surface| surface.save_png(&path));
+        if let Err(err) = result {
+            eprintln!("password dialog snapshot failed: {err}");
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;

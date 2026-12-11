@@ -29,6 +29,7 @@ struct CalloopData {
     quick_settings_child: Option<Child>,
     notification_center_child: Option<Child>,
     notification_banner_child: Option<Child>,
+    pending_banner: Option<std::time::Instant>,
     status_popup_child: Option<(String, Child)>,
     exit_with_client: bool,
 }
@@ -62,6 +63,7 @@ impl CalloopData {
             &mut self.system_menu_child,
             &mut self.quick_settings_child,
             &mut self.notification_center_child,
+            &mut self.notification_banner_child,
         ] {
             if let Some(mut child) = slot.take() {
                 let _ = child.kill();
@@ -248,8 +250,13 @@ impl CalloopData {
         }
         let control = std::mem::take(&mut self.state.open_quick_settings);
         let center = std::mem::take(&mut self.state.open_notification_center);
-        let banner = std::mem::take(&mut self.state.open_notification_banner);
-        if (control || center || banner) && can_open_overlay {
+        if std::mem::take(&mut self.state.open_notification_banner) {
+            self.pending_banner = Some(std::time::Instant::now());
+        }
+        if !can_open_overlay || center || self.notification_center_child.is_some() {
+            self.pending_banner = None;
+        }
+        if (control || center || self.pending_banner.is_some()) && can_open_overlay {
             if control {
                 let already = self.quick_settings_child.is_some();
                 self.close_panel_overlays();
@@ -270,8 +277,12 @@ impl CalloopData {
                         }
                     }
                 }
-            } else if self.notification_banner_child.is_none()
-                && self.active_panel_overlay_name().is_none()
+            } else if self.active_panel_overlay_name().is_none()
+                && self
+                    .pending_banner
+                    .take()
+                    .is_some_and(|at| at.elapsed().as_secs() < 5)
+                && self.notification_banner_child.is_none()
             {
                 match self.state.spawn_shell_mode("--notification-banner") {
                     Ok(child) => self.notification_banner_child = Some(child),
@@ -405,6 +416,7 @@ fn main() -> AppResult {
         quick_settings_child: None,
         notification_center_child: None,
         notification_banner_child: None,
+        pending_banner: None,
         status_popup_child: None,
         exit_with_client: opts.exit_with_client,
     };
