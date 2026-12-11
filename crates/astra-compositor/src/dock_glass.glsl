@@ -25,6 +25,7 @@ uniform float output_scale;
 uniform float intensity;
 uniform float corner_radius;
 uniform float dock_edge;
+uniform float backdrop_tone;
 #if defined(DEBUG_FLAGS)
 uniform float tint;
 #endif
@@ -113,6 +114,14 @@ void main() {
     float luminance = dot(color, vec3(0.2126, 0.7152, 0.0722));
     float saturation = mix(mix(1.3, 1.22, min(2.0 * intensity, 1.0)), 1.08, frosted);
     color = clamp(mix(vec3(luminance), color, saturation), 0.0, 1.0);
+
+    // Temper bright backgrounds behind white text and lift shadows behind
+    // dark text. Keep the hue of the blurred scene and leave other surfaces alone.
+    if (backdrop_tone < 0.0) {
+        color *= 1.0 - 0.68 * smoothstep(0.08, 0.90, luminance);
+    } else if (backdrop_tone > 0.0) {
+        color = mix(color, vec3(1.0), 0.62 * (1.0 - smoothstep(0.10, 0.94, luminance)));
+    }
 
     // Subtle ambient edge depth near the rounded lip.
     float edge_shade = 1.0 - smoothstep(0.0, 6.0 * output_scale, -distance);

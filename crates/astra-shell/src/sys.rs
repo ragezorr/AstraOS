@@ -255,21 +255,9 @@ pub fn probe_clock() -> String {
 }
 
 pub fn probe_date(locale: &str) -> String {
-    Command::new("date")
-        .arg("+%w %d %m")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let text = String::from_utf8_lossy(&o.stdout);
-            let mut parts = text.split_whitespace();
-            let wd: usize = parts.next()?.parse().ok()?;
-            let day: u32 = parts.next()?.parse().ok()?;
-            let mo: usize = parts.next()?.parse().ok()?;
-            Some(astra_i18n::format_date_parts(locale, wd, day, mo))
-        })
-        .unwrap_or_else(|| "AstraOS".to_owned())
+    probe_local_clock(locale, false).1
 }
+
 
 pub fn probe_xkb_short() -> String {
     let raw = query_ctl("get-active-xkb")
@@ -289,8 +277,19 @@ pub fn probe_xkb_short() -> String {
 }
 
 pub fn probe_panel_clock(locale: &str) -> (String, String) {
+    probe_local_clock(locale, true)
+}
+
+pub fn probe_local_clock(locale: &str, compact: bool) -> (String, String) {
     let Ok(output) = Command::new("date").arg("+%H:%M %w %d %m").output() else {
-        return ("--:--".to_owned(), String::new());
+        return (
+            "--:--".to_owned(),
+            if compact {
+                String::new()
+            } else {
+                "AstraOS".to_owned()
+            },
+        );
     };
     let raw = String::from_utf8_lossy(&output.stdout);
     let mut parts = raw.split_whitespace();
@@ -299,9 +298,22 @@ pub fn probe_panel_clock(locale: &str) -> (String, String) {
         let weekday = parts.next()?.parse().ok()?;
         let day = parts.next()?.parse().ok()?;
         let month = parts.next()?.parse().ok()?;
-        Some(astra_i18n::format_panel_date_parts(locale, weekday, day, month))
+        Some(if compact {
+            astra_i18n::format_panel_date_parts(locale, weekday, day, month)
+        } else {
+            astra_i18n::format_date_parts(locale, weekday, day, month)
+        })
     })();
-    (time, date.unwrap_or_default())
+    (
+        time,
+        date.unwrap_or_else(|| {
+            if compact {
+                String::new()
+            } else {
+                "AstraOS".to_owned()
+            }
+        }),
+    )
 }
 
 pub fn probe_network() -> NetworkSummary {

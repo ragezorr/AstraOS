@@ -103,6 +103,7 @@ pub struct Astra {
     pub open_dock: bool,
     pub dock_glass: Option<DockGlassSpec>,
     pub overlay_glass: Option<OverlayGlassSpec>,
+    pub supports_overlay_glass: bool,
     pub open_lock: bool,
     pub pending_spawns: Vec<(String, Vec<String>)>,
     pub greeter_mode: bool,
@@ -206,6 +207,7 @@ impl Astra {
             open_dock: false,
             dock_glass: None,
             overlay_glass: None,
+            supports_overlay_glass: true,
             open_lock: false,
             pending_spawns: Vec::new(),
             greeter_mode,
@@ -781,7 +783,7 @@ impl Drop for Astra {
 fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
-    let mut buf = [0u8; 1024];
+    let mut buf = [0u8; 4096];
     let Ok(n) = stream.read(&mut buf) else {
         return;
     };
@@ -839,6 +841,8 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
                     }
                 }
             }
+        } else if trimmed == "get-overlay-glass" {
+            let _ = writeln!(stream, "{}", state.supports_overlay_glass);
         } else if let Some(value) = trimmed.strip_prefix("overlay-glass ") {
             match crate::dock_glass::parse_overlay_glass_cmd(value) {
                 Some(crate::dock_glass::OverlayGlassCmd::Off(None)) => {

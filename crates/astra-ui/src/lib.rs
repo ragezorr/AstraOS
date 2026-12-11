@@ -37,7 +37,8 @@ pub use wayland::{
 pub use widgets::{
     A11yNode, A11yTree, AlertKind, ButtonSpec, ButtonVariant, CONTROL_CENTER_RADIUS, CcCircleSpec,
     CenterTileSpec, ControlSize, ControlState, DialogLayout, DialogSpec, FocusManager, MenuItem,
-    MenuPlacement, MenuState, ModalLayout, ModalSpec, NotificationCardSpec, PANEL_HEIGHT,
+    MenuPlacement, MenuState, ModalLayout, ModalSpec, NOTIFICATION_ACTION_HEIGHT,
+    NotificationCardSpec, NotificationHeaderSpec, NotificationWidgetsSpec, PANEL_HEIGHT,
     POPOVER_RADIUS, PanelItemSpec, PanelStyle, PathBarItem, PillSliderSpec, PopoverRowSpec,
     PopoverSpec, ProgressSpec, Role, SSD_TITLEBAR_HEIGHT, ScrollState, SearchFieldSpec,
     SegmentedSpec, SelectSpec, SheetSpec, SidebarGroup, SidebarItem, SidebarLayout, SidebarSpec,
@@ -46,15 +47,17 @@ pub use widgets::{
     WindowControlsLayout, WindowControlsSpec, draw_alert, draw_button, draw_cc_card,
     draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface, draw_center_tile, draw_checkbox,
     draw_compact_steps, draw_dialog, draw_lock_clock, draw_menu, draw_modal,
-    draw_named_icon_button, draw_notification_card, draw_panel_item, draw_path_bar,
-    draw_pill_slider, draw_popover, draw_popover_divider, draw_popover_row, draw_popover_section,
-    draw_popover_switch, draw_progress, draw_radio, draw_scroll_edge, draw_scrollbar,
-    draw_search_field, draw_segmented_control, draw_select, draw_settings_card,
+    draw_named_icon_button, draw_notification_card, draw_notification_header,
+    draw_notification_stack, draw_notification_surface, draw_notification_widgets, draw_panel_item,
+    draw_path_bar, draw_pill_slider, draw_popover, draw_popover_divider, draw_popover_row,
+    draw_popover_section, draw_popover_switch, draw_progress, draw_radio, draw_scroll_edge,
+    draw_scrollbar, draw_search_field, draw_segmented_control, draw_select, draw_settings_card,
     draw_settings_divider, draw_sheet, draw_sidebar, draw_slider, draw_ssd_titlebar,
     draw_step_sidebar, draw_switch, draw_switch_row, draw_tab_bar, draw_text_field,
     draw_toolbar_group, draw_toolbar_title, draw_tooltip, draw_window_controls, menu_bounds,
-    notification_dismiss_bounds, panel_item_width, panel_item_width_ex, pill_slider_track,
-    pill_slider_value_from_x, slider_key_step, slider_value_from_x, ssd_controls_layout,
+    notification_action_bounds, notification_clear_bounds, notification_dismiss_bounds,
+    panel_item_width, panel_item_width_ex, pill_slider_track, pill_slider_value_from_x,
+    slider_key_step, slider_value_from_x, ssd_controls_layout,
 };
 
 type Error = Box<dyn std::error::Error>;

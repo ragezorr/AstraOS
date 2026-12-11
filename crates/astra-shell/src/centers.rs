@@ -1,8 +1,11 @@
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    fmt::Write,
+};
 
 use astra_ui::{
     Anchor, Appearance, ControlState, FocusManager, KeyboardInteractivity, Keysym, Layer,
-    LayerOptions, Modifiers, PANEL_HEIGHT, Rect, WidgetId,
+    LayerOptions, Modifiers, PANEL_HEIGHT, Rect, ThemeMode, WidgetId,
 };
 
 use crate::sys::send_ctl;
@@ -42,13 +45,19 @@ pub fn popover_bounds(
 
 /// Leaves the top menu bar interactive so clicking any topbar icon toggles or switches in 1 click.
 pub fn overlay_input_region((width, height): (i32, i32)) -> Option<Rect> {
-    Some(Rect(0, PANEL_HEIGHT, width.max(0), (height - PANEL_HEIGHT).max(0)))
+    Some(Rect(
+        0,
+        PANEL_HEIGHT,
+        width.max(0),
+        (height - PANEL_HEIGHT).max(0),
+    ))
 }
 
 pub struct OverlayGlass {
     namespace: &'static str,
     enabled: bool,
-    bounds: Cell<Option<(Rect, i32)>>,
+    masks: RefCell<Vec<(Rect, i32)>>,
+    tone: Cell<Option<ThemeMode>>,
 }
 
 impl OverlayGlass {
@@ -56,42 +65,58 @@ impl OverlayGlass {
         Self {
             namespace,
             enabled,
-            bounds: Cell::new(None),
+            masks: RefCell::default(),
+            tone: Cell::default(),
         }
     }
 
     pub fn sync_radius(&self, rect: Rect, radius: i32, appearance: Appearance) {
-        if !self.enabled {
+        self.sync(&[(rect, radius)], None, appearance);
+    }
+
+    pub fn sync_group(&self, masks: &[(Rect, i32)], appearance: Appearance) {
+        self.sync(masks, Some(appearance.mode), appearance);
+    }
+
+    fn sync(&self, masks: &[(Rect, i32)], tone: Option<ThemeMode>, appearance: Appearance) {
+        if !self.enabled || appearance.reduced_transparency || masks.is_empty() {
+            self.clear();
             return;
         }
-        let next = (!appearance.reduced_transparency).then_some((rect, radius));
-        if self.bounds.replace(next) != next {
-            let namespace = self.namespace;
-            if let Some((Rect(x, y, w, h), r)) = next {
-                send_ctl(&format!("overlay-glass {namespace} {x} {y} {w} {h} {r} 100"));
-            } else {
-                send_ctl(&format!("overlay-glass off {namespace}"));
-            }
+        if self.tone.get() == tone && self.masks.borrow().as_slice() == masks {
+            return;
+        }
+        let mut command = format!("overlay-glass {}", self.namespace);
+        match tone {
+            Some(ThemeMode::Light) => command.push_str(" light"),
+            Some(ThemeMode::Dark) => command.push_str(" dark"),
+            None => {}
+        }
+        for (Rect(x, y, w, h), radius) in masks {
+            let _ = write!(command, " {x} {y} {w} {h} {radius}");
+        }
+        if tone.is_none() {
+            command.push_str(" 100");
+        }
+        if send_ctl(&command) {
+            self.tone.set(tone);
+            let mut previous = self.masks.borrow_mut();
+            previous.clear();
+            previous.extend_from_slice(masks);
         }
     }
 
     pub fn clear(&self) {
-        if !self.enabled {
-            return;
-        }
-        if self.bounds.replace(None).is_some() {
-            let namespace = self.namespace;
-            send_ctl(&format!("overlay-glass off {namespace}"));
+        if !self.masks.borrow().is_empty() {
+            self.masks.borrow_mut().clear();
+            send_ctl(&format!("overlay-glass off {}", self.namespace));
         }
     }
 }
 
 impl Drop for OverlayGlass {
     fn drop(&mut self) {
-        if self.bounds.get().is_some() {
-            let namespace = self.namespace;
-            send_ctl(&format!("overlay-glass off {namespace}"));
-        }
+        self.clear();
     }
 }
 

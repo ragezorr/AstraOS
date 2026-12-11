@@ -5191,6 +5191,249 @@ pub fn draw_cc_card(
     );
 }
 
+/// The compositor has already diffused the underlying windows. The client
+/// owns the tint, rim and shadow, including the opaque accessibility variant.
+pub fn draw_notification_surface(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    theme: Theme,
+    appearance: Appearance,
+) {
+    let dark = theme.is_dark();
+    let alpha = appearance
+        .effective_glass_alpha(if dark { 178 } else { 190 })
+        .max(156);
+    canvas.glass_surface(
+        rect,
+        GlassStyle {
+            radius: POPOVER_RADIUS.min(rect.3 / 2),
+            tint: if dark {
+                Color(35, 37, 43)
+            } else {
+                Color(248, 249, 252)
+            },
+            alpha,
+            blur: 0,
+            elevated: true,
+            reduced_transparency: appearance.reduced_transparency,
+            refraction: false,
+            pointer: None,
+            shadow: ShadowLevel::Medium,
+            sheen_intensity: 80,
+        },
+        theme,
+    );
+}
+
+pub fn notification_clear_bounds(rect: Rect) -> Rect {
+    Rect(rect.0 + rect.2 - 126, rect.1, 126, rect.3)
+}
+
+pub struct NotificationHeaderSpec<'a> {
+    pub title: &'a str,
+    pub clear: Option<(WidgetId, &'a str, ControlState)>,
+}
+
+pub fn draw_notification_header(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    rect: Rect,
+    spec: &NotificationHeaderSpec<'_>,
+    theme: Theme,
+    appearance: Appearance,
+) -> Option<(Rect, i32)> {
+    let right = if spec.clear.is_some() { 136 } else { 0 };
+    let label = (!spec.title.is_empty()).then(|| {
+        let width = (canvas.measure_text(spec.title, Face::Interface, Metrics::FONT_BODY) + 26)
+            .min(rect.2 - right);
+        let backdrop = Rect(rect.0, rect.1 + 3, width, rect.3 - 6);
+        let radius = 10;
+        canvas.rounded_aa(
+            backdrop,
+            radius,
+            theme.panel,
+            if appearance.reduced_transparency {
+                255
+            } else {
+                160
+            },
+        );
+        canvas.alpha_rounded(
+            Rect(rect.0 + 7, rect.1 + 10, 3, rect.3 - 20),
+            2,
+            if theme.is_dark() {
+                Color(124, 194, 255)
+            } else {
+                Color(26, 107, 181)
+            },
+            255,
+        );
+        canvas.label(
+            Rect(rect.0 + 16, rect.1, (width - 21).max(0), rect.3),
+            spec.title,
+            Metrics::FONT_BODY,
+            theme.text,
+        );
+        (backdrop, radius)
+    });
+    if let Some((id, label, state)) = spec.clear {
+        let button = notification_clear_bounds(rect);
+        let pill = button.inset(0, 2);
+        let amount = if state.disabled {
+            8
+        } else if state.pressed {
+            52
+        } else if state.hovered {
+            37
+        } else {
+            20
+        };
+        canvas.shadow_level(pill, pill.3 / 2, ShadowLevel::Subtle, 1.0, theme);
+        canvas.rounded_aa(pill, pill.3 / 2, theme.border, 255);
+        canvas.rounded_aa(
+            pill.inset(1, 1),
+            pill.3 / 2 - 1,
+            theme.panel.mix(theme.text, amount),
+            255,
+        );
+        canvas.text_centered(
+            pill.inset(8, 0),
+            label,
+            Face::Interface,
+            Metrics::FONT_SECONDARY,
+            if state.disabled {
+                theme.secondary
+            } else {
+                theme.text
+            },
+        );
+        if state.focused && !state.disabled {
+            draw_focus_ring(canvas, pill, pill.3 / 2, theme);
+        }
+        a11y.push(A11yNode {
+            id,
+            role: Role::Button,
+            name: label.to_owned(),
+            bounds: button,
+            focused: state.focused,
+            disabled: state.disabled,
+            checked: None,
+            invalid: false,
+        });
+    }
+    label
+}
+
+/// Visible edge of a collapsed group, separated from the card above it.
+pub fn draw_notification_stack(canvas: &mut Canvas<'_>, card: Rect, theme: Theme) {
+    let lip = Rect(card.0 + 9, card.1 + card.3 - 9, card.2 - 18, 17);
+    canvas.with_clip(Rect(card.0, card.1 + card.3, card.2, 8), |canvas| {
+        canvas.rounded_aa(lip, 8, theme.border, 255);
+        canvas.rounded_aa(lip.inset(1, 1), 7, theme.panel, 255);
+    });
+}
+
+pub struct NotificationWidgetsSpec<'a> {
+    pub time: &'a str,
+    pub date: &'a str,
+    pub time_label: &'a str,
+    pub date_label: &'a str,
+}
+
+pub fn draw_notification_widgets(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    spec: &NotificationWidgetsSpec<'_>,
+    theme: Theme,
+    appearance: Appearance,
+) {
+    let gap = 10;
+    let clock_w = (rect.2 - gap) * 5 / 11;
+    let clock = Rect(rect.0, rect.1, clock_w, rect.3);
+    let calendar = Rect(
+        rect.0 + clock_w + gap,
+        rect.1,
+        rect.2 - clock_w - gap,
+        rect.3,
+    );
+    let dark = theme.is_dark();
+    canvas.glass_surface(
+        clock,
+        GlassStyle {
+            radius: POPOVER_RADIUS,
+            tint: if dark {
+                Color(29, 58, 93)
+            } else {
+                Color(30, 84, 148)
+            },
+            alpha: 255,
+            blur: 0,
+            elevated: false,
+            reduced_transparency: appearance.reduced_transparency,
+            refraction: false,
+            pointer: None,
+            shadow: ShadowLevel::Medium,
+            sheen_intensity: 80,
+        },
+        Theme::dark(),
+    );
+    draw_notification_surface(
+        canvas,
+        calendar,
+        theme,
+        Appearance {
+            reduced_transparency: true,
+            ..appearance
+        },
+    );
+    let label = |r: Rect| Rect(r.0 + 14, r.1 + 10, (r.2 - 28).max(0), 18);
+    canvas.label(
+        label(clock),
+        spec.time_label,
+        Metrics::FONT_CAPTION,
+        Color(224, 240, 255),
+    );
+    canvas.label(
+        label(calendar),
+        spec.date_label,
+        Metrics::FONT_CAPTION,
+        theme.secondary,
+    );
+    canvas.label(
+        Rect(clock.0 + 14, clock.1 + 29, clock.2 - 28, 48),
+        spec.time,
+        32,
+        Color(250, 252, 255),
+    );
+    let (weekday, date) = spec.date.split_once(", ").unwrap_or(("", spec.date));
+    canvas.label(
+        Rect(calendar.0 + 14, calendar.1 + 29, calendar.2 - 28, 28),
+        date,
+        22,
+        theme.text,
+    );
+    canvas.label(
+        Rect(calendar.0 + 14, calendar.1 + 57, calendar.2 - 28, 19),
+        weekday,
+        Metrics::FONT_SECONDARY,
+        theme.text,
+    );
+}
+
+pub const NOTIFICATION_ACTION_HEIGHT: i32 = 36;
+
+/// Button row inside an expanded card. Keep the click targets below the
+/// default action and inside the curved corners of the shared surface.
+pub fn notification_action_bounds(rect: Rect, count: i32, index: i32) -> Rect {
+    let width = (rect.2 - 24 - (count - 1) * 8).max(0) / count.max(1);
+    Rect(
+        rect.0 + 12 + index * (width + 8),
+        rect.1 + rect.3 - NOTIFICATION_ACTION_HEIGHT,
+        width,
+        28,
+    )
+}
+
 pub struct NotificationCardSpec<'a> {
     pub id: WidgetId,
     pub app: &'a str,
@@ -5199,7 +5442,11 @@ pub struct NotificationCardSpec<'a> {
     pub timestamp: Option<&'a str>,
     pub icon: Option<UiIcon>,
     pub floating: bool,
+    pub expanded: bool,
     pub dismiss_label: &'a str,
+    pub dismiss_visible: bool,
+    pub colorful_icon: bool,
+    pub trailing_width: i32,
     pub dismiss_state: ControlState,
 }
 
@@ -5217,31 +5464,16 @@ pub fn draw_notification_card(
 ) {
     let dark = theme.is_dark();
     if spec.floating {
-        canvas.glass_surface(
-            rect,
-            GlassStyle {
-                radius: POPOVER_RADIUS,
-                tint: if dark {
-                    Color(32, 34, 40)
-                } else {
-                    Color(248, 249, 252)
-                },
-                alpha: if dark { 214 } else { 232 },
-                blur: 14,
-                elevated: true,
-                reduced_transparency: appearance.reduced_transparency,
-                refraction: true,
-                pointer: None,
-                shadow: ShadowLevel::Overlay,
-                sheen_intensity: 80,
-            }
-            .with_appearance(appearance),
-            theme,
-        );
+        draw_notification_surface(canvas, rect, theme, appearance);
     } else {
         draw_settings_card(canvas, rect, theme, appearance);
     }
 
+    let mut rect = rect;
+    if spec.expanded {
+        rect.3 -= NOTIFICATION_ACTION_HEIGHT;
+    }
+    let secondary = theme.secondary.mix(theme.text, 58);
     let mut x = rect.0 + 12;
     let y = rect.1 + 10;
     if let Some(icon) = spec.icon {
@@ -5251,20 +5483,45 @@ pub fn draw_notification_card(
         } else {
             (Color(0, 0, 0), 16)
         };
-        canvas.rounded_aa(badge, 9, bg, alpha);
-        canvas.icon(badge, icon, theme.text);
+        if spec.colorful_icon {
+            match icon {
+                UiIcon::Folder | UiIcon::Terminal | UiIcon::Settings => {
+                    canvas.app_icon(badge, icon, theme)
+                }
+                _ => {
+                    let tint = if dark {
+                        Color(26, 67, 102)
+                    } else {
+                        Color(221, 237, 253)
+                    };
+                    canvas.rounded_aa(badge, 10, tint, 255);
+                    canvas.icon(
+                        badge,
+                        icon,
+                        if dark {
+                            Color(217, 240, 255)
+                        } else {
+                            Color(28, 87, 153)
+                        },
+                    );
+                }
+            }
+        } else {
+            canvas.rounded_aa(badge, 9, bg, alpha);
+            canvas.icon(badge, icon, theme.text);
+        }
         x += 44;
     }
 
     let dismiss = notification_dismiss_bounds(rect);
-    let mut right_edge = dismiss.0 - 6;
+    let mut right_edge = dismiss.0 - 6 - spec.trailing_width;
     if let Some(ts) = spec.timestamp {
         let tw = canvas.measure_text(ts, Face::Interface, Metrics::FONT_CAPTION);
         canvas.label(
             Rect(right_edge - tw, y, tw, 16),
             ts,
             Metrics::FONT_CAPTION,
-            theme.secondary,
+            secondary,
         );
         right_edge -= tw + 8;
     }
@@ -5274,7 +5531,7 @@ pub fn draw_notification_card(
         Rect(x, y, title_width, 16),
         spec.app,
         Metrics::FONT_CAPTION,
-        theme.secondary,
+        secondary,
     );
     canvas.label(
         Rect(x, y + 17, (dismiss.0 - x - 6).max(0), 19),
@@ -5282,16 +5539,17 @@ pub fn draw_notification_card(
         Metrics::FONT_BODY,
         theme.text,
     );
-    let body = Rect(x, y + 37, (rect.0 + rect.2 - x - 12).max(0), (rect.3 - 48).max(0));
-    canvas.wrapped_text(
-        body,
-        spec.body,
-        Metrics::FONT_SECONDARY,
-        17,
-        theme.secondary,
+    let body = Rect(
+        x,
+        y + 37,
+        (rect.0 + rect.2 - x - 12).max(0),
+        (rect.3 - 48).max(0),
     );
+    canvas.wrapped_text(body, spec.body, Metrics::FONT_SECONDARY, 17, secondary);
 
-    // Compact circular dismiss button.
+    if !spec.dismiss_visible && !spec.dismiss_state.focused {
+        return;
+    }
     let d_state = spec.dismiss_state;
     let d_bg = if dark {
         Color(255, 255, 255)

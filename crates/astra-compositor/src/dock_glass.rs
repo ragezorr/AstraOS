@@ -45,8 +45,8 @@ pub(crate) struct DockGlassSpec {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct OverlayGlassSpec {
     pub(crate) namespace: String,
-    pub(crate) rect: Rectangle<i32, Logical>,
-    pub(crate) corner_radius: u16,
+    masks: Vec<(Rectangle<i32, Logical>, u16)>,
+    tone: i8,
     pub(crate) intensity: u8,
 }
 
@@ -57,7 +57,8 @@ pub(crate) enum OverlayGlassCmd {
 }
 
 /// Parses the payload after `overlay-glass `.
-/// Supports `off`, `off <namespace>`, or `<namespace> x y w h r intensity`.
+/// A single surface uses `namespace x y w h r intensity`. A group uses
+/// `namespace light|dark x y w h r ...` with a fully frosted backdrop.
 pub(crate) fn parse_overlay_glass_cmd(value: &str) -> Option<OverlayGlassCmd> {
     if value == "off" {
         return Some(OverlayGlassCmd::Off(None));
@@ -69,21 +70,56 @@ pub(crate) fn parse_overlay_glass_cmd(value: &str) -> Option<OverlayGlassCmd> {
         }
         return None;
     }
-    let mut parts = value.split_whitespace();
+    let mut parts = value.split_whitespace().peekable();
     let namespace = parts.next()?;
-    let x = parts.next()?.parse::<i32>().ok()?;
-    let y = parts.next()?.parse::<i32>().ok()?;
-    let w = parts.next()?.parse::<i32>().ok()?;
-    let h = parts.next()?.parse::<i32>().ok()?;
-    let corner_radius = parts.next()?.parse::<u16>().ok()?;
-    let intensity = parts.next()?.parse::<u8>().ok().filter(|v| *v <= 100)?;
-    if parts.next().is_some() || w < 24 || h < 24 {
+    let tone = match *parts.peek()? {
+        "dark" => -1,
+        "light" => 1,
+        _ => 0,
+    };
+    if tone != 0 {
+        parts.next();
+    }
+    // Bound the work for malformed requests on the private control socket.
+    const MAX_MASKS: usize = 68;
+    let mut masks = Vec::new();
+    loop {
+        let x = parts.next()?.parse::<i32>().ok()?;
+        let y = parts.next()?.parse::<i32>().ok()?;
+        let w = parts.next()?.parse::<i32>().ok()?;
+        let h = parts.next()?.parse::<i32>().ok()?;
+        let radius = parts.next()?.parse::<u16>().ok()?;
+        if w < 24
+            || h < 24
+            || masks.len() >= MAX_MASKS
+            || x < 0
+            || y < 0
+            || x.checked_add(w)? > 32768
+            || y.checked_add(h)? > 32768
+        {
+            return None;
+        }
+        let rect = Rectangle::new((x, y).into(), (w, h).into());
+        if masks.iter().any(|&(other, _)| rect.overlaps(other)) {
+            return None;
+        }
+        masks.push((rect, radius));
+        if tone == 0 || parts.peek().is_none() {
+            break;
+        }
+    }
+    let intensity = if tone == 0 {
+        parts.next()?.parse::<u8>().ok().filter(|v| *v <= 100)?
+    } else {
+        100
+    };
+    if parts.next().is_some() {
         return None;
     }
     Some(OverlayGlassCmd::Set(OverlayGlassSpec {
         namespace: namespace.to_owned(),
-        rect: Rectangle::new((x, y).into(), (w, h).into()),
-        corner_radius,
+        masks,
+        tone,
         intensity,
     }))
 }
@@ -102,8 +138,10 @@ pub(crate) trait DockGlassRenderer: ImportAll + ImportMem + Sized {
         Self::TextureId: 'static;
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct GlassRegion {
+    masks: Vec<(Rectangle<i32, Physical>, u16)>,
+    tone: i8,
     body: Rectangle<i32, Physical>,
     logical_size: Size<i32, Logical>,
     capture: Rectangle<i32, Physical>,
@@ -162,7 +200,7 @@ pub(crate) fn insert_overlay_backdrop<R: DockGlassRenderer>(
     let behind = index + 1;
     let dock_spec = DockGlassSpec {
         intensity: spec.intensity,
-        corner_radius: spec.corner_radius,
+        corner_radius: 0,
         edge: 0,
     };
     if let Some(element) = renderer.dock_backdrop(glass, region, &elements[behind..], dock_spec) {
@@ -171,18 +209,23 @@ pub(crate) fn insert_overlay_backdrop<R: DockGlassRenderer>(
 }
 
 fn overlay_region(output: &Output, spec: &OverlayGlassSpec) -> Option<(Id, GlassRegion)> {
-    if spec.rect.size.w < 24 || spec.rect.size.h < 24 {
-        return None;
-    }
     let map = layer_map_for_output(output);
     let layer = map
         .layers()
         .find(|l| l.namespace() == spec.namespace.as_str())?;
     let geometry = map.layer_geometry(layer)?;
-    let mut rect = spec.rect;
-    rect.loc += geometry.loc;
     let scale = output.current_scale().fractional_scale();
-    let body = rect.to_physical_precise_round(scale);
+    let mut masks = Vec::with_capacity(spec.masks.len());
+    let mut rect = spec.masks.first()?.0;
+    for &(mut mask, radius) in &spec.masks {
+        if !Rectangle::from_size(geometry.size).contains_rect(mask) {
+            return None;
+        }
+        rect = rect.merge(mask);
+        mask.loc += geometry.loc;
+        masks.push((mask.to_physical_precise_round(scale), radius));
+    }
+    let body = masks.iter().map(|(r, _)| *r).reduce(Rectangle::merge)?;
     let screen = Rectangle::from_size(
         output
             .current_transform()
@@ -197,6 +240,8 @@ fn overlay_region(output: &Output, spec: &OverlayGlassSpec) -> Option<(Id, Glass
     Some((
         Id::from_wayland_resource(layer.wl_surface()),
         GlassRegion {
+            masks,
+            tone: spec.tone,
             body,
             logical_size: rect.size,
             capture,
@@ -250,6 +295,8 @@ fn dock_region(output: &Output) -> Option<(Id, GlassRegion)> {
     Some((
         Id::from_wayland_resource(dock.wl_surface()),
         GlassRegion {
+            masks: Vec::new(),
+            tone: 0,
             body,
             logical_size: rect.size,
             capture,
@@ -352,6 +399,7 @@ impl GlassCache {
                     UniformName::new("intensity", UniformType::_1f),
                     UniformName::new("corner_radius", UniformType::_1f),
                     UniformName::new("dock_edge", UniformType::_1f),
+                    UniformName::new("backdrop_tone", UniformType::_1f),
                 ],
             )?),
         };
@@ -364,7 +412,7 @@ impl GlassCache {
                     .to_logical(1)
                     .to_buffer(1, Transform::Normal);
                 other.insert(Patch {
-                    region,
+                    region: region.clone(),
                     source: renderer.create_buffer(Fourcc::Argb8888, capture_buf_size)?,
                     blur_h: renderer.create_buffer(Fourcc::Argb8888, capture_buf_size)?,
                     filtered: renderer.create_buffer(
@@ -442,44 +490,52 @@ impl GlassCache {
                 )?;
                 let _ = frame.finish()?;
             }
-            let origin = region.body.loc - region.capture.loc;
-            let destination = Rectangle::from_size(region.body.size);
-            let source = Rectangle::new(origin, region.body.size)
-                .to_f64()
-                .to_logical(1.0)
-                .to_buffer(
-                    1.0,
-                    Transform::Normal,
-                    &region.capture.size.to_f64().to_logical(1.0),
-                );
             let mut target = renderer.bind(&mut patch.filtered)?;
             let mut frame = renderer.render(&mut target, region.body.size, Transform::Normal)?;
-            frame.clear([0.0; 4].into(), &[destination])?;
-            frame.render_texture_from_to(
-                &patch.blur_h,
-                source,
-                destination,
-                &[destination],
-                &[],
-                Transform::Normal,
-                1.0,
-                Some(shader),
-                &[
-                    Uniform::new(
-                        "capture_size",
-                        (region.capture.size.w as f32, region.capture.size.h as f32),
-                    ),
-                    Uniform::new("body_origin", (origin.x as f32, origin.y as f32)),
-                    Uniform::new(
-                        "body_size",
-                        (region.body.size.w as f32, region.body.size.h as f32),
-                    ),
-                    Uniform::new("output_scale", region.scale as f32),
-                    Uniform::new("intensity", f32::from(spec.intensity) / 100.0),
-                    Uniform::new("corner_radius", f32::from(spec.corner_radius)),
-                    Uniform::new("dock_edge", f32::from(spec.edge)),
-                ],
-            )?;
+            frame.clear([0.0; 4].into(), &[Rectangle::from_size(region.body.size)])?;
+            // Share one horizontal pass and one cached texture. Draw the vertical
+            // pass only inside the masks, leaving the cleared gaps transparent.
+            let dock = [(region.body, spec.corner_radius)];
+            let masks = if region.masks.is_empty() {
+                &dock[..]
+            } else {
+                &region.masks
+            };
+            for &(body, radius) in masks {
+                let origin = body.loc - region.capture.loc;
+                let destination = Rectangle::new(body.loc - region.body.loc, body.size);
+                let source = Rectangle::new(origin, body.size)
+                    .to_f64()
+                    .to_logical(1.0)
+                    .to_buffer(
+                        1.0,
+                        Transform::Normal,
+                        &region.capture.size.to_f64().to_logical(1.0),
+                    );
+                frame.render_texture_from_to(
+                    &patch.blur_h,
+                    source,
+                    destination,
+                    &[Rectangle::from_size(body.size)],
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                    Some(shader),
+                    &[
+                        Uniform::new(
+                            "capture_size",
+                            (region.capture.size.w as f32, region.capture.size.h as f32),
+                        ),
+                        Uniform::new("body_origin", (origin.x as f32, origin.y as f32)),
+                        Uniform::new("body_size", (body.size.w as f32, body.size.h as f32)),
+                        Uniform::new("output_scale", region.scale as f32),
+                        Uniform::new("intensity", f32::from(spec.intensity) / 100.0),
+                        Uniform::new("corner_radius", f32::from(radius)),
+                        Uniform::new("dock_edge", f32::from(spec.edge)),
+                        Uniform::new("backdrop_tone", f32::from(region.tone)),
+                    ],
+                )?;
+            }
             let _ = frame.finish()?;
             drop(target);
             patch.ready = Some(TextureBuffer::from_texture(
@@ -507,7 +563,10 @@ mod tests {
 
     #[test]
     fn parses_overlay_glass_commands_and_rejects_invalid_inputs() {
-        assert_eq!(parse_overlay_glass_cmd("off"), Some(OverlayGlassCmd::Off(None)));
+        assert_eq!(
+            parse_overlay_glass_cmd("off"),
+            Some(OverlayGlassCmd::Off(None))
+        );
         assert_eq!(
             parse_overlay_glass_cmd("off astra-system-menu"),
             Some(OverlayGlassCmd::Off(Some("astra-system-menu".into())))
@@ -518,8 +577,8 @@ mod tests {
             parse_overlay_glass_cmd("astra-system-menu 8 35 199 258 14 100"),
             Some(OverlayGlassCmd::Set(OverlayGlassSpec {
                 namespace: "astra-system-menu".into(),
-                rect: Rectangle::new((8, 35).into(), (199, 258).into()),
-                corner_radius: 14,
+                masks: vec![(Rectangle::new((8, 35).into(), (199, 258).into()), 14)],
+                tone: 0,
                 intensity: 100,
             }))
         );
@@ -532,6 +591,30 @@ mod tests {
             None
         );
         assert_eq!(parse_overlay_glass_cmd("astra-system-menu 8 35"), None);
+    }
+
+    #[test]
+    fn grouped_backdrop_preserves_gaps_and_rejects_partial_or_overlapping_masks() {
+        let Some(OverlayGlassCmd::Set(spec)) =
+            parse_overlay_glass_cmd("center dark 12 40 356 36 18 12 84 356 88 18")
+        else {
+            panic!("group rejected");
+        };
+        assert_eq!(spec.tone, -1);
+        assert_eq!(spec.intensity, 100);
+        assert_eq!(spec.masks.len(), 2);
+        assert_eq!(
+            spec.masks[1].0.loc.y - spec.masks[0].0.size.h - spec.masks[0].0.loc.y,
+            8
+        );
+        for invalid in [
+            "center light 12 40 356 36 18 12 84",
+            "center dark 12 40 356 36 18 12 68 356 88 18",
+            "center light 2147483647 0 356 88 18",
+            "center dark",
+        ] {
+            assert_eq!(parse_overlay_glass_cmd(invalid), None);
+        }
     }
 
     #[test]

@@ -3098,7 +3098,10 @@ fn render_centers_catalog(
     locale: &str,
 ) -> Result<OffscreenSurface, Box<dyn std::error::Error>> {
     use astra_ui::{
-        CenterTileSpec, NotificationCardSpec, draw_center_tile, draw_notification_card,
+        CenterTileSpec, NOTIFICATION_ACTION_HEIGHT, NotificationCardSpec, NotificationHeaderSpec,
+        NotificationWidgetsSpec, draw_center_tile, draw_notification_card,
+        draw_notification_header, draw_notification_stack, draw_notification_widgets,
+        notification_action_bounds,
     };
 
     let theme = Theme::for_mode(mode);
@@ -3112,8 +3115,10 @@ fn render_centers_catalog(
     let off = messages.get("shell-control-off");
     let unavailable = messages.get("shell-control-unavailable");
     let dismiss = messages.get("shell-notification-dismiss");
-    let summary = messages.get("shell-notification-center");
-    let body = messages.get("catalog-dialog-body");
+    let title = messages.get("shell-notification-history");
+    let clear = messages.get("shell-notification-clear");
+    let summary = messages.get("shell-wifi-lost");
+    let body = messages.get("shell-wifi-retry");
 
     render_offscreen(size.0, size.1, scale, |canvas| {
         canvas.fill(Rect(0, 0, size.0, size.1), theme.background);
@@ -3141,7 +3146,7 @@ fn render_centers_catalog(
         .into_iter()
         .enumerate()
         {
-            let y = 16 + i as i32 * 121;
+            let y = 16 + i as i32 * 146;
             let checked = i % 2 != 0;
             draw_center_tile(
                 canvas,
@@ -3164,20 +3169,100 @@ fn render_centers_catalog(
                 theme,
                 appearance,
             );
+            let width = (size.0 - 236).min(356);
+            let _ = draw_notification_header(
+                canvas,
+                &mut a11y,
+                Rect(220, y, width, 36),
+                &NotificationHeaderSpec {
+                    title: &title,
+                    clear: Some((WidgetId(20 + i as u64), &clear, state)),
+                },
+                theme,
+                appearance,
+            );
             draw_notification_card(
                 canvas,
                 &mut a11y,
-                Rect(220, y, (size.0 - 236).min(384), 104),
+                Rect(220, y + 44, width, 88),
                 &NotificationCardSpec {
                     id: WidgetId(i as u64 + 6),
-                    app: "AstraOS",
+                    app: "Wi-Fi",
                     summary: &summary,
                     body: &body,
                     timestamp: Some("10:18"),
-                    icon: Some(UiIcon::Settings),
+                    icon: Some(UiIcon::Wifi),
                     floating: true,
+                    expanded: false,
                     dismiss_label: &dismiss,
+                    dismiss_visible: true,
+                    colorful_icon: true,
+                    trailing_width: 0,
                     dismiss_state: state,
+                },
+                theme,
+                appearance,
+            );
+        }
+        if size.0 >= 1000 && size.1 >= 672 {
+            let card = Rect(620, 512, 356, 88 + NOTIFICATION_ACTION_HEIGHT);
+            draw_notification_stack(canvas, card, theme);
+            draw_notification_card(
+                canvas,
+                &mut a11y,
+                card,
+                &NotificationCardSpec {
+                    id: WidgetId(31),
+                    app: "Wi-Fi",
+                    summary: &summary,
+                    body: &body,
+                    timestamp: Some("10:18"),
+                    icon: Some(UiIcon::Wifi),
+                    floating: true,
+                    expanded: true,
+                    dismiss_label: &dismiss,
+                    dismiss_visible: true,
+                    colorful_icon: true,
+                    trailing_width: 0,
+                    dismiss_state: ControlState::default(),
+                },
+                theme,
+                appearance,
+            );
+            for (index, label) in ["shell-wifi-settings", "shell-wifi-hide"]
+                .iter()
+                .enumerate()
+            {
+                draw_button(
+                    canvas,
+                    &mut a11y,
+                    notification_action_bounds(card, 2, index as i32),
+                    &ButtonSpec {
+                        id: WidgetId(32 + index as u64),
+                        label: &messages.get(label),
+                        variant: ButtonVariant::Secondary,
+                        size: ControlSize::Compact,
+                        icon: None,
+                        state: ControlState {
+                            focused: index == 0,
+                            ..ControlState::default()
+                        },
+                        spinner_tick: 0,
+                    },
+                    theme,
+                    appearance,
+                );
+            }
+        }
+        if size.0 >= 1000 && size.1 >= 750 {
+            draw_notification_widgets(
+                canvas,
+                Rect(620, 660, 356, 92),
+                &NotificationWidgetsSpec {
+                    time: "10:18",
+                    date: &astra_i18n::format_date_parts(locale, 2, 8, 12),
+                    time_label: &messages.get("shell-notification-local-time"),
+                    date_label: &messages.get("shell-notification-today"),
                 },
                 theme,
                 appearance,

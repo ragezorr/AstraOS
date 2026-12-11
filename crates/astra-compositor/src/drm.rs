@@ -205,6 +205,7 @@ where
     let mut active = true;
     let mut pending = false;
     let mut announced = false;
+    data.state.supports_overlay_glass = !software;
     data.launch_initial_client();
     data.update_clients()?;
 
