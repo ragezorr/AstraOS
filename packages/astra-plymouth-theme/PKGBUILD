@@ -1,6 +1,6 @@
 # Maintainer: AstraOS
 pkgname=astra-plymouth-theme
-pkgver=0.6.0
+pkgver=0.6.3
 pkgrel=1
 pkgdesc='AstraOS Plymouth boot splash and matching minimal GRUB theme'
 arch=('any')

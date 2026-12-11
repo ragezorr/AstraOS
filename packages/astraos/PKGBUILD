@@ -11,7 +11,7 @@ pkgname=(
     astra-installer
     astra-desktop
 )
-pkgver=0.6.1
+pkgver=0.6.3
 pkgrel=1
 pkgdesc='AstraOS Rust desktop environment and system components'
 arch=('x86_64')
