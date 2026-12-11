@@ -4,13 +4,16 @@ use smithay::{
         KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
     },
     input::{
-        keyboard::{FilterResult, Keycode, keysyms},
+        keyboard::{FilterResult, Keycode, LedState, keysyms},
         pointer::{
             AxisFrame, ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
             RelativeMotionEvent,
         },
     },
-    reexports::wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    reexports::{
+        input::Led,
+        wayland_server::{Resource, protocol::wl_surface::WlSurface},
+    },
     utils::SERIAL_COUNTER,
     wayland::shell::wlr_layer::Layer,
 };
@@ -20,6 +23,25 @@ use crate::{
     grabs::MoveSurfaceGrab,
     state::Astra,
 };
+
+pub(crate) fn keyboard_leds(state: LedState) -> Led {
+    let mut leds = Led::empty();
+    leds.set(Led::NUMLOCK, state.num == Some(true));
+    leds.set(Led::CAPSLOCK, state.caps == Some(true));
+    leds.set(Led::SCROLLLOCK, state.scroll == Some(true));
+    leds
+}
+
+fn hardware_action(key: u32) -> Option<&'static str> {
+    Some(match key {
+        keysyms::KEY_XF86AudioRaiseVolume => "volume-up",
+        keysyms::KEY_XF86AudioLowerVolume => "volume-down",
+        keysyms::KEY_XF86AudioMute => "volume-mute",
+        keysyms::KEY_XF86MonBrightnessUp => "brightness-up",
+        keysyms::KEY_XF86MonBrightnessDown => "brightness-down",
+        _ => return None,
+    })
+}
 
 #[derive(Clone, Copy)]
 struct RelativeDelta {
@@ -259,6 +281,7 @@ impl Astra {
             Lock,
             Close,
             Minimize,
+            Hardware(&'static str),
         }
 
         let Some(keyboard) = self.seat.get_keyboard() else {
@@ -274,10 +297,14 @@ impl Astra {
             serial,
             time,
             |_, modifiers, key| {
+                let symbol = key.modified_sym().raw();
+                if let Some(action) = hardware_action(symbol) {
+                    return FilterResult::Intercept(Shortcut::Hardware(action));
+                }
                 if block_shortcuts {
                     return FilterResult::Forward;
                 }
-                match (modifiers.logo, key.modified_sym().raw()) {
+                match (modifiers.logo, symbol) {
                     (true, keysyms::KEY_Return) => FilterResult::Intercept(Shortcut::Terminal),
                     (true, keysyms::KEY_e | keysyms::KEY_E) => {
                         FilterResult::Intercept(Shortcut::Files)
@@ -321,6 +348,7 @@ impl Astra {
                     self.focus_shell_bar(crate::dock::DOCK_NAMESPACE, true)
                 }
                 Some(Shortcut::Lock) => self.open_lock = true,
+                Some(Shortcut::Hardware(action)) => self.handle_hardware_key(action),
                 Some(action @ (Shortcut::Close | Shortcut::Minimize)) => {
                     let surface = self
                         .seat
@@ -426,6 +454,26 @@ impl Astra {
 mod tests {
     use super::*;
     use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
+
+    #[test]
+    fn lock_indicators_translate_to_independent_libinput_bits() {
+        assert_eq!(
+            keyboard_leds(LedState {
+                num: Some(false),
+                caps: Some(true),
+                scroll: None,
+            }),
+            Led::CAPSLOCK
+        );
+        assert_eq!(
+            keyboard_leds(LedState {
+                num: Some(true),
+                caps: Some(false),
+                scroll: Some(true),
+            }),
+            Led::NUMLOCK | Led::SCROLLLOCK
+        );
+    }
 
     #[test]
     fn alt_shift_toggles_xkb_layout_and_notifies_panel_refresh() {

@@ -135,6 +135,7 @@ version = "0.6.1"
 dependencies = [
  "astra-i18n",
  "astra-ui",
+ "rustix 1.1.6",
  "tempfile",
 ]
 

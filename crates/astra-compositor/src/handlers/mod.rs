@@ -36,6 +36,13 @@ impl SeatHandler for Astra {
         &mut self.seat_state
     }
 
+    fn led_state_changed(&mut self, _seat: &Seat<Self>, state: smithay::input::keyboard::LedState) {
+        let leds = crate::input::keyboard_leds(state);
+        for keyboard in &mut self.keyboards {
+            keyboard.led_update(leds);
+        }
+    }
+
     fn cursor_image(
         &mut self,
         _seat: &Seat<Self>,

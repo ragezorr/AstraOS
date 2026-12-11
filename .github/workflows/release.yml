@@ -79,36 +79,19 @@ jobs:
         if: steps.plan.outputs.skip != 'true' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
         run: cargo test --workspace --locked
 
-      - name: Build and verify pacman repository
+      - name: Build pacman repository
         if: steps.plan.outputs.skip != 'true'
-        run: |
-          ./packages/build-repo.sh --repo-name astraos out/repo
-          ./scripts/check-repo.sh out/repo
-          cd out/repo
-          for index in astraos.db astraos.files; do
-            cp --remove-destination "$index.tar.gz" "$index"
-          done
-          sha256sum -- *.pkg.tar.zst astraos.db.tar.gz astraos.files.tar.gz > SHA256SUMS
+        run: ./packages/build-repo.sh --repo-name astraos out/repo
 
-      - name: Sign packages and repository indexes if configured
-        if: steps.plan.outputs.tag != ''
+      - name: Prepare and verify release assets
+        if: steps.plan.outputs.skip != 'true'
         env:
-          GPG_PRIVATE_KEY: ${{ secrets.ASTRA_GPG_PRIVATE_KEY }}
+          GPG_PRIVATE_KEY: ${{ steps.plan.outputs.tag != '' && secrets.ASTRA_GPG_PRIVATE_KEY || '' }}
           GPG_PASSPHRASE: ${{ secrets.ASTRA_GPG_PASSPHRASE }}
           GPG_KEY_ID: ${{ secrets.ASTRA_GPG_KEY_ID }}
         run: |
-          [[ -n "$GPG_PRIVATE_KEY" ]] || exit 0
-          export GNUPGHOME=$(mktemp -d)
-          printf '%s\n' "$GPG_PRIVATE_KEY" | gpg --batch --import
-          signer=()
-          if [[ -n "$GPG_KEY_ID" ]]; then signer=(--local-user "$GPG_KEY_ID"); fi
-          cd out/repo
-          for file in *.pkg.tar.zst astraos.db.tar.gz astraos.files.tar.gz; do
-            gpg --batch --pinentry-mode loopback --passphrase-fd 0 "${signer[@]}" \
-              --detach-sign "$file" <<< "$GPG_PASSPHRASE"
-          done
-          cp astraos.db.tar.gz.sig astraos.db.sig
-          cp astraos.files.tar.gz.sig astraos.files.sig
+          ./scripts/prepare-release-assets.sh out/repo
+          ./scripts/check-repo.sh out/repo
 
       - name: Upload repository artifact
         if: steps.plan.outputs.skip != 'true'
@@ -152,12 +135,14 @@ jobs:
           body: |
             Rolling `pacman` repository for AstraOS (`x86_64`), updated from `${{ steps.plan.outputs.tag }}`.
 
-            Add to `/etc/pacman.conf`:
+            Add this section to `/etc/pacman.conf`.
             ```ini
             [astraos]
+            SigLevel = Optional TrustedOnly
             Server = https://github.com/${{ github.repository }}/releases/download/pacman-x86_64
             ```
+
+            If the release includes `astraos-signing-key.asc`, verify the fingerprint with the maintainer before trusting the key. For signed releases you can then require signatures with `SigLevel = Required TrustedOnly` in this section.
           files: |
-            out/repo/astraos.db*
-            out/repo/astraos.files*
+            out/repo/astraos*
             out/repo/SHA256SUMS

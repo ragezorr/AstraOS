@@ -93,6 +93,7 @@ package_astra-shell() {
         'libxkbcommon'
         'networkmanager'
         'pipewire-audio'
+        'pipewire-pulse'
         'polkit'
         'wayland'
         'wireplumber'
@@ -223,5 +224,6 @@ package_astra-desktop() {
         "astra-settings=$pkgver-$pkgrel"
         'astra-cursor-theme'
         'astra-plymouth-theme'
+        'sof-firmware'
     )
 }

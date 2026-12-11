@@ -3,10 +3,10 @@ use std::{cell::Cell, path::PathBuf, process::ExitCode, time::Duration};
 use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, Action, App, Appearance, Canvas, Event, Face, Keysym, Metrics, POPOVER_RADIUS,
-    PillSliderSpec, Pointer, PopoverRowSpec, PopoverSpec, Rect, Theme, ToggleSpec, UiIcon,
-    WidgetId, channel, draw_pill_slider, draw_popover, draw_popover_divider, draw_popover_row,
-    draw_popover_section, draw_popover_switch, pill_slider_track, pill_slider_value_from_x,
-    render_offscreen, run_layer, slider_key_step,
+    PillSliderSpec, Pointer, PopoverRowSpec, PopoverSpec, Rect, ScrollState, Theme, ToggleSpec,
+    UiIcon, WidgetId, channel, draw_pill_slider, draw_popover, draw_popover_divider,
+    draw_popover_row, draw_popover_section, draw_popover_switch, draw_scrollbar, pill_slider_track,
+    pill_slider_value_from_x, render_offscreen, run_layer, slider_key_step,
 };
 
 use crate::{
@@ -29,8 +29,8 @@ enum PopupMessage {
 }
 
 const NAMESPACE: &str = "astra-status-popup";
-const MAX_KNOWN_NETS: usize = 4;
-const MAX_OTHER_NETS: usize = 4;
+const WIFI_ROW_HEIGHT: i32 = 34;
+const WIFI_VISIBLE_ROWS: usize = 4;
 const MAX_AUDIO_SINKS: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,8 +90,8 @@ impl Control {
             Self::MuteToggle => 5,
             Self::VolumeSlider => 6,
             Self::Settings => 7,
-            Self::WifiNetwork(i) => 100 + i as u64,
-            Self::OtherWifiNetwork(i) => 200 + i as u64,
+            Self::WifiNetwork(i) => (1 << 32) | i as u64,
+            Self::OtherWifiNetwork(i) => (2 << 32) | i as u64,
             Self::AudioSink(i) => 300 + i as u64,
             Self::KeyboardLayout(i) => 400 + i as u64,
         })
@@ -107,6 +107,8 @@ struct StatusPopup {
     net: NetworkSummary,
     wifi_networks: Vec<WifiNetwork>,
     show_other_networks: bool,
+    wifi_offsets: [usize; 2],
+    wifi_viewports: Cell<[Rect; 2]>,
     password_prompt: Option<wifi::PasswordPrompt>,
     connecting: bool,
     worker: std::rc::Rc<Cell<Option<std::thread::JoinHandle<()>>>>,
@@ -125,7 +127,13 @@ struct StatusPopup {
 }
 
 impl StatusPopup {
-    fn new(kind: StatusKind, anchor_x: i32, appearance: Appearance, locale: &str, live: bool) -> Self {
+    fn new(
+        kind: StatusKind,
+        anchor_x: i32,
+        appearance: Appearance,
+        locale: &str,
+        live: bool,
+    ) -> Self {
         let mut net = NetworkSummary::default();
         let mut wifi_networks = Vec::new();
         let mut battery = None;
@@ -164,6 +172,8 @@ impl StatusPopup {
             wifi_networks,
             // Settings has no panel anchor. Show available choices immediately.
             show_other_networks: kind == StatusKind::Wifi && anchor_x == 0,
+            wifi_offsets: [0; 2],
+            wifi_viewports: Cell::default(),
             password_prompt: None,
             connecting: false,
             worker: Default::default(),
@@ -186,7 +196,6 @@ impl StatusPopup {
         self.wifi_networks
             .iter()
             .filter(|n| n.known || n.active)
-            .take(MAX_KNOWN_NETS)
             .collect()
     }
 
@@ -194,8 +203,70 @@ impl StatusPopup {
         self.wifi_networks
             .iter()
             .filter(|n| !n.known && !n.active)
-            .take(MAX_OTHER_NETS)
             .collect()
+    }
+
+    fn wifi_rows(&self) -> [usize; 2] {
+        let mut rows = [
+            self.known_networks().len().clamp(1, WIFI_VISIBLE_ROWS),
+            if self.show_other_networks {
+                self.other_networks().len().clamp(1, WIFI_VISIBLE_ROWS)
+            } else {
+                0
+            },
+        ];
+        let controls_height = 165 + if self.error { 22 } else { 0 };
+        let space = ((self.size.1 - astra_ui::PANEL_HEIGHT - 17 - controls_height)
+            / WIFI_ROW_HEIGHT)
+            .max(2) as usize;
+        while rows[0] + rows[1] > space {
+            let group = usize::from(rows[1] >= rows[0]);
+            rows[group] -= 1;
+        }
+        rows
+    }
+
+    fn wifi_len(&self, group: usize) -> usize {
+        if group == 0 {
+            self.known_networks().len()
+        } else {
+            self.other_networks().len()
+        }
+    }
+
+    fn scroll_wifi(&mut self, group: usize, delta: isize) -> bool {
+        let maximum = self.wifi_len(group).saturating_sub(self.wifi_rows()[group]);
+        let current = self.wifi_offsets[group].min(maximum);
+        let next = current.saturating_add_signed(delta).min(maximum);
+        self.wifi_offsets[group] = next;
+        if current != next {
+            self.controls.pressed = None;
+        }
+        current != next
+    }
+
+    fn move_wifi_focus(&mut self, direction: isize) -> bool {
+        let (group, index) = match self.controls.focused() {
+            Some(Control::WifiNetwork(index)) => (0, index),
+            Some(Control::OtherWifiNetwork(index)) => (1, index),
+            _ => return false,
+        };
+        let Some(next) = index.checked_add_signed(direction) else {
+            return false;
+        };
+        if next >= self.wifi_len(group) {
+            return false;
+        }
+        let count = self.wifi_rows()[group];
+        let start = self.wifi_offsets[group].min(self.wifi_len(group).saturating_sub(count));
+        self.wifi_offsets[group] = start.clamp((next + 1).saturating_sub(count), next);
+        let control = if group == 0 {
+            Control::WifiNetwork(next)
+        } else {
+            Control::OtherWifiNetwork(next)
+        };
+        self.controls.focus(control.id());
+        true
     }
 
     fn preview_volume(&mut self, x: i32) {
@@ -223,6 +294,7 @@ impl StatusPopup {
                     Vec::new()
                 };
                 self.show_other_networks = false;
+                self.wifi_offsets = [0; 2];
                 Action::Redraw
             }
             Control::WifiNetwork(idx) => {
@@ -235,6 +307,7 @@ impl StatusPopup {
                 self.show_other_networks = !self.show_other_networks;
                 if self.show_other_networks && self.net.wifi_enabled {
                     self.wifi_networks = probe_wifi_networks(true);
+                    self.wifi_offsets = [0; 2];
                 }
                 Action::Redraw
             }
@@ -300,12 +373,8 @@ impl StatusPopup {
             StatusKind::Wifi => {
                 let mut h = 20 + 30 + div_h + footer_h + err_h;
                 if self.net.wifi_enabled {
-                    let known = self.known_networks().len().max(1) as i32;
-                    h += sec_h + known * row_h + div_h + 30 + div_h;
-                    if self.show_other_networks {
-                        let others = self.other_networks().len().max(1) as i32;
-                        h += others * row_h;
-                    }
+                    let rows = self.wifi_rows();
+                    h += sec_h + (rows[0] + rows[1]) as i32 * row_h + div_h + 30 + div_h;
                 }
                 (296, h)
             }
@@ -328,6 +397,81 @@ impl StatusPopup {
                 (248, h)
             }
         }
+    }
+
+    fn draw_network_rows(
+        &self,
+        canvas: &mut Canvas<'_>,
+        a11y: &mut A11yTree,
+        viewport: Rect,
+        group: usize,
+        theme: Theme,
+    ) {
+        let nets = if group == 0 {
+            self.known_networks()
+        } else {
+            self.other_networks()
+        };
+        let count = (viewport.3 / WIFI_ROW_HEIGHT) as usize;
+        let first = self.wifi_offsets[group].min(nets.len().saturating_sub(count));
+        let scroll = ScrollState {
+            offset: first as i32 * WIFI_ROW_HEIGHT,
+            viewport_size: viewport.3,
+            content_size: nets.len() as i32 * WIFI_ROW_HEIGHT,
+        };
+        let width = viewport.2 - if scroll.max_offset() > 0 { 12 } else { 0 };
+        if nets.is_empty() {
+            let key = if group == 0 {
+                "shell-wifi-not-connected"
+            } else {
+                "shell-wifi-no-networks"
+            };
+            canvas.label(
+                viewport.inset(6, 0),
+                &self.messages.get(key),
+                Metrics::FONT_CAPTION,
+                theme.secondary,
+            );
+        }
+        for (row, (index, net)) in nets.iter().enumerate().skip(first).take(count).enumerate() {
+            let bounds = Rect(
+                viewport.0,
+                viewport.1 + row as i32 * WIFI_ROW_HEIGHT,
+                width,
+                WIFI_ROW_HEIGHT,
+            );
+            let control = if group == 0 {
+                Control::WifiNetwork(index)
+            } else {
+                Control::OtherWifiNetwork(index)
+            };
+            draw_popover_row(
+                canvas,
+                a11y,
+                bounds,
+                &PopoverRowSpec {
+                    id: control.id(),
+                    label: &net.ssid,
+                    icon: Some(net.signal_icon()),
+                    badge_text: None,
+                    badge_active: net.active,
+                    badge_warning: false,
+                    trailing_icon: net.secured.then_some(UiIcon::Lock),
+                    trailing_text: None,
+                    muted: false,
+                    state: self.controls.state(control, control.id(), bounds, true),
+                },
+                theme,
+            );
+        }
+        draw_scrollbar(
+            canvas,
+            a11y,
+            WidgetId(90 + group as u64),
+            viewport,
+            scroll,
+            theme,
+        );
     }
 
     fn draw_wifi(&self, canvas: &mut Canvas<'_>, a11y: &mut A11yTree, inner: Rect, theme: Theme) {
@@ -380,54 +524,10 @@ impl StatusPopup {
             );
             y += 20;
 
-            let known = self.known_networks();
-            if known.is_empty() {
-                let row = Rect(inner.0, y, inner.2, 34);
-                draw_popover_row(
-                    canvas,
-                    a11y,
-                    row,
-                    &PopoverRowSpec {
-                        id: WidgetId(99),
-                        label: &self.messages.get("shell-wifi-not-connected"),
-                        icon: Some(UiIcon::WifiSignal(0)),
-                        badge_text: None,
-                        badge_active: false,
-                        badge_warning: false,
-                        trailing_icon: None,
-                        trailing_text: None,
-                        muted: true,
-                        state: ControlStateDisabled(),
-                    },
-                    theme,
-                );
-                y += 34;
-            } else {
-                for (i, net) in known.iter().enumerate() {
-                    let row = Rect(inner.0, y, inner.2, 34);
-                    let ctrl = Control::WifiNetwork(i);
-                    draw_popover_row(
-                        canvas,
-                        a11y,
-                        row,
-                        &PopoverRowSpec {
-                            id: ctrl.id(),
-                            label: &net.ssid,
-                            icon: Some(net.signal_icon()),
-                            badge_text: None,
-                            badge_active: net.active,
-                            badge_warning: false,
-                            trailing_icon: net.secured.then_some(UiIcon::Lock),
-                            trailing_text: None,
-                            muted: false,
-                            state: self.controls.state(ctrl, ctrl.id(), row, true),
-                        },
-                        theme,
-                    );
-                    y += 34;
-                }
-            }
-
+            let rows = self.wifi_rows();
+            let known_bounds = Rect(inner.0, y, inner.2, rows[0] as i32 * WIFI_ROW_HEIGHT);
+            self.draw_network_rows(canvas, a11y, known_bounds, 0, theme);
+            y += known_bounds.3;
             draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
             y += 11;
 
@@ -461,43 +561,12 @@ impl StatusPopup {
             );
             y += 30;
 
+            let other_bounds = Rect(inner.0, y, inner.2, rows[1] as i32 * WIFI_ROW_HEIGHT);
             if self.show_other_networks {
-                let others = self.other_networks();
-                if others.is_empty() {
-                    let row = Rect(inner.0, y, inner.2, 34);
-                    canvas.label(
-                        Rect(row.0 + 6, row.1, row.2 - 12, row.3),
-                        &self.messages.get("shell-wifi-no-networks"),
-                        Metrics::FONT_CAPTION,
-                        theme.secondary,
-                    );
-                    y += 34;
-                } else {
-                    for (i, net) in others.iter().enumerate() {
-                        let row = Rect(inner.0, y, inner.2, 34);
-                        let ctrl = Control::OtherWifiNetwork(i);
-                        draw_popover_row(
-                            canvas,
-                            a11y,
-                            row,
-                            &PopoverRowSpec {
-                                id: ctrl.id(),
-                                label: &net.ssid,
-                                icon: Some(net.signal_icon()),
-                                badge_text: None,
-                                badge_active: false,
-                                badge_warning: false,
-                                trailing_icon: net.secured.then_some(UiIcon::Lock),
-                                trailing_text: None,
-                                muted: false,
-                                state: self.controls.state(ctrl, ctrl.id(), row, true),
-                            },
-                            theme,
-                        );
-                        y += 34;
-                    }
-                }
+                self.draw_network_rows(canvas, a11y, other_bounds, 1, theme);
+                y += other_bounds.3;
             }
+            self.wifi_viewports.set([known_bounds, other_bounds]);
 
             draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
             y += 11;
@@ -534,7 +603,13 @@ impl StatusPopup {
         }
     }
 
-    fn draw_battery(&self, canvas: &mut Canvas<'_>, a11y: &mut A11yTree, inner: Rect, theme: Theme) {
+    fn draw_battery(
+        &self,
+        canvas: &mut Canvas<'_>,
+        a11y: &mut A11yTree,
+        inner: Rect,
+        theme: Theme,
+    ) {
         let mut y = inner.1;
         let title = self.messages.get("shell-battery");
 
@@ -896,6 +971,22 @@ impl App for StatusPopup {
                 return Action::Close;
             }
             _ if self.connecting => return Action::Ignore,
+            Event::Pointer(Pointer::Scroll(delta), x, y) if self.kind == StatusKind::Wifi => {
+                if delta != 0.0
+                    && let Some(group) = self
+                        .wifi_viewports
+                        .get()
+                        .iter()
+                        .position(|r| r.contains(x, y))
+                {
+                    return if self.scroll_wifi(group, if delta > 0.0 { 1 } else { -1 }) {
+                        Action::Redraw
+                    } else {
+                        Action::Ignore
+                    };
+                }
+                return Action::Ignore;
+            }
             Event::Pointer(Pointer::Move, x, y) => {
                 self.controls.pointer = Some((x, y));
                 if self.volume_preview.is_some() {
@@ -928,10 +1019,17 @@ impl App for StatusPopup {
                     return Action::Close;
                 }
                 if key.keysym == Keysym::Down {
-                    self.controls.tab(Keysym::Tab, astra_ui::Modifiers::default());
+                    if self.move_wifi_focus(1) {
+                        return Action::Redraw;
+                    }
+                    self.controls
+                        .tab(Keysym::Tab, astra_ui::Modifiers::default());
                     return Action::Redraw;
                 }
                 if key.keysym == Keysym::Up {
+                    if self.move_wifi_focus(-1) {
+                        return Action::Redraw;
+                    }
                     self.controls
                         .tab(Keysym::ISO_Left_Tab, astra_ui::Modifiers::default());
                     return Action::Redraw;
@@ -941,7 +1039,10 @@ impl App for StatusPopup {
                 }
                 self.controls.keyboard = true;
                 if let Some(control) = self.controls.focused() {
-                    if matches!(key.keysym, Keysym::Return | Keysym::KP_Enter | Keysym::space) {
+                    if matches!(
+                        key.keysym,
+                        Keysym::Return | Keysym::KP_Enter | Keysym::space
+                    ) {
                         return self.activate(control);
                     }
                     if control == Control::VolumeSlider
@@ -968,6 +1069,7 @@ impl App for StatusPopup {
             prompt.draw(canvas, &self.messages, self.appearance, self.connecting);
             return;
         }
+        self.wifi_viewports.set([Rect::default(); 2]);
         let preferred = self.preferred_size();
         let anchor = if self.anchor_x == 0 {
             self.size.0
@@ -976,7 +1078,8 @@ impl App for StatusPopup {
         };
         let rect = popover_bounds(self.size, anchor, preferred);
         self.bounds.set(rect);
-        self.glass.sync_radius(rect, POPOVER_RADIUS, self.appearance);
+        self.glass
+            .sync_radius(rect, POPOVER_RADIUS, self.appearance);
         self.controls.begin_frame();
         let theme = Theme::for_mode(self.appearance.mode);
         let mut a11y = A11yTree::default();
@@ -1136,6 +1239,37 @@ mod tests {
         render_offscreen(1280, 800, 1, |canvas| popup.draw(canvas)).unwrap();
         let action = popup.event(Event::Pointer(Pointer::SecondaryPress, 10, 400));
         assert!(matches!(action, Action::Close));
+    }
+
+    #[test]
+    fn wifi_wheel_and_keyboard_reach_entries_beyond_the_first_four() {
+        let mut popup = StatusPopup::new(StatusKind::Wifi, 980, Appearance::default(), "en", false);
+        popup.net.wifi_enabled = true;
+        popup.show_other_networks = true;
+        popup.wifi_networks = (0..16)
+            .map(|i| WifiNetwork {
+                ssid: format!("Network {i}"),
+                signal: 70,
+                secured: false,
+                active: false,
+                known: i < 8,
+            })
+            .collect();
+        let draw = |popup: &StatusPopup| render_offscreen(1280, 800, 1, |c| popup.draw(c)).unwrap();
+        draw(&popup);
+        let bounds = popup.wifi_viewports.get()[1];
+        popup.event(Event::Pointer(
+            Pointer::Scroll(20.0),
+            bounds.0 + 5,
+            bounds.1 + 10,
+        ));
+        assert_eq!(popup.wifi_offsets, [0, 1]);
+        draw(&popup);
+        popup.controls.focus(Control::OtherWifiNetwork(4).id());
+        assert!(popup.move_wifi_focus(1));
+        draw(&popup);
+        assert_eq!(popup.controls.focused(), Some(Control::OtherWifiNetwork(5)));
+        assert_eq!(popup.wifi_offsets, [0, 2]);
     }
 
     #[test]

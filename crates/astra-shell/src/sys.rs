@@ -386,7 +386,7 @@ pub fn set_wifi_enabled(enable: bool) -> bool {
     ok
 }
 
-fn active_wifi_details() -> Option<(Option<String>, Option<u8>)> {
+pub(crate) fn active_wifi_details() -> Option<(Option<String>, Option<u8>)> {
     let out = Command::new("nmcli")
         .env("LC_ALL", "C")
         .args([
@@ -637,10 +637,19 @@ pub fn probe_audio() -> AudioSummary {
 }
 
 pub fn set_audio_volume(pct: u8) -> bool {
-    let clamped = pct.min(100);
-    let frac = format!("{:.2}", f32::from(clamped) / 100.0);
+    let fraction = f32::from(pct.min(100)) / 100.0;
+    change_audio_volume(&format!("{fraction:.2}"))
+}
+
+fn change_audio_volume(value: &str) -> bool {
     let ok = Command::new("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &frac])
+        .args([
+            "set-volume",
+            "--limit",
+            "1.0",
+            "@DEFAULT_AUDIO_SINK@",
+            value,
+        ])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
@@ -648,6 +657,19 @@ pub fn set_audio_volume(pct: u8) -> bool {
         send_ctl("panel-refresh");
     }
     ok
+}
+
+pub fn apply_hardware_key(action: &str) -> bool {
+    match action {
+        "volume-up" => change_audio_volume("5%+"),
+        "volume-down" => change_audio_volume("5%-"),
+        "volume-mute" => toggle_audio_mute(),
+        "brightness-up" => probe_backlight().is_some_and(|pct| set_backlight_pct(pct + 5)),
+        "brightness-down" => {
+            probe_backlight().is_some_and(|pct| set_backlight_pct(pct.saturating_sub(5)))
+        }
+        _ => false,
+    }
 }
 
 pub fn toggle_audio_mute() -> bool {

@@ -8,7 +8,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command},
-    sync::Arc,
+    sync::{Arc, mpsc},
     time::Duration,
 };
 
@@ -30,6 +30,7 @@ use smithay::{
     output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
+        input::Device as LibinputDevice,
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
             Display, DisplayHandle,
@@ -106,6 +107,8 @@ pub struct Astra {
     pub supports_overlay_glass: bool,
     pub open_lock: bool,
     pub pending_spawns: Vec<(String, Vec<String>)>,
+    pub(crate) keyboards: Vec<LibinputDevice>,
+    hardware_keys: Option<mpsc::SyncSender<Command>>,
     pub greeter_mode: bool,
 
     // Session lock & output metadata
@@ -210,6 +213,8 @@ impl Astra {
             supports_overlay_glass: true,
             open_lock: false,
             pending_spawns: Vec::new(),
+            keyboards: Vec::new(),
+            hardware_keys: None,
             greeter_mode,
             lock_active: false,
             lock_surfaces: Vec::new(),
@@ -583,8 +588,30 @@ impl Astra {
     }
 
     pub fn spawn_shell_args(&self, args: &[String]) -> std::io::Result<Child> {
+        self.shell_command().args(args).spawn()
+    }
+
+    pub(crate) fn handle_hardware_key(&mut self, action: &'static str) {
+        let mut command = self.shell_command();
+        command.args(["--hardware-key", action]);
+        let sender = self.hardware_keys.get_or_insert_with(|| {
+            // Process relative volume and brightness changes in order.
+            let (sender, commands) = mpsc::sync_channel::<Command>(16);
+            std::thread::spawn(move || {
+                for mut command in commands {
+                    if let Err(error) = command.status() {
+                        eprintln!("Could not run AstraOS hardware key: {error}");
+                    }
+                }
+            });
+            sender
+        });
+        let _ = sender.try_send(command);
+    }
+
+    fn shell_command(&self) -> Command {
         let program = std::env::var_os("ASTRA_SHELL").unwrap_or_else(|| "astra-shell".into());
-        self.spawn_client_command(&program, args)
+        self.client_command(program)
     }
 
     pub fn spawn_client_command<S: AsRef<std::ffi::OsStr>>(
@@ -592,13 +619,16 @@ impl Astra {
         program: S,
         args: &[String],
     ) -> std::io::Result<Child> {
+        self.client_command(program).args(args).spawn()
+    }
+
+    fn client_command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
-        cmd.args(args);
         cmd.env("WAYLAND_DISPLAY", &self.socket_name);
         if let Some(ctl) = &self.ctl_socket_path {
             cmd.env("ASTRA_COMPOSITOR_CTL", ctl);
         }
-        cmd.spawn()
+        cmd
     }
 
     pub fn map_output(&mut self, name: &str, mode: OutputMode, transform: Transform) -> Output {

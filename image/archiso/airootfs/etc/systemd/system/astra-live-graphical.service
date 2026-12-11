@@ -28,7 +28,7 @@ StandardOutput=journal+console
 StandardError=journal+console
 TTYPath=/dev/tty1
 TTYReset=yes
-ExecStart=/usr/bin/dbus-run-session -- /usr/bin/astra-compositor --drm --autostart /usr/bin/astra-shell --exec /usr/bin/astra-installer
+ExecStart=/usr/bin/dbus-run-session -- /usr/bin/astra-compositor --drm --panel --exec /usr/bin/astra-installer
 
 [Install]
 WantedBy=multi-user.target

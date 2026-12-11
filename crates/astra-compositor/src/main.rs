@@ -9,12 +9,41 @@ mod input;
 mod nested;
 mod state;
 
-use std::{error::Error, process::Child};
+use std::{
+    error::Error,
+    process::Child,
+    time::{Duration, Instant},
+};
 
-use smithay::reexports::{calloop::EventLoop, wayland_server::Display};
+use smithay::reexports::{
+    calloop::{
+        EventLoop, channel,
+        timer::{TimeoutAction, Timer},
+    },
+    wayland_server::Display,
+};
 use state::Astra;
 
 type AppResult<T = ()> = Result<T, Box<dyn Error>>;
+
+#[derive(Default)]
+struct PanelRestart {
+    consecutive_exits: u32,
+}
+
+impl PanelRestart {
+    fn after_exit(&mut self, uptime: Duration) -> Option<Duration> {
+        if uptime >= Duration::from_secs(30) {
+            self.consecutive_exits = 0;
+        }
+        if self.consecutive_exits == 5 {
+            return None;
+        }
+        let delay = Duration::from_millis(250 << self.consecutive_exits);
+        self.consecutive_exits += 1;
+        Some(delay)
+    }
+}
 
 struct CalloopData {
     state: Astra,
@@ -23,6 +52,8 @@ struct CalloopData {
     exec_cmd: Option<Vec<String>>,
     exec_launched: bool,
     exec_child: Option<Child>,
+    panel_events: Option<channel::Sender<Duration>>,
+    panel_restart: PanelRestart,
     dock_child: Option<Child>,
     launcher_child: Option<Child>,
     system_menu_child: Option<Child>,
@@ -92,11 +123,36 @@ impl CalloopData {
                 .map(|(kind, _)| kind.clone())
         }
     }
+    fn launch_panel(&self) {
+        let Some(events) = self.panel_events.clone() else {
+            return;
+        };
+        let mut child = match self.state.spawn_shell_mode("--panel") {
+            Ok(child) => child,
+            Err(error) => {
+                eprintln!("Could not launch AstraOS panel: {error}");
+                let _ = events.send(Duration::ZERO);
+                return;
+            }
+        };
+        let started = Instant::now();
+        // Wait off the compositor thread. The channel wakes the event loop
+        // only when the panel exits, even if there is no window activity.
+        std::thread::spawn(move || {
+            match child.wait() {
+                Ok(status) => eprintln!("AstraOS panel exited: {status}"),
+                Err(error) => eprintln!("Could not wait for AstraOS panel: {error}"),
+            }
+            let _ = events.send(started.elapsed());
+        });
+    }
+
     fn launch_initial_client(&mut self) {
         if self.exec_launched {
             return;
         }
         self.exec_launched = true;
+        self.launch_panel();
         for program in &self.autostart_cmds {
             match self.state.spawn_client_command(program, &[]) {
                 Ok(child) => self.children.push(child),
@@ -319,6 +375,7 @@ impl CalloopData {
 
 struct CompositorOptions {
     use_drm: bool,
+    panel: bool,
     autostart_cmds: Vec<String>,
     exec_cmd: Option<Vec<String>>,
     exit_with_client: bool,
@@ -329,6 +386,7 @@ fn parse_args_from<I: IntoIterator<Item = String>>(
 ) -> Result<CompositorOptions, Box<dyn Error>> {
     let args: Vec<String> = args.into_iter().collect();
     let mut use_drm = false;
+    let mut panel = false;
     let mut backend_set = false;
     let mut exit_with_client = false;
     let mut autostart_cmds = Vec::new();
@@ -353,6 +411,10 @@ fn parse_args_from<I: IntoIterator<Item = String>>(
                 backend_set = true;
                 i += 1;
             }
+            "--panel" => {
+                panel = true;
+                i += 1;
+            }
             "--exit-with-client" => {
                 exit_with_client = true;
                 i += 1;
@@ -373,13 +435,14 @@ fn parse_args_from<I: IntoIterator<Item = String>>(
             }
             other => {
                 return Err(format!(
-                    "Unknown argument {other}. Usage: astra-compositor [--nested|--drm] [--exit-with-client] [--autostart PROGRAM] [--exec PROGRAM [ARGS...]]"
+                    "Unknown argument {other}. Usage: astra-compositor [--nested|--drm] [--panel] [--exit-with-client] [--autostart PROGRAM] [--exec PROGRAM [ARGS...]]"
                 ).into());
             }
         }
     }
     Ok(CompositorOptions {
         use_drm,
+        panel,
         autostart_cmds,
         exec_cmd,
         exit_with_client,
@@ -398,6 +461,36 @@ fn main() -> AppResult {
     let opts = parse_args()?;
     let mut event_loop = EventLoop::try_new()?;
     let socket = opts.use_drm.then_some("wayland-astraos");
+    let panel_events = if opts.panel {
+        let (tx, rx) = channel::channel();
+        let handle = event_loop.handle();
+        event_loop
+            .handle()
+            .insert_source(rx, move |event, _, data: &mut CalloopData| {
+                if let channel::Event::Msg(uptime) = event
+                    && data.state.running
+                {
+                    if let Some(delay) = data.panel_restart.after_exit(uptime) {
+                        if let Err(error) =
+                            handle.insert_source(Timer::from_duration(delay), |_, _, data| {
+                                if data.state.running {
+                                    data.launch_panel();
+                                }
+                                TimeoutAction::Drop
+                            })
+                        {
+                            eprintln!("Could not schedule AstraOS panel restart: {error}");
+                        }
+                    } else {
+                        eprintln!("AstraOS panel stopped after repeated failures");
+                    }
+                }
+            })
+            .map_err(|error| error.error)?;
+        Some(tx)
+    } else {
+        None
+    };
     let mut data = CalloopData {
         state: Astra::new(
             &mut event_loop,
@@ -410,6 +503,8 @@ fn main() -> AppResult {
         exec_cmd: opts.exec_cmd,
         exec_launched: false,
         exec_child: None,
+        panel_events,
+        panel_restart: PanelRestart::default(),
         dock_child: None,
         launcher_child: None,
         system_menu_child: None,
@@ -429,7 +524,23 @@ fn main() -> AppResult {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_args_from;
+    use super::{Duration, PanelRestart, parse_args_from};
+
+    #[test]
+    fn panel_restarts_are_bounded_and_reset_after_a_stable_run() {
+        let mut restart = PanelRestart::default();
+        for milliseconds in [250, 500, 1000, 2000, 4000] {
+            assert_eq!(
+                restart.after_exit(Duration::ZERO),
+                Some(Duration::from_millis(milliseconds))
+            );
+        }
+        assert_eq!(restart.after_exit(Duration::ZERO), None);
+        assert_eq!(
+            restart.after_exit(Duration::from_secs(30)),
+            Some(Duration::from_millis(250))
+        );
+    }
 
     #[test]
     fn parses_drm_greeter_exec_arguments() {

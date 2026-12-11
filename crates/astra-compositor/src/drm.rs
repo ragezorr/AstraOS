@@ -9,6 +9,7 @@ use smithay::{
         },
         drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmNode, DrmSurface, GbmBufferedSurface},
         egl::{EGLContext, EGLDisplay},
+        input::InputEvent,
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
             Bind, ImportDma, Texture,
@@ -29,7 +30,7 @@ use smithay::{
     reexports::{
         calloop::EventLoop,
         drm::control::{Device, ModeTypeFlags, connector},
-        input::Libinput,
+        input::{DeviceCapability, Libinput},
         rustix::fs::OFlags,
     },
     utils::{DeviceFd, Point, Transform},
@@ -39,6 +40,7 @@ use crate::{
     AppResult, CalloopData,
     cursor::CursorCache,
     dock_glass::{DockGlassRenderer, OutputElement, insert_backdrop, insert_overlay_backdrop},
+    input::keyboard_leds,
     state::{BACKGROUND, build_wallpaper_buffer},
 };
 
@@ -100,9 +102,23 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
     let change = session_change.clone();
     event_loop
         .handle()
-        .insert_source(LibinputInputBackend::new(input), |event, _, data| {
-            data.state.process_input_event(event);
-        })
+        .insert_source(
+            LibinputInputBackend::new(input),
+            |event, _, data| match event {
+                InputEvent::DeviceAdded { mut device } => {
+                    if device.has_capability(DeviceCapability::Keyboard) {
+                        if let Some(keyboard) = data.state.seat.get_keyboard() {
+                            device.led_update(keyboard_leds(keyboard.led_state()));
+                        }
+                        data.state.keyboards.push(device);
+                    }
+                }
+                InputEvent::DeviceRemoved { device } => {
+                    data.state.keyboards.retain(|keyboard| keyboard != &device);
+                }
+                other => data.state.process_input_event(other),
+            },
+        )
         .map_err(|error| error.error)?;
     event_loop
         .handle()

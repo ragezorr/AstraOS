@@ -178,6 +178,11 @@ impl<T: Copy + PartialEq> Controls<T> {
             .filter(|pressed| self.at(x, y).is_some_and(|(hit, _)| *pressed == hit))
     }
 
+    pub fn focus(&mut self, id: WidgetId) {
+        self.focus.get_mut().focus(id);
+        self.keyboard = true;
+    }
+
     pub fn focused(&self) -> Option<T> {
         let focus = self.focus.borrow();
         self.items

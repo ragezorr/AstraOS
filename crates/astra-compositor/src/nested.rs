@@ -81,10 +81,8 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
             _ => (),
         })
         .map_err(|error| error.error)?;
-    if data.exec_cmd.is_some() || !data.autostart_cmds.is_empty() {
-        data.launch_initial_client();
-    }
-    if data.exec_cmd.is_none() {
+    data.launch_initial_client();
+    if data.exec_cmd.is_none() && data.panel_events.is_none() {
         data.state.open_terminal = true;
     }
     data.update_clients()?;

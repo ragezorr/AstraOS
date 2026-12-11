@@ -1,5 +1,7 @@
 use std::{
+    collections::HashSet,
     fs, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -147,8 +149,16 @@ pub fn rename_entry(src: &Path, new_name: &str) -> Result<PathBuf, OpError> {
 }
 
 pub fn unique_copy_path(dest_dir: &Path, name: &str) -> PathBuf {
+    unique_copy_path_where(dest_dir, name, |path| path.symlink_metadata().is_ok())
+}
+
+fn unique_copy_path_where(
+    dest_dir: &Path,
+    name: &str,
+    occupied: impl Fn(&Path) -> bool,
+) -> PathBuf {
     let candidate = dest_dir.join(name);
-    if !candidate.exists() {
+    if !occupied(&candidate) {
         return candidate;
     }
     let path = Path::new(name);
@@ -160,7 +170,7 @@ pub fn unique_copy_path(dest_dir: &Path, name: &str) -> PathBuf {
             _ => format!("{name} ({n})"),
         };
         let p = dest_dir.join(next);
-        if !p.exists() {
+        if !occupied(&p) {
             return p;
         }
     }
@@ -201,47 +211,151 @@ pub fn copy_paths_with_progress<F>(
 where
     F: FnMut(usize, usize),
 {
-    let total = count_entries(sources);
-    let mut done = 0usize;
-    let mut created = Vec::new();
-    on_progress(0, total);
-
+    let destination = dest_dir.canonicalize()?;
+    let mut targets = HashSet::new();
+    let mut plan = Vec::with_capacity(sources.len());
     for src in sources {
         if cancel.load(Ordering::Relaxed) {
             return Err(OpError::Cancelled);
         }
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| {
-                OpError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "source has no file name",
-                ))
-            })?;
-        let mut target = dest_dir.join(&name);
-        if target.exists() {
-            // Prevent copying a directory into itself
-            if src == &target && policy == ConflictPolicy::Replace {
-                target = unique_copy_path(dest_dir, &name);
-            } else {
-                match policy {
-                    ConflictPolicy::Fail => return Err(OpError::Conflict(name)),
-                    ConflictPolicy::KeepBoth => target = unique_copy_path(dest_dir, &name),
-                    ConflictPolicy::Replace => {
-                        if target.is_dir() {
-                            fs::remove_dir_all(&target)?;
-                        } else {
-                            fs::remove_file(&target)?;
-                        }
-                    }
+        let name = src.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "source has no file name")
+        })?;
+        let source_meta = fs::symlink_metadata(src)?;
+        if source_meta.is_dir() && destination.starts_with(src.canonicalize()?) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination is inside the source directory",
+            )
+            .into());
+        }
+        let mut target = destination.join(name);
+        let mut existing = entry_id(&target)?;
+        let same_entry = existing == Some((source_meta.dev(), source_meta.ino()));
+        if existing.is_some() || targets.contains(&target) {
+            match policy {
+                ConflictPolicy::KeepBoth => {
+                    target =
+                        unique_copy_path_where(&destination, &name.to_string_lossy(), |path| {
+                            path.symlink_metadata().is_ok() || targets.contains(path)
+                        });
+                    existing = None;
                 }
+                ConflictPolicy::Replace if same_entry => {
+                    target =
+                        unique_copy_path_where(&destination, &name.to_string_lossy(), |path| {
+                            path.symlink_metadata().is_ok() || targets.contains(path)
+                        });
+                    existing = None;
+                }
+                ConflictPolicy::Replace if !targets.contains(&target) => {}
+                _ => return Err(OpError::Conflict(name.to_string_lossy().into_owned())),
             }
         }
-        copy_recursive(src, &target, cancel, &mut done, total, &mut on_progress)?;
-        created.push(target);
+        targets.insert(target.clone());
+        plan.push((src, target, existing));
     }
-    Ok(created)
+
+    let total = count_entries(sources);
+    let mut done = 0;
+    on_progress(0, total);
+    let workspace = tempfile::Builder::new()
+        .prefix(".astra-copy-")
+        .tempdir_in(&destination)?;
+    let mut copies = Vec::with_capacity(plan.len());
+    for (index, (src, target, existing)) in plan.into_iter().enumerate() {
+        let staged = workspace.path().join(index.to_string());
+        copy_recursive(src, &staged, cancel, &mut done, total, &mut on_progress)?;
+        copies.push(StagedCopy::new(staged, target, existing)?);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(OpError::Cancelled);
+    }
+    publish_copies(workspace, copies).map_err(OpError::from)
+}
+
+struct StagedCopy {
+    staged: PathBuf,
+    target: PathBuf,
+    previous: Option<(u64, u64)>,
+    incoming: (u64, u64),
+}
+
+impl StagedCopy {
+    fn new(staged: PathBuf, target: PathBuf, previous: Option<(u64, u64)>) -> io::Result<Self> {
+        let incoming = entry_id(&staged)?.ok_or(io::ErrorKind::NotFound)?;
+        Ok(Self {
+            staged,
+            target,
+            previous,
+            incoming,
+        })
+    }
+}
+
+fn publish_copies(
+    workspace: tempfile::TempDir,
+    copies: Vec<StagedCopy>,
+) -> io::Result<Vec<PathBuf>> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    let changed = || {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "destination changed while copying",
+        )
+    };
+    let mut published = 0;
+    let result = (|| {
+        for copy in &copies {
+            if entry_id(&copy.target)? != copy.previous {
+                return Err(changed());
+            }
+            let flags = if copy.previous.is_some() {
+                RenameFlags::EXCHANGE
+            } else {
+                RenameFlags::NOREPLACE
+            };
+            // Exchanging paths leaves the previous entry available for rollback.
+            renameat_with(CWD, &copy.staged, CWD, &copy.target, flags).map_err(io::Error::from)?;
+            published += 1;
+            if entry_id(&copy.staged)? != copy.previous {
+                return Err(changed());
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let mut restored_all = true;
+        for copy in copies[..published].iter().rev() {
+            let flags = if copy.previous.is_some() {
+                RenameFlags::EXCHANGE
+            } else {
+                RenameFlags::NOREPLACE
+            };
+            let still_ours = entry_id(&copy.target).is_ok_and(|id| id == Some(copy.incoming));
+            if !still_ours || renameat_with(CWD, &copy.target, CWD, &copy.staged, flags).is_err() {
+                restored_all = false;
+            }
+        }
+        if !restored_all {
+            let recovery = workspace.keep();
+            return Err(io::Error::new(
+                error.kind(),
+                format!("{error}; recovery files kept in {}", recovery.display()),
+            ));
+        }
+        return Err(error);
+    }
+    Ok(copies.into_iter().map(|item| item.target).collect())
+}
+
+fn entry_id(path: &Path) -> io::Result<Option<(u64, u64)>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn copy_recursive<F>(
@@ -275,10 +389,14 @@ where
             let child_dst = dst.join(entry.file_name());
             copy_recursive(&entry.path(), &child_dst, cancel, done, total, on_progress)?;
         }
-    } else {
+    } else if meta.is_file() {
         fs::copy(src, dst)?;
         *done += 1;
         on_progress(*done, total);
+    } else {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidInput, "source is not a regular file").into(),
+        );
     }
     Ok(())
 }
@@ -528,6 +646,105 @@ mod tests {
             |_, _| {},
         );
         assert!(matches!(abort, Err(OpError::Cancelled)));
+    }
+
+    #[test]
+    fn replacement_preserves_previous_content_on_cancel_and_copy_error() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("original/project");
+        let destination = fixture.path().join("destination");
+        let previous = destination.join("project");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&previous).unwrap();
+        fs::write(previous.join("keep.txt"), "keep").unwrap();
+        fs::write(source.join("new.txt"), "new").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let copy = |callback: &mut dyn FnMut(usize, usize)| {
+            copy_paths_with_progress(
+                std::slice::from_ref(&source),
+                &destination,
+                ConflictPolicy::Replace,
+                &cancel,
+                callback,
+            )
+        };
+
+        let result = copy(&mut |done, total| {
+            if done == total {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(result, Err(OpError::Cancelled)));
+        assert_eq!(
+            fs::read_to_string(previous.join("keep.txt")).unwrap(),
+            "keep"
+        );
+
+        cancel.store(false, Ordering::Relaxed);
+        let socket_path = source.join("socket");
+        let socket = std::os::unix::net::UnixListener::bind(&socket_path).unwrap();
+        assert!(matches!(copy(&mut |_, _| {}), Err(OpError::Io(_))));
+        assert_eq!(
+            fs::read_to_string(previous.join("keep.txt")).unwrap(),
+            "keep"
+        );
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+        drop(socket);
+        fs::remove_file(socket_path).unwrap();
+
+        copy(&mut |_, _| {}).unwrap();
+        assert_eq!(fs::read_to_string(previous.join("new.txt")).unwrap(), "new");
+        assert!(!previous.join("keep.txt").exists());
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn publishing_rolls_back_previous_items_if_a_later_destination_changes() {
+        let destination = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir_in(destination.path()).unwrap();
+        let mut copies = Vec::new();
+        for name in ["first", "second"] {
+            let staged = staging.path().join(name);
+            let target = destination.path().join(name);
+            fs::write(&staged, "incoming").unwrap();
+            fs::write(&target, "original").unwrap();
+            copies
+                .push(StagedCopy::new(staged, target.clone(), entry_id(&target).unwrap()).unwrap());
+        }
+        let unrelated = destination.path().join("unrelated");
+        fs::write(&unrelated, "another writer").unwrap();
+        fs::rename(&unrelated, destination.path().join("second")).unwrap();
+        assert!(publish_copies(staging, copies).is_err());
+        assert_eq!(
+            fs::read_to_string(destination.path().join("first")).unwrap(),
+            "original"
+        );
+        assert_eq!(
+            fs::read_to_string(destination.path().join("second")).unwrap(),
+            "another writer"
+        );
+        assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn rejects_copy_into_a_child_even_through_a_directory_symlink() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path().join("project");
+        let nested = source.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        let alias = fixture.path().join("alias");
+        std::os::unix::fs::symlink(&nested, &alias).unwrap();
+        let result = copy_paths_with_progress(
+            &[source],
+            &alias,
+            ConflictPolicy::KeepBoth,
+            &Arc::new(AtomicBool::new(false)),
+            |_, _| {},
+        );
+        assert!(
+            matches!(result, Err(OpError::Io(ref e)) if e.kind() == io::ErrorKind::InvalidInput)
+        );
+        assert_eq!(fs::read_dir(nested).unwrap().count(), 0);
     }
 
     #[test]

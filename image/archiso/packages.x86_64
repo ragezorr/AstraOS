@@ -18,10 +18,12 @@ noto-fonts
 pipewire
 pipewire-alsa
 pipewire-audio
+pipewire-pulse
 pixman
 plymouth
 polkit
 seatd
+sof-firmware
 squashfs-tools
 sudo
 ttf-jetbrains-mono

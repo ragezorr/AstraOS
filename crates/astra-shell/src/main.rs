@@ -47,6 +47,7 @@ enum Mode {
     StatusPopup(status_popup::StatusKind, i32),
     Lock,
     Ctl(String),
+    HardwareKey(String),
 }
 
 struct Cli {
@@ -125,6 +126,11 @@ fn parse_cli() -> Result<Cli, String> {
             "--lock" => {
                 cli.mode = Mode::Lock;
                 i += 1;
+            }
+            "--hardware-key" => {
+                let action = args.get(i + 1).ok_or("missing --hardware-key action")?;
+                cli.mode = Mode::HardwareKey(action.clone());
+                i += 2;
             }
             "--ctl" => {
                 let cmd = args.get(i + 1).ok_or("missing --ctl command")?.clone();
@@ -210,6 +216,14 @@ fn main() -> ExitCode {
             status_popup::run_status_popup(kind, right, appearance, &locale, cli.snapshot)
         }
         Mode::Lock => run_lock_screen(appearance, &locale, cli.mock_password, cli.snapshot),
+        Mode::HardwareKey(action) => {
+            if sys::apply_hardware_key(&action) {
+                ExitCode::SUCCESS
+            } else {
+                eprintln!("astra-shell: could not apply hardware key '{action}'");
+                ExitCode::FAILURE
+            }
+        }
         Mode::Ctl(cmd) => {
             if send_ctl(&cmd) {
                 ExitCode::SUCCESS

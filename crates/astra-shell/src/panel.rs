@@ -1,8 +1,13 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     io::{BufRead, BufReader},
     path::PathBuf,
-    process::{Command, ExitCode, Stdio},
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -20,14 +25,15 @@ use crate::{
 };
 
 use crate::sys::{
-    AudioSummary, NetworkSummary, connect_panel_watch, probe_audio, probe_network,
-    probe_panel_clock, probe_xkb_short, send_ctl, spawn_app,
+    AudioSummary, NetworkSummary, active_wifi_details, connect_panel_watch, probe_audio,
+    probe_network, probe_panel_clock, probe_xkb_short, send_ctl, spawn_app,
 };
 
 enum PanelMsg {
     Clock((String, String)),
     Layout(String),
     Network(NetworkSummary),
+    WifiSignal(String, Option<u8>),
     Audio(AudioSummary),
     Battery(Option<Battery>),
     NotificationCount(usize),
@@ -198,6 +204,12 @@ impl App for PanelApp {
                         self.notify("shell-wifi", title, name.to_owned());
                     }
                     self.net = net;
+                }
+                PanelMsg::WifiSignal(ssid, signal)
+                    if self.net.wifi_ssid.as_deref() == Some(ssid.as_str())
+                        && self.net.wifi_signal != signal =>
+                {
+                    self.net.wifi_signal = signal;
                 }
                 PanelMsg::NotificationCount(count) => self.notification_count = count,
                 PanelMsg::Audio(audio) if self.audio != audio => self.audio = audio,
@@ -531,6 +543,67 @@ fn low_battery(battery: Battery) -> bool {
     !battery.on_ac_power() && battery.percent <= 15
 }
 
+const NETWORK_MANAGER: &str = "org.freedesktop.NetworkManager";
+
+fn affects_network_indicator(
+    interface: &str,
+    properties: impl IntoIterator<Item = impl AsRef<str>>,
+) -> bool {
+    interface == NETWORK_MANAGER
+        && properties.into_iter().any(|name| {
+            matches!(
+                name.as_ref(),
+                "State"
+                    | "Connectivity"
+                    | "PrimaryConnection"
+                    | "ActiveConnections"
+                    | "WirelessEnabled"
+                    | "WirelessHardwareEnabled"
+            )
+        })
+}
+
+fn watch_network(tx: &channel::Sender<PanelMsg>) -> zbus::Result<bool> {
+    use zbus::{
+        blocking::{Connection, Proxy},
+        zvariant::OwnedValue,
+    };
+
+    let connection = Connection::system()?;
+    let properties = Proxy::new(
+        &connection,
+        NETWORK_MANAGER,
+        "/org/freedesktop/NetworkManager",
+        "org.freedesktop.DBus.Properties",
+    )?;
+    // Retry on systems where the bus is running but NetworkManager has not started.
+    let manager = Proxy::new(
+        &connection,
+        NETWORK_MANAGER,
+        properties.path().clone(),
+        NETWORK_MANAGER,
+    )?;
+    manager.get_property::<u32>("State")?;
+    let changed = properties.receive_signal("PropertiesChanged")?;
+    if tx.send(PanelMsg::Network(probe_network())).is_err() {
+        return Ok(false);
+    }
+    for message in changed {
+        let body = message.body();
+        let Ok((interface, fields, invalidated)) =
+            body.deserialize::<(&str, HashMap<&str, OwnedValue>, Vec<&str>)>()
+        else {
+            continue;
+        };
+        if affects_network_indicator(interface, fields.keys().copied().chain(invalidated))
+            && tx.send(PanelMsg::Network(probe_network())).is_err()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn run_panel(
     appearance: Appearance,
     locale: &str,
@@ -567,63 +640,91 @@ pub(super) fn run_panel(
     .ok();
     send_ctl("ensure-dock");
 
-    // Compositor overlay & instant state-refresh watcher.
+    let panel_watch = connect_panel_watch();
+    let layout_events = Arc::new(AtomicBool::new(panel_watch.is_some()));
+    let watcher_active = layout_events.clone();
     let tx_watch = tx.clone();
-    std::thread::spawn(move || {
-        let Some(stream) = connect_panel_watch() else {
-            return;
-        };
-        let mut last_seq: Option<u64> = None;
-        for line in BufReader::new(stream).lines().map_while(Result::ok) {
-            let mut parts = line.split_whitespace();
-            let overlay = parts.next().and_then(PanelAction::from_overlay_name);
-            if tx_watch.send(PanelMsg::ActiveOverlay(overlay)).is_err() {
-                return;
-            }
-            let seq = parts.next().and_then(|s| s.parse::<u64>().ok());
-            if seq.is_some() && seq != last_seq {
-                let changed = last_seq.is_some();
-                last_seq = seq;
-                if changed {
+    if let Some(stream) = panel_watch {
+        std::thread::spawn(move || {
+            let mut last_seq: Option<u64> = None;
+            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                let mut parts = line.split_whitespace();
+                let overlay = parts.next().and_then(PanelAction::from_overlay_name);
+                if tx_watch.send(PanelMsg::ActiveOverlay(overlay)).is_err() {
+                    return;
+                }
+                let seq = parts.next().and_then(|s| s.parse::<u64>().ok());
+                if seq.is_some() && seq != last_seq {
+                    last_seq = seq;
                     let _ = tx_watch.send(PanelMsg::Layout(probe_xkb_short()));
-                    let _ = tx_watch.send(PanelMsg::Network(probe_network()));
                     let _ = tx_watch.send(PanelMsg::Audio(probe_audio()));
                     let _ = tx_watch.send(PanelMsg::Battery(battery::probe()));
                 }
             }
+            watcher_active.store(false, Ordering::Relaxed);
+        });
+    }
+
+    let tx_net = tx.clone();
+    std::thread::spawn(move || {
+        loop {
+            if matches!(watch_network(&tx_net), Ok(false))
+                || tx_net.send(PanelMsg::Network(probe_network())).is_err()
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(15));
         }
     });
 
-    // Event-driven NetworkManager monitor thread
-    let tx_net = tx.clone();
-    std::thread::spawn(move || {
-        if let Ok(mut child) = Command::new("nmcli")
-            .arg("monitor")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            && let Some(stdout) = child.stdout.take()
-        {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                if !line.trim().is_empty() {
-                    let _ = tx_net.send(PanelMsg::Network(probe_network()));
-                }
-            }
-        }
-    });
     let locale = locale.to_owned();
     std::thread::spawn(move || {
+        let mut previous_clock_minute = crate::notifications::now_seconds() / 60;
+        let mut seconds = 0;
+        let mut wifi_elapsed = 0;
         loop {
-            for _ in 0..5 {
-                std::thread::sleep(Duration::from_secs(1));
-                if tx.send(PanelMsg::Layout(probe_xkb_short())).is_err() {
+            let interval = if layout_events.load(Ordering::Relaxed) {
+                5
+            } else {
+                1
+            };
+            std::thread::sleep(Duration::from_secs(interval));
+            let battery_tick = seconds % 5 + interval >= 5;
+            let audio_tick = seconds + interval >= 15;
+            seconds = (seconds + interval) % 15;
+            let clock_minute = crate::notifications::now_seconds() / 60;
+            if clock_minute != previous_clock_minute {
+                previous_clock_minute = clock_minute;
+                if tx
+                    .send(PanelMsg::Clock(probe_panel_clock(&locale)))
+                    .is_err()
+                {
                     return;
                 }
             }
-            let _ = tx.send(PanelMsg::Clock(probe_panel_clock(&locale)));
-            let _ = tx.send(PanelMsg::Audio(probe_audio()));
-            let _ = tx.send(PanelMsg::Network(probe_network()));
-            let _ = tx.send(PanelMsg::Battery(battery::probe()));
+            if !layout_events.load(Ordering::Relaxed)
+                && tx.send(PanelMsg::Layout(probe_xkb_short())).is_err()
+            {
+                return;
+            }
+            if battery_tick && tx.send(PanelMsg::Battery(battery::probe())).is_err() {
+                return;
+            }
+            // Signal strength may change independently of connection state.
+            wifi_elapsed += interval;
+            if wifi_elapsed >= 30 {
+                wifi_elapsed = 0;
+                if let Some((Some(ssid), signal)) = active_wifi_details()
+                    && tx.send(PanelMsg::WifiSignal(ssid, signal)).is_err()
+                {
+                    return;
+                }
+            }
+            // The shell sends refresh events for its own audio controls.
+            // Keep slower polling for volume changes made by other programs.
+            if audio_tick && tx.send(PanelMsg::Audio(probe_audio())).is_err() {
+                return;
+            }
         }
     });
 
@@ -652,6 +753,26 @@ pub(super) fn run_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_indicator_ignores_unrelated_property_changes() {
+        assert!(affects_network_indicator(
+            NETWORK_MANAGER,
+            ["WirelessEnabled"]
+        ));
+        assert!(affects_network_indicator(
+            NETWORK_MANAGER,
+            ["ActiveConnections"]
+        ));
+        assert!(!affects_network_indicator(
+            NETWORK_MANAGER,
+            ["Version", "Devices"]
+        ));
+        assert!(!affects_network_indicator(
+            "org.freedesktop.NetworkManager.Device",
+            ["State"]
+        ));
+    }
 
     #[test]
     fn notify_only_on_wifi_transitions_and_low_battery_off_ac() {

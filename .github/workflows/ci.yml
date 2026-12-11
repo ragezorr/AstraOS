@@ -25,7 +25,7 @@ jobs:
       - name: Install Arch build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            rustup git python pkgconf libinput libxkbcommon mesa pixman seatd wayland \
+            rustup git python gnupg pkgconf libinput libxkbcommon mesa pixman seatd wayland \
             inter-font noto-fonts ttf-jetbrains-mono
 
       - name: Cache Cargo registry and build artifacts
@@ -47,11 +47,12 @@ jobs:
 
       - name: Check shell scripts and version sync
         run: |
-          for script in image/build.sh packages/build-repo.sh scripts/*.sh packages/astra-yay/build-local-repo.sh tests/release.sh; do
+          for script in image/build.sh packages/build-repo.sh scripts/*.sh packages/astra-yay/build-local-repo.sh tests/*.sh; do
             bash -n "$script"
           done
           ./scripts/bump-version.sh --check
           ./tests/release.sh
+          ./tests/release-signing.sh
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked

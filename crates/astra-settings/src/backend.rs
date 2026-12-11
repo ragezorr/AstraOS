@@ -382,6 +382,7 @@ pub fn set_audio_volume(pct: u8) -> Result<(), String> {
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
+        send_ctl("panel-refresh");
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
@@ -398,6 +399,7 @@ pub fn set_audio_mute(mute: bool) -> Result<(), String> {
         .output()
         .map_err(|e| e.to_string())?;
     if out.status.success() {
+        send_ctl("panel-refresh");
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
