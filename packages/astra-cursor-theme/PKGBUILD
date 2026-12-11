@@ -1,6 +1,6 @@
 # Maintainer: AstraOS
 pkgname=astra-cursor-theme
-pkgver=0.6.0
+pkgver=0.6.2
 pkgrel=1
 pkgdesc='AstraOS pointer cursor theme for Wayland and X11'
 arch=('any')
