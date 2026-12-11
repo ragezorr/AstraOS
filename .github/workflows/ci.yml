@@ -5,9 +5,12 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  queue: max
 
 jobs:
   test:
@@ -22,7 +25,7 @@ jobs:
       - name: Install Arch build dependencies
         run: |
           pacman -Syu --noconfirm --needed \
-            rustup pkgconf libinput libxkbcommon mesa pixman seatd wayland \
+            rustup git python pkgconf libinput libxkbcommon mesa pixman seatd wayland \
             inter-font noto-fonts ttf-jetbrains-mono
 
       - name: Cache Cargo registry and build artifacts
@@ -44,8 +47,11 @@ jobs:
 
       - name: Check shell scripts and version sync
         run: |
-          bash -n image/build.sh packages/build-repo.sh scripts/bump-version.sh packages/astra-yay/build-local-repo.sh
+          for script in image/build.sh packages/build-repo.sh scripts/*.sh packages/astra-yay/build-local-repo.sh tests/release.sh; do
+            bash -n "$script"
+          done
           ./scripts/bump-version.sh --check
+          ./tests/release.sh
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --locked
@@ -55,6 +61,7 @@ jobs:
 
   packages:
     name: Build pacman packages
+    if: github.event_name == 'pull_request'
     needs: test
     runs-on: ubuntu-latest
     container:
@@ -85,19 +92,7 @@ jobs:
         run: ./packages/build-repo.sh --repo-name astraos out/repo
 
       - name: Verify package database contents
-        run: |
-          mapfile -t pkgs < <(bsdtar -xOf out/repo/astraos.db.tar.gz '*/desc' | awk '/^%NAME%$/ { getline; print }' | sort)
-          printf 'Packages in astraos.db:\n'
-          printf '  - %s\n' "${pkgs[@]}"
-          for required in \
-            astra-info astra-compositor astra-shell astra-greeter \
-            astra-files astra-terminal astra-settings astra-installer \
-            astra-desktop astra-cursor-theme astra-plymouth-theme; do
-            printf '%s\n' "${pkgs[@]}" | grep -qx "$required" || {
-              printf 'Missing expected package: %s\n' "$required" >&2
-              exit 1
-            }
-          done
+        run: ./scripts/check-repo.sh out/repo
 
       - name: Upload pacman repository artifact
         uses: actions/upload-artifact@v4
@@ -105,3 +100,15 @@ jobs:
           name: astraos-pacman-repo-x86_64
           path: out/repo
           retention-days: 14
+
+  publish:
+    name: Release
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    secrets:
+      ASTRA_GPG_PRIVATE_KEY: ${{ secrets.ASTRA_GPG_PRIVATE_KEY }}
+      ASTRA_GPG_PASSPHRASE: ${{ secrets.ASTRA_GPG_PASSPHRASE }}
+      ASTRA_GPG_KEY_ID: ${{ secrets.ASTRA_GPG_KEY_ID }}

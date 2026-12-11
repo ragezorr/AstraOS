@@ -25,16 +25,19 @@ python3 tests/vm/graphics.py out/astraos-0.6.0-x86_64.iso --usb --native-ui
 
 ## Версионность и релизы на GitHub
 
-Ядро AstraOS использует единую SemVer-версию (`Cargo.toml`, `packages/astraos/PKGBUILD`, `image/archiso/profiledef.sh`). Обновление версии и выпуск тега:
+После каждого push в `main` [CI](.github/workflows/ci.yml) проверяет версии, запускает Clippy и тесты. Затем [Release](.github/workflows/release.yml) выбирает следующий номер патча, собирает и проверяет 11 пакетов, публикует тег `vX.Y.Z` и GitHub Release. В `pacman-x86_64` сначала загружаются пакеты, затем обновляются индексы. Pull request проходит проверки и сборку без публикации.
+
+Тег указывает на отдельный коммит поверх проверенного исходного кода. В нём согласованы версии Cargo, PKGBUILD и профиля ISO. Ветка `main` остаётся на исходном коммите. Например, после `v0.6.1` следующий push выпускает `v0.6.2`. Для воспроизведения конкретной сборки используй её тег. Если публикация оборвалась после отправки тега, перезапусти задание в Actions. Повторный запуск использует тот же номер. Старые версии не заменяют более новый репозиторий.
+
+Для перехода на следующую минорную или мажорную версию укажи номер выше последнего тега перед push. Пример для версии `0.7.0`
 
 ```bash
-./scripts/bump-version.sh 0.7.0
-git commit -am "release: v0.7.0"
-git tag -a v0.7.0 -m "AstraOS 0.7.0"
-git push origin main --tags
+./scripts/bump-version.sh 0.7.0 --with-themes
+git commit -am "release: prepare 0.7.0"
+git push origin main
 ```
 
-При пуше тега `v*.*.*` GitHub Actions (`.github/workflows/release.yml`) проверяет совпадение версий, собирает все раздельные `.pkg.tar.zst`, публикует версионный релиз и обновляет rolling-репозиторий `pacman-x86_64`. Для GPG-подписи пакетов и базы `astraos.db` задай секрет `ASTRA_GPG_PRIVATE_KEY` (и опционально `ASTRA_GPG_KEY_ID`).
+Для ручной сборки доступен `Release → Run workflow`. По умолчанию сохраняется только артефакт. Для подписей пакетов и индексов задай секрет `ASTRA_GPG_PRIVATE_KEY` и при необходимости `ASTRA_GPG_KEY_ID` и `ASTRA_GPG_PASSPHRASE`. Установленная система с подключённым репозиторием обновляется через `sudo pacman -Syu`.
 
 ## Быстрый запуск для разработки
 
