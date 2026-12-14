@@ -703,7 +703,16 @@ pub(crate) fn run_cmd(
     args: &[&str],
     stdin_data: Option<&[u8]>,
 ) -> Result<String, String> {
-    run_command_inner(program, args, stdin_data, false)
+    run_command_inner(program, args, stdin_data, false, &[0])
+}
+
+pub(crate) fn run_cmd_allow_codes(
+    program: &str,
+    args: &[&str],
+    stdin_data: Option<&[u8]>,
+    allowed_codes: &[i32],
+) -> Result<String, String> {
+    run_command_inner(program, args, stdin_data, false, allowed_codes)
 }
 
 fn run_chroot(target: &Path, args: &[&str], stdin_data: Option<&[u8]>) -> Result<String, String> {
@@ -711,7 +720,7 @@ fn run_chroot(target: &Path, args: &[&str], stdin_data: Option<&[u8]>) -> Result
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push(target_str.as_str());
     full_args.extend_from_slice(args);
-    run_command_inner("chroot", &full_args, stdin_data, true)
+    run_command_inner("chroot", &full_args, stdin_data, true, &[0])
 }
 
 fn run_command_inner(
@@ -719,6 +728,7 @@ fn run_command_inner(
     args: &[&str],
     stdin_data: Option<&[u8]>,
     clean_env: bool,
+    allowed_codes: &[i32],
 ) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
@@ -740,17 +750,33 @@ fn run_command_inner(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start {program}: {e}"))?;
-    if let Some(data) = stdin_data
-        && let Some(mut stdin) = child.stdin.take()
-    {
-        stdin
-            .write_all(data)
-            .map_err(|e| format!("failed writing stdin to {program}: {e}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("failed waiting for {program}: {e}"))?;
-    if !output.status.success() {
+    let stdin_pipe = child.stdin.take();
+    let (write_res, output_res) = std::thread::scope(|scope| {
+        let writer = stdin_data.zip(stdin_pipe).map(|(data, mut stdin)| {
+            scope.spawn(move || -> std::io::Result<()> {
+                match stdin.write_all(data) {
+                    Ok(()) => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+                    Err(err) => Err(err),
+                }
+            })
+        });
+        let output = child.wait_with_output();
+        let write_res = match writer {
+            Some(handle) => handle
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked"))),
+            None => Ok(()),
+        };
+        (write_res, output)
+    });
+    let output = output_res.map_err(|e| format!("failed waiting for {program}: {e}"))?;
+    let ok_status = output.status.success()
+        || output
+            .status
+            .code()
+            .is_some_and(|code| allowed_codes.contains(&code));
+    if !ok_status {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
         let detail = if !stderr.trim().is_empty() {
@@ -760,6 +786,7 @@ fn run_command_inner(
         };
         return Err(format!("{program} exited with {}: {detail}", output.status));
     }
+    write_res.map_err(|e| format!("failed writing stdin to {program}: {e}"))?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 

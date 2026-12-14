@@ -1,8 +1,9 @@
 use smithay::{
     delegate_session_lock,
+    input::pointer::MotionEvent,
     output::Output,
     reexports::wayland_server::protocol::wl_output::WlOutput,
-    utils::{SERIAL_COUNTER, Size},
+    utils::{IsAlive, SERIAL_COUNTER, Size},
     wayland::session_lock::{
         LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
     },
@@ -16,14 +17,40 @@ impl SessionLockHandler for Astra {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
-        if self.lock_active {
-            // Already locked; dropping `confirmation` sends `finished` to client.
+        if self.lock_active
+            && self
+                .lock_surfaces
+                .iter()
+                .any(|(_, s)| s.wl_surface().alive())
+        {
+            // Already locked by a live client; dropping `confirmation` sends `finished`.
             return;
         }
         self.lock_active = true;
         self.lock_surfaces.clear();
+        self.pending_screenshot = None;
+        self.overlay_glass = None;
+        self.dock_glass = None;
+        self.dismiss_overlays = true;
+        self.grab_cursor = None;
+        let _ = self.decorations.take_pressed();
+        let serial = SERIAL_COUNTER.next_serial();
         if let Some(keyboard) = self.seat.get_keyboard() {
-            keyboard.set_focus(self, None, SERIAL_COUNTER.next_serial());
+            keyboard.set_focus(self, None, serial);
+        }
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.unset_grab(self, serial, 0);
+            let loc = pointer.current_location();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: loc,
+                    serial,
+                    time: 0,
+                },
+            );
+            pointer.frame(self);
         }
         confirmation.lock();
         self.needs_redraw = true;

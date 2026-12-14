@@ -26,8 +26,12 @@ mod wifi;
 
 enum PopupMessage {
     InitialWifi(NetworkSummary, Vec<WifiNetwork>),
+    WifiNetworks(Vec<WifiNetwork>),
+    WifiToggled(bool, NetworkSummary, Vec<WifiNetwork>),
     InitialSound(AudioSummary, Vec<AudioSink>),
+    SoundUpdated(bool, AudioSummary, Option<Vec<AudioSink>>),
     InitialLowPower(Option<bool>),
+    LowPowerUpdated(bool, Option<bool>),
     Battery(Option<Battery>),
     Connected(WifiNetwork, Result<(), WifiError>),
 }
@@ -294,24 +298,51 @@ impl StatusPopup {
     }
 
     fn set_volume(&mut self, value: u8) -> bool {
-        let ok = set_audio_volume(value);
-        self.audio = probe_audio();
-        ok
+        self.audio.volume_pct = value;
+        self.audio.muted = false;
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                let ok = set_audio_volume(value);
+                let _ = tx.send(PopupMessage::SoundUpdated(ok, probe_audio(), None));
+            });
+            true
+        } else {
+            let ok = set_audio_volume(value);
+            self.audio = probe_audio();
+            ok
+        }
     }
 
     fn activate(&mut self, control: Control) -> Action {
         match control {
             Control::WifiSwitch => {
                 let target = !self.net.wifi_enabled;
-                self.error = !set_wifi_enabled(target);
-                self.net = probe_network();
-                self.wifi_networks = if self.net.wifi_enabled {
-                    probe_wifi_networks(false)
-                } else {
-                    Vec::new()
-                };
+                self.net.wifi_enabled = target;
                 self.show_other_networks = false;
                 self.wifi_offsets = [0; 2];
+                if !target {
+                    self.wifi_networks.clear();
+                }
+                if let Some(tx) = self.tx.clone() {
+                    std::thread::spawn(move || {
+                        let ok = set_wifi_enabled(target);
+                        let net = probe_network();
+                        let networks = if net.wifi_enabled {
+                            probe_wifi_networks(false)
+                        } else {
+                            Vec::new()
+                        };
+                        let _ = tx.send(PopupMessage::WifiToggled(ok, net, networks));
+                    });
+                } else {
+                    self.error = !set_wifi_enabled(target);
+                    self.net = probe_network();
+                    self.wifi_networks = if self.net.wifi_enabled {
+                        probe_wifi_networks(false)
+                    } else {
+                        Vec::new()
+                    };
+                }
                 Action::Redraw
             }
             Control::WifiNetwork(idx) => {
@@ -323,8 +354,15 @@ impl StatusPopup {
             Control::OtherNetworksToggle => {
                 self.show_other_networks = !self.show_other_networks;
                 if self.show_other_networks && self.net.wifi_enabled {
-                    self.wifi_networks = probe_wifi_networks(true);
                     self.wifi_offsets = [0; 2];
+                    if let Some(tx) = self.tx.clone() {
+                        // Active Wi-Fi scan can take 2-5s; run off the Wayland UI thread.
+                        std::thread::spawn(move || {
+                            let _ = tx.send(PopupMessage::WifiNetworks(probe_wifi_networks(true)));
+                        });
+                    } else {
+                        self.wifi_networks = probe_wifi_networks(true);
+                    }
                 }
                 Action::Redraw
             }
@@ -336,23 +374,52 @@ impl StatusPopup {
             }
             Control::LowPower => {
                 if let Some(cur) = self.low_power {
-                    let ok = set_low_power(!cur);
-                    self.error = !ok;
-                    self.low_power = probe_low_power().or(Some(!cur));
+                    let next = !cur;
+                    self.low_power = Some(next);
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            let ok = set_low_power(next);
+                            let _ = tx.send(PopupMessage::LowPowerUpdated(
+                                ok,
+                                probe_low_power().or(Some(next)),
+                            ));
+                        });
+                    } else {
+                        let ok = set_low_power(next);
+                        self.error = !ok;
+                        self.low_power = probe_low_power().or(Some(next));
+                    }
                 }
                 Action::Redraw
             }
             Control::MuteToggle => {
-                self.error = !toggle_audio_mute();
-                self.audio = probe_audio();
+                self.audio.muted = !self.audio.muted;
+                if let Some(tx) = self.tx.clone() {
+                    std::thread::spawn(move || {
+                        let ok = toggle_audio_mute();
+                        let _ = tx.send(PopupMessage::SoundUpdated(ok, probe_audio(), None));
+                    });
+                } else {
+                    self.error = !toggle_audio_mute();
+                    self.audio = probe_audio();
+                }
                 Action::Redraw
             }
             Control::VolumeSlider => Action::Ignore,
             Control::AudioSink(idx) => {
                 if let Some(id) = self.sinks.get(idx).map(|s| s.id) {
-                    self.error = !set_default_audio_sink(id);
-                    self.sinks = probe_audio_sinks();
-                    self.audio = probe_audio();
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            let ok = set_default_audio_sink(id);
+                            let sinks = probe_audio_sinks();
+                            let audio = probe_audio();
+                            let _ = tx.send(PopupMessage::SoundUpdated(ok, audio, Some(sinks)));
+                        });
+                    } else {
+                        self.error = !set_default_audio_sink(id);
+                        self.sinks = probe_audio_sinks();
+                        self.audio = probe_audio();
+                    }
                 }
                 Action::Redraw
             }
@@ -983,6 +1050,17 @@ impl App for StatusPopup {
                 self.net = net;
                 self.wifi_networks = networks;
             }
+            Event::Message(PopupMessage::WifiNetworks(networks)) => {
+                self.wifi_networks = networks;
+            }
+            Event::Message(PopupMessage::WifiToggled(ok, net, networks)) => {
+                self.error = !ok;
+                let mut cache = ShellCache::load();
+                cache.network = net.clone();
+                cache.save();
+                self.net = net;
+                self.wifi_networks = networks;
+            }
             Event::Message(PopupMessage::InitialSound(audio, sinks)) => {
                 let mut cache = ShellCache::load();
                 cache.audio = audio.clone();
@@ -990,7 +1068,21 @@ impl App for StatusPopup {
                 self.audio = audio;
                 self.sinks = sinks;
             }
+            Event::Message(PopupMessage::SoundUpdated(ok, audio, sinks)) => {
+                self.error = !ok;
+                let mut cache = ShellCache::load();
+                cache.audio = audio.clone();
+                cache.save();
+                self.audio = audio;
+                if let Some(sinks) = sinks {
+                    self.sinks = sinks;
+                }
+            }
             Event::Message(PopupMessage::InitialLowPower(low_power)) => {
+                self.low_power = low_power;
+            }
+            Event::Message(PopupMessage::LowPowerUpdated(ok, low_power)) => {
+                self.error = !ok;
                 self.low_power = low_power;
             }
             Event::Message(PopupMessage::Battery(next)) if next != self.battery => {
@@ -1243,10 +1335,7 @@ pub fn run_status_popup(
                     let (audio, sinks) = std::thread::scope(|s| {
                         let a = s.spawn(probe_audio);
                         let k = s.spawn(probe_audio_sinks);
-                        (
-                            a.join().unwrap_or_default(),
-                            k.join().unwrap_or_default(),
-                        )
+                        (a.join().unwrap_or_default(), k.join().unwrap_or_default())
                     });
                     let _ = tx.send(PopupMessage::InitialSound(audio, sinks));
                 });

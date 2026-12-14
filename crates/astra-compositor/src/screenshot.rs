@@ -1,8 +1,4 @@
-use std::{
-    io::Write,
-    os::unix::net::UnixStream,
-    path::{Path, PathBuf},
-};
+use std::{io::Write, os::unix::net::UnixStream, path::PathBuf};
 
 use smithay::{
     backend::{
@@ -35,14 +31,20 @@ pub struct PendingScreenshot {
     pub reply: UnixStream,
 }
 
+pub(crate) struct CapturedFrame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    is_rgba: bool,
+}
+
 pub(crate) trait ScreenshotRenderer: ImportAll + ImportMem + Sized {
     fn capture_scene(
         &mut self,
         output: &Output,
         elements: &[OutputElement<Self>],
         rect: Option<Rectangle<i32, Logical>>,
-        path: &Path,
-    ) -> AppResult<(u32, u32)>
+    ) -> AppResult<CapturedFrame>
     where
         Self::TextureId: 'static;
 }
@@ -52,10 +54,9 @@ fn capture_offscreen<R, B>(
     output: &Output,
     elements: &[OutputElement<R>],
     rect: Option<Rectangle<i32, Logical>>,
-    path: &Path,
     fourcc: Fourcc,
     is_rgba: bool,
-) -> AppResult<(u32, u32)>
+) -> AppResult<CapturedFrame>
 where
     R: Offscreen<B> + Bind<B> + ExportMem + ImportAll + ImportMem,
     R::TextureId: 'static,
@@ -115,15 +116,15 @@ where
     let mut target = renderer.bind(&mut offscreen)?;
     tracker.render_output(renderer, &mut target, 0, &shifted, BACKGROUND)?;
     let mapping = renderer.copy_framebuffer(&target, Rectangle::from_size(buf_size), fourcc)?;
-    let pixels = renderer.map_texture(&mapping)?;
-    let w = capture_phys.size.w as u32;
-    let h = capture_phys.size.h as u32;
-    if is_rgba {
-        astra_ui::save_png_rgba(path, w, h, pixels)?;
-    } else {
-        astra_ui::save_png_bgra(path, w, h, pixels)?;
-    }
-    Ok((w, h))
+    let pixels = renderer.map_texture(&mapping)?.to_vec();
+    let width = capture_phys.size.w as u32;
+    let height = capture_phys.size.h as u32;
+    Ok(CapturedFrame {
+        width,
+        height,
+        pixels,
+        is_rgba,
+    })
 }
 
 impl ScreenshotRenderer for GlesRenderer {
@@ -132,14 +133,12 @@ impl ScreenshotRenderer for GlesRenderer {
         output: &Output,
         elements: &[OutputElement<Self>],
         rect: Option<Rectangle<i32, Logical>>,
-        path: &Path,
-    ) -> AppResult<(u32, u32)> {
+    ) -> AppResult<CapturedFrame> {
         capture_offscreen::<GlesRenderer, GlesTexture>(
             self,
             output,
             elements,
             rect,
-            path,
             Fourcc::Abgr8888,
             true,
         )
@@ -152,14 +151,12 @@ impl ScreenshotRenderer for PixmanRenderer {
         output: &Output,
         elements: &[OutputElement<Self>],
         rect: Option<Rectangle<i32, Logical>>,
-        path: &Path,
-    ) -> AppResult<(u32, u32)> {
+    ) -> AppResult<CapturedFrame> {
         capture_offscreen::<PixmanRenderer, PixmanImage<'static, 'static>>(
             self,
             output,
             elements,
             rect,
-            path,
             Fourcc::Argb8888,
             false,
         )
@@ -177,9 +174,28 @@ pub(crate) fn fulfill_pending_screenshot<R: ScreenshotRenderer>(
     let Some(mut req) = pending else {
         return;
     };
-    match renderer.capture_scene(output, scene_elements, req.rect, &req.path) {
-        Ok((w, h)) => {
-            let _ = writeln!(req.reply, "ok {w} {h}");
+    match renderer.capture_scene(output, scene_elements, req.rect) {
+        Ok(frame) => {
+            std::thread::spawn(move || {
+                let _ = req.reply.set_nonblocking(false);
+                let _ = req
+                    .reply
+                    .set_write_timeout(Some(std::time::Duration::from_millis(500)));
+                let save_res = if frame.is_rgba {
+                    astra_ui::save_png_rgba(&req.path, frame.width, frame.height, &frame.pixels)
+                } else {
+                    astra_ui::save_png_bgra(&req.path, frame.width, frame.height, &frame.pixels)
+                };
+                match save_res {
+                    Ok(()) => {
+                        let _ = writeln!(req.reply, "ok {} {}", frame.width, frame.height);
+                    }
+                    Err(err) => {
+                        eprintln!("AstraOS screenshot save failed: {err}");
+                        let _ = writeln!(req.reply, "err {err}");
+                    }
+                }
+            });
         }
         Err(err) => {
             eprintln!("AstraOS screenshot capture failed: {err}");

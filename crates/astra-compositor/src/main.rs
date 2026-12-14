@@ -57,6 +57,8 @@ struct CalloopData {
     panel_restart: PanelRestart,
     dock_child: Option<Child>,
     launcher_child: Option<Child>,
+    lock_child: Option<Child>,
+    lock_respawn_attempts: u8,
     system_menu_child: Option<Child>,
     dock_menu_child: Option<Child>,
     quick_settings_child: Option<Child>,
@@ -65,12 +67,24 @@ struct CalloopData {
     screenshot_child: Option<Child>,
     pending_banner: Option<std::time::Instant>,
     status_popup_child: Option<(String, Child)>,
+    reaping_children: Vec<Child>,
     exit_with_client: bool,
 }
 
 impl CalloopData {
+    fn kill_async(&mut self, mut child: Child) {
+        let _ = child.kill();
+        if matches!(child.try_wait(), Ok(None)) {
+            self.reaping_children.push(child);
+        }
+    }
+
     fn reap_panel_overlays(&mut self) {
+        self.reaping_children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
         for slot in [
+            &mut self.dock_child,
+            &mut self.launcher_child,
             &mut self.system_menu_child,
             &mut self.dock_menu_child,
             &mut self.quick_settings_child,
@@ -95,6 +109,7 @@ impl CalloopData {
     }
 
     fn close_panel_overlays(&mut self) {
+        let mut to_kill = Vec::new();
         for slot in [
             &mut self.system_menu_child,
             &mut self.dock_menu_child,
@@ -103,14 +118,15 @@ impl CalloopData {
             &mut self.notification_banner_child,
             &mut self.screenshot_child,
         ] {
-            if let Some(mut child) = slot.take() {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Some(child) = slot.take() {
+                to_kill.push(child);
             }
         }
-        if let Some((_, mut child)) = self.status_popup_child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some((_, child)) = self.status_popup_child.take() {
+            to_kill.push(child);
+        }
+        for child in to_kill {
+            self.kill_async(child);
         }
         if self.state.overlay_glass.take().is_some() {
             self.state.needs_redraw = true;
@@ -271,10 +287,9 @@ impl CalloopData {
         if std::mem::take(&mut self.state.dismiss_overlays) {
             self.close_panel_overlays();
         } else if std::mem::take(&mut self.state.dismiss_dock_menu)
-            && let Some(mut child) = self.dock_menu_child.take()
+            && let Some(child) = self.dock_menu_child.take()
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            self.kill_async(child);
             if self
                 .state
                 .overlay_glass
@@ -345,15 +360,13 @@ impl CalloopData {
             && can_open_overlay
         {
             if self.screenshot_child.is_some() && mode == "toggle" {
-                if let Some(mut child) = self.screenshot_child.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if let Some(child) = self.screenshot_child.take() {
+                    self.kill_async(child);
                 }
             } else {
                 self.close_panel_overlays();
-                if let Some(mut child) = self.screenshot_child.take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if let Some(child) = self.screenshot_child.take() {
+                    self.kill_async(child);
                 }
                 let args = if mode == "toggle" {
                     vec!["--screenshot".to_owned()]
@@ -413,11 +426,33 @@ impl CalloopData {
         let active_overlay = self.active_panel_overlay_name();
         self.state.set_active_panel_overlay(active_overlay);
         self.state.publish_panel();
+        if self
+            .lock_child
+            .as_mut()
+            .is_some_and(|child| !matches!(child.try_wait(), Ok(None)))
+        {
+            self.lock_child = None;
+            if self.state.lock_active && self.lock_respawn_attempts < 5 {
+                self.lock_respawn_attempts += 1;
+                eprintln!(
+                    "AstraOS Lock exited while session remained locked; respawning ({}/5)",
+                    self.lock_respawn_attempts
+                );
+                match self.state.spawn_shell_mode("--lock") {
+                    Ok(process) => self.lock_child = Some(process),
+                    Err(error) => eprintln!("Could not respawn AstraOS Lock: {error}"),
+                }
+            }
+        }
+        if !self.state.lock_active {
+            self.lock_respawn_attempts = 0;
+        }
         if self.state.open_lock {
             self.state.open_lock = false;
-            if !self.state.greeter_mode && !self.state.lock_active {
+            if !self.state.greeter_mode && !self.state.lock_active && self.lock_child.is_none() {
+                self.lock_respawn_attempts = 0;
                 match self.state.spawn_shell_mode("--lock") {
-                    Ok(process) => self.children.push(process),
+                    Ok(process) => self.lock_child = Some(process),
                     Err(error) => eprintln!("Could not launch AstraOS Lock: {error}"),
                 }
             }
@@ -569,6 +604,8 @@ fn main() -> AppResult {
         panel_restart: PanelRestart::default(),
         dock_child: None,
         launcher_child: None,
+        lock_child: None,
+        lock_respawn_attempts: 0,
         system_menu_child: None,
         dock_menu_child: None,
         quick_settings_child: None,
@@ -577,6 +614,7 @@ fn main() -> AppResult {
         screenshot_child: None,
         pending_banner: None,
         status_popup_child: None,
+        reaping_children: Vec::new(),
         exit_with_client: opts.exit_with_client,
     };
     if opts.use_drm {

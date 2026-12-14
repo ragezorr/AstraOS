@@ -30,22 +30,33 @@ impl CompositorHandler for Astra {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        self.needs_redraw = true;
         on_commit_buffer_handler::<Self>(surface);
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        let mut is_minimized = false;
         if !is_sync_subsurface(surface) {
-            let mut root = surface.clone();
-            while let Some(parent) = get_parent(&root) {
-                root = parent;
-            }
             if let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == &root)
-                .or_else(|| self.minimized_window(&root))
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
                 window.on_commit();
+            } else if let Some(window) = self.minimized_window(&root) {
+                is_minimized = true;
+                window.on_commit();
             }
-        };
+        }
+        if !is_minimized
+            && (!self.lock_active
+                || self
+                    .lock_surfaces
+                    .iter()
+                    .any(|(_, s)| s.wl_surface() == &root))
+        {
+            self.needs_redraw = true;
+        }
 
         xdg_shell::handle_commit(&mut self.popups, &mut self.space, surface);
         layer_shell::handle_commit(self, surface);

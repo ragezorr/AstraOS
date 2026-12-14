@@ -2270,7 +2270,10 @@ fn render_panel_catalog(
     locale: &str,
 ) -> Result<OffscreenSurface, Box<dyn std::error::Error>> {
     let messages = Messages::new(locale);
-    let clock_label = format!("{}  10:18", astra_i18n::format_date_parts(locale, 1, 14, 12));
+    let clock_label = format!(
+        "{}  10:18",
+        astra_i18n::format_date_parts(locale, 1, 14, 12)
+    );
     let clock_name = messages.get("shell-notification-center");
     let names = [
         messages.get("shell-apps"),
@@ -2298,7 +2301,15 @@ fn render_panel_catalog(
             });
             style.draw_background(canvas, row);
             let mut x = row.0 + Metrics::SPACE_SM;
-            let specs: [(Option<&str>, Option<UiIcon>, bool, bool, bool, ControlState); 10] = [
+            type PanelPreviewItem<'a> = (
+                Option<&'a str>,
+                Option<UiIcon>,
+                bool,
+                bool,
+                bool,
+                ControlState,
+            );
+            let specs: [PanelPreviewItem<'_>; 10] = [
                 (
                     Some("AstraOS"),
                     Some(UiIcon::AstraMark),
@@ -2415,7 +2426,12 @@ fn render_panel_catalog(
             draw_panel_item(
                 canvas,
                 &mut a11y,
-                Rect(row.0 + row.2 - Metrics::SPACE_SM - clock_w, y, clock_w, PANEL_HEIGHT),
+                Rect(
+                    row.0 + row.2 - Metrics::SPACE_SM - clock_w,
+                    y,
+                    clock_w,
+                    PANEL_HEIGHT,
+                ),
                 &PanelItemSpec {
                     id: WidgetId(1 + (index * names.len() + 10) as u64),
                     name: &names[10],

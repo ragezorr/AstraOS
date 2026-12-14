@@ -366,6 +366,8 @@ pub(crate) fn parse_overlay_glass_cmd(value: &str) -> Option<OverlayGlassCmd> {
 pub(crate) trait DockGlassRenderer: ImportAll + ImportMem + Sized {
     type Glass: Default;
 
+    fn clear_patch(_glass: &mut Self::Glass) {}
+
     fn dock_backdrop(
         &mut self,
         glass: &mut Self::Glass,
@@ -400,11 +402,11 @@ pub(crate) fn insert_backdrop<R: DockGlassRenderer>(
     R::TextureId: 'static,
 {
     let Some(spec) = spec else {
-        *glass = R::Glass::default();
+        R::clear_patch(glass);
         return;
     };
     let Some((dock, region)) = dock_region(output) else {
-        *glass = R::Glass::default();
+        R::clear_patch(glass);
         return;
     };
     let Some(index) = elements.iter().position(|element| element.id() == &dock) else {
@@ -426,11 +428,11 @@ pub(crate) fn insert_overlay_backdrop<R: DockGlassRenderer>(
     R::TextureId: 'static,
 {
     let Some(spec) = spec else {
-        *glass = R::Glass::default();
+        R::clear_patch(glass);
         return;
     };
     let Some((surface_id, region)) = overlay_region(output, spec) else {
-        *glass = R::Glass::default();
+        R::clear_patch(glass);
         return;
     };
     let Some(index) = elements
@@ -601,7 +603,7 @@ impl DockGlassRenderer for PixmanRenderer {
 
 #[derive(Default)]
 pub(crate) struct GlassCache {
-    shader_h: Option<GlesTexProgram>,
+    shader_blur: Option<GlesTexProgram>,
     shader: Option<GlesTexProgram>,
     patch: Option<Patch>,
     failed: bool,
@@ -611,6 +613,7 @@ struct Patch {
     region: GlassRegion,
     source: GlesTexture,
     blur_h: GlesTexture,
+    blur_v: GlesTexture,
     filtered: GlesTexture,
     tracker: OutputDamageTracker,
     spec: DockGlassSpec,
@@ -619,6 +622,10 @@ struct Patch {
 
 impl DockGlassRenderer for GlesRenderer {
     type Glass = GlassCache;
+
+    fn clear_patch(glass: &mut GlassCache) {
+        glass.patch = None;
+    }
 
     fn dock_backdrop(
         &mut self,
@@ -651,17 +658,18 @@ impl GlassCache {
         spec: DockGlassSpec,
     ) -> AppResult<TextureRenderElement<GlesTexture>> {
         let Self {
-            shader_h,
+            shader_blur,
             shader,
             patch,
             ..
         } = self;
-        let shader_h = match shader_h {
+        let shader_blur = match shader_blur {
             Some(shader) => shader,
-            None => shader_h.insert(renderer.compile_custom_texture_shader(
+            None => shader_blur.insert(renderer.compile_custom_texture_shader(
                 include_str!("dock_glass_blur_h.glsl"),
                 &[
                     UniformName::new("capture_size", UniformType::_2f),
+                    UniformName::new("blur_dir", UniformType::_2f),
                     UniformName::new("output_scale", UniformType::_1f),
                     UniformName::new("blur_sigma", UniformType::_1f),
                 ],
@@ -695,25 +703,54 @@ impl GlassCache {
         };
         let is_dock = region.masks.is_empty();
         let output_phys = region.output_body;
+        let capture_buf_size = region
+            .capture
+            .size
+            .to_logical(1)
+            .to_buffer(1, Transform::Normal);
+        let output_buf_size = output_phys
+            .size
+            .to_logical(1)
+            .to_buffer(1, Transform::Normal);
+        let mut region_changed = false;
         let patch = match patch {
-            Some(patch) if patch.region == region => patch,
+            Some(existing) => {
+                if existing.region != region {
+                    region_changed = true;
+                    if existing.region.capture.size != region.capture.size {
+                        existing.source =
+                            renderer.create_buffer(Fourcc::Argb8888, capture_buf_size)?;
+                        existing.blur_h =
+                            renderer.create_buffer(Fourcc::Argb8888, capture_buf_size)?;
+                        existing.blur_v =
+                            renderer.create_buffer(Fourcc::Argb8888, capture_buf_size)?;
+                    }
+                    if existing.region.output_body.size != output_phys.size {
+                        existing.filtered =
+                            renderer.create_buffer(Fourcc::Argb8888, output_buf_size)?;
+                    }
+                    if existing.region.capture != region.capture
+                        || existing.region.scale != region.scale
+                    {
+                        existing.tracker = OutputDamageTracker::new(
+                            region.capture.size,
+                            region.scale,
+                            Transform::Normal,
+                        );
+                        existing.ready = None;
+                    }
+                    existing.region = region.clone();
+                }
+                existing
+            }
             other => {
-                let capture_buf_size = region
-                    .capture
-                    .size
-                    .to_logical(1)
-                    .to_buffer(1, Transform::Normal);
+                region_changed = true;
                 other.insert(Patch {
                     region: region.clone(),
                     source: renderer.create_buffer(Fourcc::Argb8888, capture_buf_size)?,
                     blur_h: renderer.create_buffer(Fourcc::Argb8888, capture_buf_size)?,
-                    filtered: renderer.create_buffer(
-                        Fourcc::Argb8888,
-                        output_phys
-                            .size
-                            .to_logical(1)
-                            .to_buffer(1, Transform::Normal),
-                    )?,
+                    blur_v: renderer.create_buffer(Fourcc::Argb8888, capture_buf_size)?,
+                    filtered: renderer.create_buffer(Fourcc::Argb8888, output_buf_size)?,
                     tracker: OutputDamageTracker::new(
                         region.capture.size,
                         region.scale,
@@ -740,15 +777,18 @@ impl GlassCache {
                 )
             })
             .collect();
-        let changed =
-            patch.ready.is_none() || patch.tracker.damage_output(1, &shifted)?.0.is_some();
-        if changed {
+        let source_changed = {
+            let age = if patch.ready.is_none() { 0 } else { 1 };
             let mut target = renderer.bind(&mut patch.source)?;
-            patch
-                .tracker
-                .render_output(renderer, &mut target, 0, &shifted, BACKGROUND)?;
-        }
-        if changed || patch.spec != spec || patch.ready.is_none() {
+            let render_res =
+                patch
+                    .tracker
+                    .render_output(renderer, &mut target, age, &shifted, BACKGROUND)?;
+            patch.ready.is_none() || render_res.damage.is_some()
+        };
+        let needs_refilter =
+            source_changed || region_changed || patch.spec != spec || patch.ready.is_none();
+        if needs_refilter {
             patch.spec = spec;
             let material = if is_dock {
                 dock_material(spec)
@@ -763,6 +803,8 @@ impl GlassCache {
                 Transform::Normal,
                 &region.capture.size.to_f64().to_logical(1.0),
             );
+            let capture_size_f = (region.capture.size.w as f32, region.capture.size.h as f32);
+            // Pass 1: Horizontal separable 25-tap Gaussian blur (source -> blur_h).
             {
                 let mut target = renderer.bind(&mut patch.blur_h)?;
                 let mut frame =
@@ -776,18 +818,41 @@ impl GlassCache {
                     &[],
                     Transform::Normal,
                     1.0,
-                    Some(shader_h),
+                    Some(shader_blur),
                     &[
-                        Uniform::new(
-                            "capture_size",
-                            (region.capture.size.w as f32, region.capture.size.h as f32),
-                        ),
+                        Uniform::new("capture_size", capture_size_f),
+                        Uniform::new("blur_dir", (1.0f32, 0.0f32)),
                         Uniform::new("output_scale", region.scale as f32),
                         Uniform::new("blur_sigma", material.blur_sigma),
                     ],
                 )?;
                 let _ = frame.finish()?;
             }
+            // Pass 2: Vertical separable 25-tap Gaussian blur (blur_h -> blur_v).
+            {
+                let mut target = renderer.bind(&mut patch.blur_v)?;
+                let mut frame =
+                    renderer.render(&mut target, region.capture.size, Transform::Normal)?;
+                frame.clear([0.0; 4].into(), &[capture_rect])?;
+                frame.render_texture_from_to(
+                    &patch.blur_h,
+                    capture_source,
+                    capture_rect,
+                    &[capture_rect],
+                    &[],
+                    Transform::Normal,
+                    1.0,
+                    Some(shader_blur),
+                    &[
+                        Uniform::new("capture_size", capture_size_f),
+                        Uniform::new("blur_dir", (0.0f32, 1.0f32)),
+                        Uniform::new("output_scale", region.scale as f32),
+                        Uniform::new("blur_sigma", material.blur_sigma),
+                    ],
+                )?;
+                let _ = frame.finish()?;
+            }
+            // Pass 3: Liquid Glass refraction + bevel + material sampling pre-blurred `blur_v`.
             let mut target = renderer.bind(&mut patch.filtered)?;
             let mut frame = renderer.render(&mut target, output_phys.size, Transform::Normal)?;
             frame.clear([0.0; 4].into(), &[Rectangle::from_size(output_phys.size)])?;
@@ -821,7 +886,7 @@ impl GlassCache {
                         &region.capture.size.to_f64().to_logical(1.0),
                     );
                 frame.render_texture_from_to(
-                    &patch.blur_h,
+                    &patch.blur_v,
                     source,
                     destination,
                     &[Rectangle::from_size(draw_phys.size)],
@@ -830,10 +895,7 @@ impl GlassCache {
                     1.0,
                     Some(shader),
                     &[
-                        Uniform::new(
-                            "capture_size",
-                            (region.capture.size.w as f32, region.capture.size.h as f32),
-                        ),
+                        Uniform::new("capture_size", capture_size_f),
                         Uniform::new("body_origin", (origin.x as f32, origin.y as f32)),
                         Uniform::new("body_size", (body.size.w as f32, body.size.h as f32)),
                         Uniform::new("output_scale", region.scale as f32),
@@ -974,15 +1036,19 @@ mod tests {
 
     #[test]
     fn two_pass_gaussian_shaders_stay_synchronized() {
-        let horiz = include_str!("dock_glass_blur_h.glsl");
-        let vert = include_str!("dock_glass.glsl");
-        for src in [horiz, vert] {
-            assert!(src.contains("#version 100"));
-            assert!(src.contains("for (int i = 1; i <= 12; i++)"));
-            assert!(src.contains("uniform float blur_sigma;"));
-        }
-        assert!(vert.contains("blur_vertical("));
-        assert!(vert.contains("refracted_at("));
-        assert!(vert.contains("bubble_arrow"));
+        let blur = include_str!("dock_glass_blur_h.glsl");
+        let glass = include_str!("dock_glass.glsl");
+        assert!(blur.contains("#version 100"));
+        assert!(blur.contains("uniform vec2 blur_dir;"));
+        assert!(blur.contains("for (int i = 1; i <= 12; i++)"));
+        assert!(blur.contains("uniform float blur_sigma;"));
+        assert!(glass.contains("#version 100"));
+        assert!(
+            !glass.contains("blur_vertical("),
+            "refraction pass must sample pre-blurred texture instead of running vertical blur per SSAA/chroma tap"
+        );
+        assert!(glass.contains("-sd_lens > band + 1.0"));
+        assert!(glass.contains("refracted_at("));
+        assert!(glass.contains("bubble_arrow"));
     }
 }

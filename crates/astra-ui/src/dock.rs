@@ -1087,7 +1087,7 @@ fn draw_dock_label(
             let gap = SMALL_SPACING + DOCK_TIP_HEIGHT;
             let x = far_side + gap;
             let limit = viewport.0 + viewport.2 - x - EDGE;
-            if limit < 24 {
+            if limit < 24 || viewport.3 < BODY_HEIGHT + 2 * EDGE {
                 return;
             }
             let text_w = canvas.measure_text(label, Face::Interface, TEXT_SIZE);
@@ -1129,7 +1129,7 @@ fn draw_dock_label(
             let far_side = dock_bounds.0.min(icon_rect.0);
             let gap = SMALL_SPACING + DOCK_TIP_HEIGHT;
             let avail = far_side - gap - viewport.0 - EDGE;
-            if avail < 24 {
+            if avail < 24 || viewport.3 < BODY_HEIGHT + 2 * EDGE {
                 return;
             }
             let text_w = canvas.measure_text(label, Face::Interface, TEXT_SIZE);

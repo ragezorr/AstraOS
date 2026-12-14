@@ -1,11 +1,15 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
-/// RAII guard that creates the private install root and unmounts all mounts in reverse order.
+static MOUNT_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard that creates a unique private install root and unmounts all mounts in reverse order.
 pub struct MountGuard {
     root: PathBuf,
     mounts: Vec<PathBuf>,
@@ -15,13 +19,22 @@ pub struct MountGuard {
 impl MountGuard {
     pub fn new() -> Result<Self, String> {
         let pid = std::process::id();
-        let root = PathBuf::from(format!("/run/astra-install.{pid}"));
-        if root.exists() {
-            fs::remove_dir_all(&root)
-                .map_err(|e| format!("failed to reset {}: {e}", root.display()))?;
+        let mut root = None;
+        for _ in 0..64 {
+            let seq = MOUNT_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = PathBuf::from(format!("/run/astra-install.{pid}.{seq}"));
+            match fs::create_dir(&candidate) {
+                Ok(()) => {
+                    root = Some(candidate);
+                    break;
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!("failed to create {}: {err}", candidate.display()));
+                }
+            }
         }
-        fs::create_dir_all(&root)
-            .map_err(|e| format!("failed to create {}: {e}", root.display()))?;
+        let root = root.ok_or_else(|| "failed to allocate unique install mount root".to_owned())?;
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("failed to set permissions on {}: {e}", root.display()))?;
         Ok(Self {
@@ -48,7 +61,23 @@ impl MountGuard {
         } else if let Some(fs_name) = fstype {
             options.extend(["-t", fs_name]);
         }
-        self.mount_with_options(source, target, &options)
+        self.mount_with_options(source, target, &options)?;
+        if bind {
+            let output = Command::new("mount")
+                .args(["--make-rslave"])
+                .arg(target)
+                .output()
+                .map_err(|e| format!("failed to mark {} rslave: {e}", target.display()))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!(
+                    "mount --make-rslave {} failed: {}",
+                    target.display(),
+                    stderr.trim()
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn mount_read_only(
@@ -92,13 +121,17 @@ impl MountGuard {
             return Ok(());
         }
         let mut first_err: Option<String> = None;
+        let mut remaining = Vec::new();
         while let Some(path) = self.mounts.pop() {
-            if let Err(err) = unmount_with_retry(&path)
-                && first_err.is_none()
-            {
-                first_err = Some(err);
+            if let Err(err) = unmount_with_retry(&path) {
+                remaining.push(path);
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
+        remaining.reverse();
+        self.mounts = remaining;
         if first_err.is_none()
             && self.root.exists()
             && let Err(err) = fs::remove_dir(&self.root)
@@ -118,8 +151,11 @@ impl MountGuard {
 
 impl Drop for MountGuard {
     fn drop(&mut self) {
-        if !self.cleaned {
-            let _ = self.unmount_all();
+        if !self.cleaned && self.unmount_all().is_err() {
+            for path in self.mounts.drain(..).rev() {
+                let _ = Command::new("umount").args(["-l"]).arg(&path).output();
+            }
+            let _ = fs::remove_dir(&self.root);
         }
     }
 }

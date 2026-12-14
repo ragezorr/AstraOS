@@ -405,7 +405,7 @@ impl GreeterApp {
             self.focus.borrow_mut().focus(ids::USERNAME);
             return Action::Redraw;
         }
-        let pass = self.password.text().to_owned();
+        let mut pass = self.password.text().to_owned();
         if pass.is_empty() {
             self.error_message = Some(self.messages.get("greeter-err-empty-password"));
             self.focus.borrow_mut().focus(ids::PASSWORD);
@@ -441,7 +441,14 @@ impl GreeterApp {
                 }
                 Err(err) => AuthOutcome::ServiceError(err),
             };
-            drop(pass);
+            // SAFETY: zeroing valid UTF-8 bytes with 0x00 and immediately clearing before drop.
+            unsafe {
+                for byte in pass.as_bytes_mut() {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            pass.clear();
             let _ = sender.send(GreeterMessage::AuthFinished(outcome));
         });
         Action::Redraw
@@ -578,7 +585,7 @@ impl App for GreeterApp {
             }
             Event::Message(GreeterMessage::AuthFinished(outcome)) => {
                 self.signing_in = false;
-                self.password.set_text("");
+                self.password.clear_secret();
                 self.password.on_blur();
                 match outcome {
                     AuthOutcome::Started => {

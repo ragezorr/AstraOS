@@ -1,10 +1,13 @@
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
-    fs::{OFlags, fcntl_getfl, fcntl_setfl},
+    fd::{AsFd, OwnedFd},
+    fs::{OFlags, fcntl_getfl, fcntl_setfl, inotify},
+    io::Errno,
 };
 use std::{
     io::{Read, Write},
-    path::Path,
+    mem::MaybeUninit,
+    path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
@@ -22,8 +25,9 @@ use smithay_client_toolkit::{
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{
-            EventLoop, LoopHandle,
+            EventLoop, Interest, LoopHandle, Mode, PostAction,
             channel::{self, Channel, Sender},
+            generic::Generic,
             timer::{TimeoutAction, Timer},
         },
         calloop_wayland_source::WaylandSource,
@@ -127,6 +131,7 @@ enum HostSurface {
         lock: SessionLock,
         surfaces: Vec<(WlOutput, SessionLockSurface)>,
         primary: Option<SessionLockSurface>,
+        secondary_buffers: Vec<(WlSurface, Buffer)>,
     },
 }
 
@@ -168,6 +173,7 @@ struct FileStamp {
 }
 
 struct AppearanceWatcher {
+    user_path: Option<PathBuf>,
     user_stamp: Option<FileStamp>,
     sys_stamp: Option<FileStamp>,
     last: Appearance,
@@ -175,15 +181,17 @@ struct AppearanceWatcher {
 
 impl AppearanceWatcher {
     fn new() -> Self {
+        let user_path = Appearance::user_path();
         Self {
-            user_stamp: Appearance::user_path().as_deref().and_then(file_stamp),
+            user_stamp: user_path.as_deref().and_then(file_stamp),
             sys_stamp: file_stamp(Path::new("/etc/astraos/appearance.toml")),
+            user_path,
             last: Appearance::current(),
         }
     }
 
     fn poll(&mut self) -> Option<Appearance> {
-        let user_stamp = Appearance::user_path().as_deref().and_then(file_stamp);
+        let user_stamp = self.user_path.as_deref().and_then(file_stamp);
         let sys_stamp = file_stamp(Path::new("/etc/astraos/appearance.toml"));
         if user_stamp == self.user_stamp && sys_stamp == self.sys_stamp {
             return None;
@@ -196,6 +204,53 @@ impl AppearanceWatcher {
             Some(current)
         } else {
             None
+        }
+    }
+}
+
+fn arm_appearance_watches(fd: impl AsFd, user_path: Option<&Path>) -> bool {
+    let flags = inotify::WatchFlags::ONLYDIR
+        | inotify::WatchFlags::CLOSE_WRITE
+        | inotify::WatchFlags::CREATE
+        | inotify::WatchFlags::DELETE
+        | inotify::WatchFlags::MOVED_TO
+        | inotify::WatchFlags::MOVED_FROM
+        | inotify::WatchFlags::DELETE_SELF
+        | inotify::WatchFlags::MOVE_SELF;
+    let mut armed = false;
+    for path in [user_path, Some(Path::new("/etc/astraos/appearance.toml"))]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(parent) = path.parent() {
+            for ancestor in parent.ancestors() {
+                if inotify::add_watch(&fd, ancestor, flags).is_ok() {
+                    armed = true;
+                    break;
+                }
+            }
+        }
+    }
+    armed
+}
+
+fn init_appearance_inotify(user_path: Option<&Path>) -> Option<OwnedFd> {
+    let fd = inotify::init(inotify::CreateFlags::CLOEXEC | inotify::CreateFlags::NONBLOCK).ok()?;
+    if arm_appearance_watches(&fd, user_path) {
+        Some(fd)
+    } else {
+        None
+    }
+}
+
+fn drain_inotify_fd(fd: impl AsFd) {
+    let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+    loop {
+        match rustix::io::read(&fd, &mut buf) {
+            Ok((read, _)) if !read.is_empty() => continue,
+            Ok(_) => break,
+            Err(Errno::INTR) => continue,
+            Err(_) => break,
         }
     }
 }
@@ -325,6 +380,7 @@ pub fn run_lock<A: App + 'static>(app: A, messages: Channel<A::Message>) -> Resu
             lock,
             surfaces: Vec::new(),
             primary: None,
+            secondary_buffers: Vec::new(),
         },
         (1280, 800),
         app,
@@ -371,18 +427,37 @@ fn run_host<A: App + 'static>(
             }
         })
         .map_err(|error| error.error)?;
-    handle
-        .insert_source(
-            Timer::from_duration(Duration::from_millis(APPEARANCE_POLL_MS)),
-            |_, _, host: &mut Host<A>| {
-                if let Some(next) = host.appearance_watcher.poll() {
-                    let action = host.app.event(Event::AppearanceChanged(next));
-                    host.action(action, None, 0);
-                }
-                TimeoutAction::ToDuration(Duration::from_millis(APPEARANCE_POLL_MS))
-            },
-        )
-        .map_err(|error| error.error)?;
+    let appearance_watcher = AppearanceWatcher::new();
+    if let Some(inotify_fd) = init_appearance_inotify(appearance_watcher.user_path.as_deref()) {
+        handle
+            .insert_source(
+                Generic::new(inotify_fd, Interest::READ, Mode::Level),
+                |_, fd, host: &mut Host<A>| {
+                    drain_inotify_fd(&**fd);
+                    let _ =
+                        arm_appearance_watches(&**fd, host.appearance_watcher.user_path.as_deref());
+                    if let Some(next) = host.appearance_watcher.poll() {
+                        let action = host.app.event(Event::AppearanceChanged(next));
+                        host.action(action, None, 0);
+                    }
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|error| error.error)?;
+    } else {
+        handle
+            .insert_source(
+                Timer::from_duration(Duration::from_millis(APPEARANCE_POLL_MS)),
+                |_, _, host: &mut Host<A>| {
+                    if let Some(next) = host.appearance_watcher.poll() {
+                        let action = host.app.event(Event::AppearanceChanged(next));
+                        host.action(action, None, 0);
+                    }
+                    TimeoutAction::ToDuration(Duration::from_millis(APPEARANCE_POLL_MS))
+                },
+            )
+            .map_err(|error| error.error)?;
+    }
 
     let mut host = Host {
         app,
@@ -419,7 +494,7 @@ fn run_host<A: App + 'static>(
         data_device: None,
         selection: None,
         request_in_flight: false,
-        appearance_watcher: AppearanceWatcher::new(),
+        appearance_watcher,
         input_region: None,
     };
     while !host.closed {
@@ -585,6 +660,7 @@ impl<A: App + 'static> Host<A> {
             lock,
             surfaces,
             primary,
+            ..
         } = &mut self.surface
         {
             for output in self.outputs.outputs() {
@@ -709,9 +785,12 @@ impl<A: App + 'static> CompositorHandler for Host<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &WlSurface,
+        surface: &WlSurface,
         scale: i32,
     ) {
+        if self.surface.primary_wl_surface() != Some(surface) {
+            return;
+        }
         let scale = scale.clamp(1, 4);
         if self.scale != scale {
             self.scale = scale;
@@ -902,10 +981,43 @@ impl<A: App + 'static> SessionLockHandler for Host<A> {
     ) {
         let (w, h) = configure.new_size;
         let new_size = (w.clamp(1, 4096) as i32, h.clamp(1, 4096) as i32);
-        if let HostSurface::Lock { primary, .. } = &mut self.surface
-            && primary.is_none()
-        {
-            *primary = Some(surface);
+        let is_primary = if let HostSurface::Lock { primary, .. } = &mut self.surface {
+            if primary.is_none() {
+                *primary = Some(surface.clone());
+                true
+            } else {
+                primary
+                    .as_ref()
+                    .is_some_and(|p| p.wl_surface() == surface.wl_surface())
+            }
+        } else {
+            false
+        };
+        if !is_primary {
+            let wl = surface.wl_surface().clone();
+            if let Ok((buffer, pixels)) =
+                self.pool
+                    .create_buffer(new_size.0, new_size.1, new_size.0 * 4, Format::Xrgb8888)
+            {
+                // Solid neutral dark backdrop for secondary locked outputs so they satisfy
+                // ext-session-lock-v1 buffer-size protocol rules without clobbering primary.
+                for px in pixels.as_chunks_mut::<4>().0 {
+                    *px = [0x1c, 0x16, 0x14, 0xff];
+                }
+                wl.set_buffer_scale(1);
+                wl.damage_buffer(0, 0, new_size.0, new_size.1);
+                if buffer.attach_to(&wl).is_ok() {
+                    wl.commit();
+                    if let HostSurface::Lock {
+                        secondary_buffers, ..
+                    } = &mut self.surface
+                    {
+                        secondary_buffers.retain(|(s, _)| s != &wl);
+                        secondary_buffers.push((wl, buffer));
+                    }
+                }
+            }
+            return;
         }
         if !self.configured || new_size != self.size {
             self.size = new_size;

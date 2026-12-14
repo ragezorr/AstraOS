@@ -226,23 +226,42 @@ where
     data.launch_initial_client();
     data.update_clients()?;
 
+    let frame_interval =
+        Duration::from_secs_f64((1000.0 / (mode.refresh.max(1) as f64)).clamp(0.004, 0.05));
+    let mut last_frame_sent = std::time::Instant::now()
+        .checked_sub(frame_interval)
+        .unwrap_or_else(std::time::Instant::now);
+    let mut deferred_frame_deadline: Option<std::time::Instant> = None;
+
     while data.state.running {
         match session_change.take() {
             Some(SessionChange::Pause) => {
                 device.pause();
                 active = false;
+                deferred_frame_deadline = None;
             }
             Some(SessionChange::Activate) => {
-                device.activate(false)?;
+                if let Err(err) = device.activate(true) {
+                    eprintln!("DRM device activate failed: {err}");
+                }
+                let _ = surface.frame_submitted();
                 surface.reset_buffers();
+                if let Err(err) = surface.surface().reset_state() {
+                    eprintln!("DRM surface reset_state failed: {err}");
+                }
+                tracker = OutputDamageTracker::from_output(&output);
                 active = true;
                 pending = false;
+                presented.set(false);
+                deferred_frame_deadline = None;
                 data.state.needs_redraw = true;
             }
             None => (),
         }
         if active && presented.replace(false) && surface.frame_submitted()?.is_some() {
             pending = false;
+            deferred_frame_deadline = None;
+            last_frame_sent = std::time::Instant::now();
             data.state.send_frames(&output);
             if !announced {
                 println!(
@@ -251,6 +270,15 @@ where
                 );
                 announced = true;
             }
+        }
+        if active
+            && !pending
+            && let Some(deadline) = deferred_frame_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            deferred_frame_deadline = None;
+            last_frame_sent = std::time::Instant::now();
+            data.state.send_frames(&output);
         }
         if active && !pending && std::mem::take(&mut data.state.needs_redraw) {
             let point = data
@@ -337,18 +365,34 @@ where
                 )?
             };
             if let Some(damage) = result.damage {
-                result.sync.wait()?;
-                surface.queue_buffer(None, Some(damage.clone()), ())?;
+                surface.queue_buffer(Some(result.sync), Some(damage.clone()), ())?;
                 pending = true;
+                deferred_frame_deadline = None;
             } else {
-                data.state.send_frames(&output);
+                // Pace frame callbacks when a commit produced zero visible damage instead of
+                // spinning at 100% CPU in an unthrottled client commit loop.
+                let now = std::time::Instant::now();
+                if now.saturating_duration_since(last_frame_sent) >= frame_interval {
+                    last_frame_sent = now;
+                    deferred_frame_deadline = None;
+                    data.state.send_frames(&output);
+                } else {
+                    deferred_frame_deadline = Some(last_frame_sent + frame_interval);
+                }
             }
         }
         data.update_clients()?;
         if !data.state.running {
             break;
         }
-        let timeout = data.exit_with_client.then_some(Duration::from_millis(120));
+        let mut timeout = data.exit_with_client.then_some(Duration::from_millis(120));
+        if let Some(deadline) = deferred_frame_deadline {
+            let wait = deadline.saturating_duration_since(std::time::Instant::now());
+            timeout = Some(match timeout {
+                Some(t) => t.min(wait),
+                None => wait,
+            });
+        }
         event_loop.dispatch(timeout, data)?;
     }
     Ok(())

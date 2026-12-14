@@ -521,10 +521,31 @@ impl TextInputState {
     }
 
     pub fn set_text(&mut self, value: &str) {
-        self.push_history();
-        self.text = value.to_owned();
+        if self.password {
+            zeroize_string(&mut self.text);
+            self.text.push_str(value);
+        } else {
+            if self.text == value {
+                self.cursor = self.text.len();
+                self.anchor = None;
+                return;
+            }
+            self.push_history();
+            self.text = value.to_owned();
+        }
         self.cursor = self.text.len();
         self.anchor = None;
+    }
+
+    pub fn clear_secret(&mut self) {
+        zeroize_string(&mut self.text);
+        for entry in &mut self.history {
+            zeroize_string(entry);
+        }
+        self.history.clear();
+        self.cursor = 0;
+        self.anchor = None;
+        self.revealed = false;
     }
 
     pub fn cursor(&self) -> usize {
@@ -625,6 +646,9 @@ impl TextInputState {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.password {
+            return false;
+        }
         let Some(previous) = self.history.pop() else {
             return false;
         };
@@ -768,11 +792,36 @@ impl TextInputState {
     }
 
     fn push_history(&mut self) {
+        if self.password {
+            return;
+        }
         if self.history.len() >= 32 {
             self.history.remove(0);
         }
         self.history.push(self.text.clone());
     }
+}
+
+impl Drop for TextInputState {
+    fn drop(&mut self) {
+        if self.password {
+            zeroize_string(&mut self.text);
+            for entry in &mut self.history {
+                zeroize_string(entry);
+            }
+        }
+    }
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: writing 0x00 bytes preserves valid UTF-8 and `clear()` sets len to 0 immediately.
+    unsafe {
+        for byte in s.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {
@@ -2955,6 +3004,9 @@ pub fn draw_slider(
     theme: Theme,
     appearance: Appearance,
 ) {
+    if rect.2 <= 0 || rect.3 <= 0 {
+        return;
+    }
     let progress = spec.value.clamp(0.0, 1.0);
     let dark = theme.is_dark();
     let track_h = 6;
@@ -2974,7 +3026,7 @@ pub fn draw_slider(
 
     let travel = (rect.2 - 36).max(0);
     let thumb_cx = rect.0 + 18 + (travel as f32 * progress).round() as i32;
-    let fill_w = (thumb_cx - rect.0).clamp(track_h, rect.2);
+    let fill_w = (thumb_cx - rect.0).clamp(track_h.min(rect.2), rect.2);
     let fill_color = if spec.state.disabled {
         theme.secondary.mix(theme.panel, 50)
     } else {
@@ -3957,10 +4009,13 @@ pub fn draw_scrollbar(
         return;
     }
     let track_h = (viewport.3 - 8).max(16);
+    let min_thumb = 28i64.min(track_h as i64);
     let thumb_h = ((viewport.3 as i64 * track_h as i64) / scroll.content_size as i64)
-        .clamp(28, track_h as i64) as i32;
-    let travel = (track_h - thumb_h).max(1);
-    let thumb_y = viewport.1 + 4 + ((scroll.offset as i64 * travel as i64) / max_off as i64) as i32;
+        .clamp(min_thumb, track_h as i64) as i32;
+    let travel = (track_h - thumb_h).max(0);
+    let clamped_offset = scroll.offset.clamp(0, max_off);
+    let thumb_y =
+        viewport.1 + 4 + ((clamped_offset as i64 * travel as i64) / max_off as i64) as i32;
     let thumb = Rect(viewport.0 + viewport.2 - 9, thumb_y, 6, thumb_h);
     let color = if theme.is_dark() {
         Color(255, 255, 255)
@@ -6604,6 +6659,17 @@ mod tests {
         pass.on_blur();
         assert!(!pass.revealed);
         assert_eq!(pass.copy_text(), None);
+
+        // Cleared password fields must never be recoverable via undo / Ctrl+Z.
+        pass.insert_str("Extra");
+        pass.clear_secret();
+        assert_eq!(pass.text(), "");
+        assert!(!pass.undo());
+        assert_eq!(pass.text(), "");
+        pass.set_text("SecondPass");
+        pass.set_text("");
+        assert!(!pass.undo());
+        assert_eq!(pass.text(), "");
     }
 
     #[test]
@@ -7294,5 +7360,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn small_viewports_for_scrollbar_slider_and_session_screen_do_not_panic() {
+        let theme = Theme::light();
+        let appearance = Appearance::default();
+        let surface = render_offscreen(48, 48, 1, |canvas| {
+            let mut a11y = A11yTree::default();
+            draw_scrollbar(
+                canvas,
+                &mut a11y,
+                WidgetId(1),
+                Rect(0, 0, 48, 20),
+                ScrollState {
+                    offset: 100,
+                    content_size: 400,
+                    viewport_size: 20,
+                },
+                theme,
+            );
+            draw_slider(
+                canvas,
+                &mut a11y,
+                Rect(0, 24, 4, 24),
+                &SliderSpec {
+                    id: WidgetId(2),
+                    label: "Volume",
+                    value: 0.5,
+                    value_text: None,
+                    state: ControlState::default(),
+                    pointer: None,
+                },
+                theme,
+                appearance,
+            );
+        })
+        .unwrap();
+        assert_eq!((surface.width, surface.height), (48, 48));
     }
 }

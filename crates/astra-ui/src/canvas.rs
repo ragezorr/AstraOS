@@ -108,9 +108,10 @@ impl Rect {
     }
 
     pub fn split_left(self, width: i32, gap: i32) -> (Self, Self) {
-        let left_w = width.clamp(0, self.2);
-        let right_x = self.0 + (left_w + gap).min(self.2);
-        let right_w = (self.0 + self.2 - right_x).max(0);
+        let total_w = self.2.max(0);
+        let left_w = width.clamp(0, total_w);
+        let right_x = self.0 + (left_w + gap).min(total_w);
+        let right_w = (self.0 + total_w - right_x).max(0);
         (
             Self(self.0, self.1, left_w, self.3),
             Self(right_x, self.1, right_w, self.3),
@@ -118,19 +119,21 @@ impl Rect {
     }
 
     pub fn split_right(self, width: i32, gap: i32) -> (Self, Self) {
-        let right_w = width.clamp(0, self.2);
-        let right_x = self.0 + self.2 - right_w;
-        let left_w = (right_w + gap).min(self.2);
+        let total_w = self.2.max(0);
+        let right_w = width.clamp(0, total_w);
+        let right_x = self.0 + total_w - right_w;
+        let left_w = (right_w + gap).min(total_w);
         (
-            Self(self.0, self.1, (self.2 - left_w).max(0), self.3),
+            Self(self.0, self.1, (total_w - left_w).max(0), self.3),
             Self(right_x, self.1, right_w, self.3),
         )
     }
 
     pub fn split_top(self, height: i32, gap: i32) -> (Self, Self) {
-        let top_h = height.clamp(0, self.3);
-        let bottom_y = self.1 + (top_h + gap).min(self.3);
-        let bottom_h = (self.1 + self.3 - bottom_y).max(0);
+        let total_h = self.3.max(0);
+        let top_h = height.clamp(0, total_h);
+        let bottom_y = self.1 + (top_h + gap).min(total_h);
+        let bottom_h = (self.1 + total_h - bottom_y).max(0);
         (
             Self(self.0, self.1, self.2, top_h),
             Self(self.0, bottom_y, self.2, bottom_h),
@@ -138,9 +141,10 @@ impl Rect {
     }
 
     pub fn split_bottom(self, height: i32, gap: i32) -> (Self, Self) {
-        let bottom_h = height.clamp(0, self.3);
-        let bottom_y = self.1 + self.3 - bottom_h;
-        let top_h = (self.3 - bottom_h - gap).max(0);
+        let total_h = self.3.max(0);
+        let bottom_h = height.clamp(0, total_h);
+        let bottom_y = self.1 + total_h - bottom_h;
+        let top_h = (total_h - bottom_h - gap).max(0);
         (
             Self(self.0, self.1, self.2, top_h),
             Self(self.0, bottom_y, self.2, bottom_h),
@@ -409,11 +413,9 @@ impl Fonts {
     fn font_for(&self, face: Face) -> &Font {
         match face {
             Face::Interface => &self.sans,
-            Face::Mono => self
-                .mono
-                .get_or_init(|| {
-                    Self::load_first(MONO_CANDIDATES).unwrap_or_else(|_| self.sans.clone())
-                }),
+            Face::Mono => self.mono.get_or_init(|| {
+                Self::load_first(MONO_CANDIDATES).unwrap_or_else(|_| self.sans.clone())
+            }),
         }
     }
 }
@@ -427,14 +429,7 @@ pub struct OffscreenSurface {
 
 impl OffscreenSurface {
     pub fn save_png(&self, path: &Path) -> Result<(), Error> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)?;
-        }
-        let bytes = encode_png_bgra(self.width as u32, self.height as u32, &self.pixels);
-        std::fs::write(path, bytes)?;
-        Ok(())
+        save_png_bgra(path, self.width as u32, self.height as u32, &self.pixels)
     }
 }
 
@@ -2029,6 +2024,9 @@ impl<'a> Canvas<'a> {
         let y1 = (sy + sh).min(self.clip.1 + self.clip.3);
         let x0 = sx.max(self.clip.0);
         let x1 = (sx + sw).min(self.clip.0 + self.clip.2);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
 
         let top_peak = (if strong {
             if dark { 145.0 } else { 205.0 }
@@ -3749,92 +3747,40 @@ impl UiIcon {
 }
 
 pub fn save_png_bgra(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<(), Error> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in bgra.as_chunks::<4>().0 {
+        rgb.push(px[2]);
+        rgb.push(px[1]);
+        rgb.push(px[0]);
     }
-    let bytes = encode_png_bgra(width, height, bgra);
-    std::fs::write(path, bytes)?;
-    Ok(())
+    write_rgb_png(path, width, height, &rgb)
 }
 
 pub fn save_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Error> {
+    let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+    for px in rgba.as_chunks::<4>().0 {
+        rgb.push(px[0]);
+        rgb.push(px[1]);
+        rgb.push(px[2]);
+    }
+    write_rgb_png(path, width, height, &rgb)
+}
+
+fn write_rgb_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), Error> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut bgra = Vec::with_capacity(rgba.len());
-    for px in rgba.as_chunks::<4>().0 {
-        bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    let bytes = encode_png_bgra(width, height, &bgra);
-    std::fs::write(path, bytes)?;
+    let file = std::fs::File::create(path)?;
+    let writer = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut png_writer = encoder.write_header()?;
+    png_writer.write_image_data(rgb)?;
     Ok(())
-}
-
-fn encode_png_bgra(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
-    let row_bytes = width as usize * 3 + 1;
-    let mut raw = Vec::with_capacity(row_bytes * height as usize);
-    for row in bgra.chunks_exact(width as usize * 4) {
-        raw.push(0);
-        for px in row.as_chunks::<4>().0 {
-            raw.push(px[2]);
-            raw.push(px[1]);
-            raw.push(px[0]);
-        }
-    }
-
-    let mut zlib = Vec::with_capacity(raw.len() + 32);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut offset = 0;
-    while offset < raw.len() {
-        let chunk_len = (raw.len() - offset).min(65535);
-        let is_final = offset + chunk_len == raw.len();
-        zlib.push(u8::from(is_final));
-        let len_le = (chunk_len as u16).to_le_bytes();
-        let nlen_le = (!(chunk_len as u16)).to_le_bytes();
-        zlib.extend_from_slice(&len_le);
-        zlib.extend_from_slice(&nlen_le);
-        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
-        offset += chunk_len;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
-    push_png_chunk(&mut png, b"IHDR", &ihdr);
-    push_png_chunk(&mut png, b"IDAT", &zlib);
-    push_png_chunk(&mut png, b"IEND", &[]);
-    png
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    out.extend_from_slice(kind);
-    out.extend_from_slice(data);
-    let mut crc_input = Vec::with_capacity(4 + data.len());
-    crc_input.extend_from_slice(kind);
-    crc_input.extend_from_slice(data);
-    out.extend_from_slice(&crc32(&crc_input).to_be_bytes());
-}
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !crc
 }
 
 fn window_control_glyph_sdf(kind: u8, sx: f32, sy: f32) -> f32 {
@@ -3877,17 +3823,6 @@ fn interp_stops(table: &[(f32, f32)], x: f32) -> f32 {
         }
     }
     table.last().map_or(0.0, |entry| entry.1)
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    const MOD: u32 = 65521;
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &byte in data {
-        s1 = (s1 + u32::from(byte)) % MOD;
-        s2 = (s2 + s1) % MOD;
-    }
-    (s2 << 16) | s1
 }
 
 #[cfg(test)]
@@ -4285,5 +4220,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn off_clip_specular_rim_and_negative_rect_splits_do_not_panic() {
+        let neg = Rect(10, 20, -15, -8);
+        assert_eq!(neg.split_left(44, 12).0.2, 0);
+        assert_eq!(neg.split_right(44, 12).1.2, 0);
+        assert_eq!(neg.split_top(44, 12).0.3, 0);
+        assert_eq!(neg.split_bottom(44, 12).1.3, 0);
+
+        let surface = render_offscreen(120, 80, 1, |canvas| {
+            let theme = Theme::light();
+            // Horizontally off-clip to the right and left must be a safe no-op.
+            canvas.specular_rim(Rect(200, 10, 60, 32), 10, theme, true);
+            canvas.specular_rim(Rect(-100, 10, 60, 32), 10, theme, false);
+            canvas.with_clip(Rect(20, 20, 40, 40), |c| {
+                c.specular_rim(Rect(80, 20, 40, 40), 8, theme, true);
+                c.specular_rim(Rect(0, 20, 10, 40), 8, theme, true);
+            });
+        })
+        .unwrap();
+        assert_eq!((surface.width, surface.height), (120, 80));
     }
 }

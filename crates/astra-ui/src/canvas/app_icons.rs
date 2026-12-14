@@ -39,7 +39,7 @@ impl AppIconImage {
 
         // Convert to premultiplied RGBA8888 once so downsampling and bilinear blits stay halo-free.
         let mut premul = Vec::with_capacity(rgba.len());
-        for px in rgba.chunks_exact(4) {
+        for px in rgba.as_chunks::<4>().0 {
             let a = u16::from(px[3]);
             if a == 0 {
                 premul.extend_from_slice(&[0, 0, 0, 0]);

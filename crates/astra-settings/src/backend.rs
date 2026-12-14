@@ -217,6 +217,7 @@ pub fn parse_nmcli_devices(raw: &str) -> Vec<NetDevice> {
     out
 }
 
+#[cfg(test)]
 pub fn parse_nmcli_wifi(raw: &str) -> Vec<WifiNetwork> {
     let mut out = Vec::new();
     for line in raw.lines() {
@@ -269,33 +270,12 @@ pub fn probe_network() -> NetworkState {
         .filter(|o| o.status.success())
         .map(|o| parse_nmcli_devices(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default();
-    let networks = if wifi_enabled {
-        Command::new("nmcli")
-            .env("LC_ALL", "C")
-            .args([
-                "-t",
-                "-f",
-                "IN-USE,SSID,SIGNAL,SECURITY",
-                "device",
-                "wifi",
-                "list",
-                "--rescan",
-                "no",
-            ])
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| parse_nmcli_wifi(&String::from_utf8_lossy(&o.stdout)))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
     NetworkState {
         available: true,
         state,
         wifi_enabled,
         devices,
-        networks,
+        networks: Vec::new(),
     }
 }
 

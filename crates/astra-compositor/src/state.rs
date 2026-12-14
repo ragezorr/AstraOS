@@ -38,7 +38,7 @@ use smithay::{
             protocol::wl_surface::WlSurface,
         },
     },
-    utils::{Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform},
+    utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         cursor_shape::CursorShapeManagerState,
@@ -411,6 +411,22 @@ impl Astra {
             .retain_mut(|watcher| watcher.write_all(line.as_bytes()).is_ok());
     }
 
+    pub fn reconfigure_lock_surfaces(&mut self) {
+        self.lock_surfaces
+            .retain(|(_, surface)| surface.wl_surface().alive());
+        for (output, surface) in &self.lock_surfaces {
+            let geo = self
+                .space
+                .output_geometry(output)
+                .map(|r| r.size)
+                .unwrap_or_else(|| Size::from((1280, 800)));
+            surface.with_pending_state(|states| {
+                states.size = Some((geo.w.max(1) as u32, geo.h.max(1) as u32).into());
+            });
+            surface.send_configure();
+        }
+    }
+
     pub fn set_output_scale(&mut self, scale: i32) {
         let clamped = scale.clamp(1, 2);
         for output in self.space.outputs().cloned().collect::<Vec<_>>() {
@@ -421,6 +437,7 @@ impl Astra {
                 layer.layer_surface().send_configure();
             }
         }
+        self.reconfigure_lock_surfaces();
         self.reflow_windows();
         self.needs_redraw = true;
     }
@@ -434,6 +451,7 @@ impl Astra {
                 layer.layer_surface().send_configure();
             }
         }
+        self.reconfigure_lock_surfaces();
         self.reflow_windows();
         self.needs_redraw = true;
     }
@@ -768,8 +786,8 @@ impl Astra {
         Ok(socket_name)
     }
 
-    fn init_control_listener(
-        event_loop: &mut EventLoop<CalloopData>,
+    fn init_control_listener<'a>(
+        event_loop: &mut EventLoop<'a, CalloopData>,
         socket_name: &OsString,
     ) -> Option<PathBuf> {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
@@ -781,13 +799,14 @@ impl Astra {
         let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
         let _ = listener.set_nonblocking(true);
 
+        let loop_handle = event_loop.handle();
         event_loop
             .handle()
             .insert_source(
                 Generic::new(listener, Interest::READ, Mode::Level),
-                |_, listener, data| {
+                move |_, listener, data| {
                     while let Ok((stream, _)) = listener.accept() {
-                        handle_control_stream(&mut data.state, stream);
+                        accept_control_stream(&loop_handle, &mut data.state, stream);
                     }
                     Ok(PostAction::Continue)
                 },
@@ -876,7 +895,8 @@ impl Astra {
         if self.lock_active {
             return self
                 .lock_surfaces
-                .first()
+                .iter()
+                .find(|(_, s)| s.wl_surface().alive())
                 .map(|(_, s)| (s.wl_surface().clone(), Point::from((0.0, 0.0))));
         }
         if let Some((wl, loc, _)) = self.layer_surface_under(pos, &[Layer::Overlay, Layer::Top]) {
@@ -906,6 +926,83 @@ impl Drop for Astra {
     }
 }
 
+const MAX_CTL_REQUEST_BYTES: usize = 64 * 1024;
+
+fn accept_control_stream<'a>(
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'a, CalloopData>,
+    state: &mut Astra,
+    mut stream: UnixStream,
+) {
+    let _ = stream.set_nonblocking(true);
+    let mut buf = Vec::with_capacity(256);
+    let mut chunk = [0u8; 4096];
+    let mut ready = false;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                ready = true;
+                break;
+            }
+            Ok(n) => {
+                let take = n.min(MAX_CTL_REQUEST_BYTES.saturating_sub(buf.len()));
+                buf.extend_from_slice(&chunk[..take]);
+                if buf.contains(&b'\n') || buf.len() >= MAX_CTL_REQUEST_BYTES {
+                    ready = true;
+                    break;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+    }
+    if ready {
+        handle_control_payload(state, &buf, stream);
+        return;
+    }
+
+    // Slow/partial client: finish reading asynchronously on calloop without stalling the desktop.
+    let started = std::time::Instant::now();
+    let _ = loop_handle.insert_source(
+        Generic::new(stream, Interest::READ, Mode::Level),
+        move |_, stream, data| {
+            let mut chunk = [0u8; 4096];
+            let mut done = false;
+            loop {
+                match (&**stream).read(&mut chunk) {
+                    Ok(0) => {
+                        done = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let take = n.min(MAX_CTL_REQUEST_BYTES.saturating_sub(buf.len()));
+                        buf.extend_from_slice(&chunk[..take]);
+                        if buf.contains(&b'\n') || buf.len() >= MAX_CTL_REQUEST_BYTES {
+                            done = true;
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Ok(PostAction::Remove),
+                }
+            }
+            if !done && started.elapsed() > Duration::from_millis(500) {
+                return Ok(PostAction::Remove);
+            }
+            if done {
+                if let Ok(reply_stream) = stream.try_clone() {
+                    handle_control_payload(&mut data.state, &buf, reply_stream);
+                }
+                Ok(PostAction::Remove)
+            } else {
+                Ok(PostAction::Continue)
+            }
+        },
+    );
+}
+
+#[cfg(test)]
 fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
@@ -913,7 +1010,11 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
     let Ok(n) = stream.read(&mut buf) else {
         return;
     };
-    let line = String::from_utf8_lossy(&buf[..n]);
+    handle_control_payload(state, &buf[..n], stream);
+}
+
+fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStream) {
+    let line = String::from_utf8_lossy(payload);
     for cmd in line.lines() {
         let trimmed = cmd.trim();
         if let Some(layout) = trimmed.strip_prefix("set-xkb ") {
@@ -1039,9 +1140,14 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
                 state.open_status_popup = Some((kind.to_owned(), anchor));
             }
         } else if trimmed == "get-dock-state" {
-            let _ = stream.write_all(state.dock_snapshot().as_bytes());
+            if !state.greeter_mode && !state.lock_active {
+                let _ = stream.write_all(state.dock_snapshot().as_bytes());
+            }
         } else if trimmed == "dock-origin" {
-            if let Some(output) = state.space.outputs().next() {
+            if !state.greeter_mode
+                && !state.lock_active
+                && let Some(output) = state.space.outputs().next()
+            {
                 let map = layer_map_for_output(output);
                 if let Some(bounds) = map
                     .layers()
@@ -1052,17 +1158,29 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
                 }
             }
         } else if let Some(app) = trimmed.strip_prefix("new-dock ") {
-            state.new_dock_window(app);
+            if !state.greeter_mode && !state.lock_active {
+                state.new_dock_window(app);
+            }
         } else if let Some(app) = trimmed.strip_prefix("close-dock ") {
-            state.close_dock_windows(app);
+            if !state.greeter_mode && !state.lock_active {
+                state.close_dock_windows(app);
+            }
         } else if let Some(app) = trimmed.strip_prefix("minimize-dock ") {
-            state.minimize_dock_app(app);
+            if !state.greeter_mode && !state.lock_active {
+                state.minimize_dock_app(app);
+            }
         } else if let Some(app) = trimmed.strip_prefix("activate-dock ") {
-            let _ = writeln!(stream, "{}", state.activate_dock_app(app));
+            if !state.greeter_mode && !state.lock_active {
+                let _ = writeln!(stream, "{}", state.activate_dock_app(app));
+            }
         } else if trimmed == "list-windows" {
-            let _ = stream.write_all(state.format_windows().as_bytes());
+            if !state.greeter_mode && !state.lock_active {
+                let _ = stream.write_all(state.format_windows().as_bytes());
+            }
         } else if let Some(rest) = trimmed.strip_prefix("capture-frame ") {
-            if let Some((rect, path)) = parse_capture_frame_cmd(rest) {
+            if state.greeter_mode || state.lock_active {
+                let _ = writeln!(stream, "err locked");
+            } else if let Some((rect, path)) = parse_capture_frame_cmd(rest) {
                 state.pending_screenshot = Some(PendingScreenshot {
                     rect,
                     path,
@@ -1070,8 +1188,9 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
                 });
                 state.needs_redraw = true;
                 return;
+            } else {
+                let _ = writeln!(stream, "err invalid-capture-command");
             }
-            let _ = writeln!(stream, "err invalid-capture-command");
         } else if trimmed == "screenshot" {
             if !state.greeter_mode && !state.lock_active {
                 state.open_screenshot = Some("toggle".to_owned());
@@ -1119,11 +1238,17 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
                 state.open_quick_settings = true;
             }
         } else if trimmed == "notification-center" {
-            state.open_notification_center = true;
+            if !state.greeter_mode && !state.lock_active {
+                state.open_notification_center = true;
+            }
         } else if trimmed == "notification-banner" {
-            state.open_notification_banner = true;
+            if !state.greeter_mode && !state.lock_active {
+                state.open_notification_banner = true;
+            }
         } else if trimmed == "logout" {
-            state.running = false;
+            if !state.greeter_mode && !state.lock_active {
+                state.running = false;
+            }
         } else if let Some(rest) = trimmed.strip_prefix("spawn\t") {
             let mut parts = rest.split('\t');
             if let Some(prog) = parts.next().filter(|s| !s.is_empty()) {
@@ -1229,4 +1354,53 @@ pub struct ClientState {
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
+}
+
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn locked_control_socket_blocks_logout_and_capture_frame() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime =
+            std::env::temp_dir().join(format!("astra-lock-ctl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        // SAFETY: serialized by TEST_ENV_LOCK in unit tests.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let mut state = Astra::new(&mut event_loop, display, None, false).unwrap();
+        state.lock_active = true;
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"logout\n").unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        handle_control_stream(&mut state, server);
+        assert!(state.running, "logout must be ignored while locked");
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client
+            .write_all(b"capture-frame full\t/tmp/leak.png\n")
+            .unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        handle_control_stream(&mut state, server);
+        assert!(
+            state.pending_screenshot.is_none(),
+            "capture-frame must not arm screenshot while locked"
+        );
+        let mut reply = String::new();
+        let _ = client.read_to_string(&mut reply);
+        assert_eq!(reply.trim(), "err locked");
+
+        drop(state);
+        let _ = fs::remove_dir_all(&runtime);
+    }
 }

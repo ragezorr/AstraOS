@@ -53,6 +53,20 @@ pub trait GreetdTransport {
     fn round_trip(&mut self, request: &Request) -> Result<Response, String>;
 }
 
+const GREETD_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_AUTH_STEPS: usize = 16;
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: zero bytes preserve valid UTF-8 and `clear()` immediately resets len to 0.
+    unsafe {
+        for byte in s.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+}
+
 pub struct UnixGreetdTransport {
     stream: UnixStream,
 }
@@ -65,19 +79,25 @@ impl UnixGreetdTransport {
             .ok_or_else(|| "GREETD_SOCK is not set".to_owned())?;
         let stream = UnixStream::connect(&sock)
             .map_err(|err| format!("failed to connect to {sock}: {err}"))?;
+        let _ = stream.set_read_timeout(Some(GREETD_IO_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(GREETD_IO_TIMEOUT));
         Ok(Self { stream })
     }
 }
 
 impl GreetdTransport for UnixGreetdTransport {
     fn round_trip(&mut self, request: &Request) -> Result<Response, String> {
-        let payload = encode_request(request);
-        let bytes = payload.as_bytes();
-        let len = u32::try_from(bytes.len()).map_err(|_| "IPC payload too large".to_owned())?;
-        self.stream
-            .write_all(&len.to_le_bytes())
-            .and_then(|()| self.stream.write_all(bytes))
-            .map_err(|err| format!("greetd write failed: {err}"))?;
+        let mut payload = encode_request(request);
+        let write_result = (|| -> Result<(), String> {
+            let bytes = payload.as_bytes();
+            let len = u32::try_from(bytes.len()).map_err(|_| "IPC payload too large".to_owned())?;
+            self.stream
+                .write_all(&len.to_le_bytes())
+                .and_then(|()| self.stream.write_all(bytes))
+                .map_err(|err| format!("greetd write failed: {err}"))
+        })();
+        zeroize_string(&mut payload);
+        write_result?;
 
         let mut header = [0u8; 4];
         self.stream
@@ -112,7 +132,13 @@ pub fn authenticate_and_start<T: GreetdTransport>(
     };
 
     let mut sent_secret = false;
+    let mut steps = 0usize;
     loop {
+        steps += 1;
+        if steps > MAX_AUTH_STEPS {
+            let _ = transport.round_trip(&Request::CancelSession);
+            return AuthOutcome::ServiceError("too many authentication prompts".to_owned());
+        }
         match next {
             Response::Success => break,
             Response::Error {
@@ -140,14 +166,17 @@ pub fn authenticate_and_start<T: GreetdTransport>(
                     }
                     AuthMessageType::Info | AuthMessageType::Error => None,
                 };
-                next = match transport
-                    .round_trip(&Request::PostAuthMessageResponse { response: reply })
+                let mut req = Request::PostAuthMessageResponse { response: reply };
+                let result = transport.round_trip(&req);
+                if let Request::PostAuthMessageResponse {
+                    response: Some(ref mut s),
+                } = req
                 {
+                    zeroize_string(s);
+                }
+                next = match result {
                     Ok(resp) => resp,
-                    Err(err) => {
-                        let _ = transport.round_trip(&Request::CancelSession);
-                        return AuthOutcome::ServiceError(err);
-                    }
+                    Err(err) => return AuthOutcome::ServiceError(err),
                 };
             }
         }

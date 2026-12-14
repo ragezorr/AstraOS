@@ -21,6 +21,15 @@ use crate::{
 
 const NAMESPACE: &str = "astra-quick-settings";
 
+enum ControlMsg {
+    Snapshot(ControlSnapshot),
+    Network(bool, NetworkSummary),
+    Bluetooth(bool, BluetoothSummary),
+    Audio(bool, AudioSummary),
+    Brightness(bool, Option<u8>),
+    Focus(bool, Option<bool>),
+}
+
 struct ControlSnapshot {
     network: NetworkSummary,
     bluetooth: BluetoothSummary,
@@ -63,6 +72,7 @@ struct ControlCenter {
     brightness: Option<u8>,
     dnd: Option<bool>,
     notice_proxy: Option<zbus::blocking::Proxy<'static>>,
+    tx: Option<channel::Sender<ControlMsg>>,
     volume_preview: Option<u8>,
     brightness_preview: Option<u8>,
     error: bool,
@@ -87,9 +97,10 @@ impl ControlCenter {
             network: cached.network,
             bluetooth: cached.bluetooth,
             audio: cached.audio,
-            brightness: if live { probe_backlight() } else { None },
+            brightness: None,
             dnd: cached.dnd,
             notice_proxy: None,
+            tx: None,
             volume_preview: None,
             brightness_preview: None,
             error: false,
@@ -121,15 +132,37 @@ impl ControlCenter {
     }
 
     fn set_volume(&mut self, volume: u8) -> bool {
-        let ok = set_audio_volume(volume);
-        self.audio = probe_audio();
-        ok
+        self.audio.volume_pct = volume;
+        self.audio.muted = false;
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                let ok = set_audio_volume(volume);
+                let _ = tx.send(ControlMsg::Audio(ok, probe_audio()));
+            });
+            true
+        } else {
+            let ok = set_audio_volume(volume);
+            self.audio = probe_audio();
+            ok
+        }
     }
 
     fn set_brightness(&mut self, value: u8) -> bool {
-        let ok = set_backlight_pct(value);
-        self.brightness = probe_backlight().or(Some(value));
-        ok
+        self.brightness = Some(value);
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                let ok = set_backlight_pct(value);
+                let _ = tx.send(ControlMsg::Brightness(
+                    ok,
+                    probe_backlight().or(Some(value)),
+                ));
+            });
+            true
+        } else {
+            let ok = set_backlight_pct(value);
+            self.brightness = probe_backlight().or(Some(value));
+            ok
+        }
     }
 
     fn preview_volume(&mut self, x: i32) {
@@ -150,24 +183,58 @@ impl ControlCenter {
     fn activate(&mut self, control: Control) -> Action {
         let ok = match control {
             Control::Wifi => {
-                let ok = set_wifi_enabled(!self.network.wifi_enabled);
-                self.network = probe_network();
-                ok
+                let target = !self.network.wifi_enabled;
+                self.network.wifi_enabled = target;
+                if let Some(tx) = self.tx.clone() {
+                    std::thread::spawn(move || {
+                        let ok = set_wifi_enabled(target);
+                        let _ = tx.send(ControlMsg::Network(ok, probe_network()));
+                    });
+                    true
+                } else {
+                    let ok = set_wifi_enabled(target);
+                    self.network = probe_network();
+                    ok
+                }
             }
             Control::Bluetooth => {
-                let ok = set_bluetooth_enabled(!self.bluetooth.powered);
-                self.bluetooth = probe_bluetooth();
-                ok
+                let target = !self.bluetooth.powered;
+                self.bluetooth.powered = target;
+                if let Some(tx) = self.tx.clone() {
+                    std::thread::spawn(move || {
+                        let ok = set_bluetooth_enabled(target);
+                        let _ = tx.send(ControlMsg::Bluetooth(ok, probe_bluetooth()));
+                    });
+                    true
+                } else {
+                    let ok = set_bluetooth_enabled(target);
+                    self.bluetooth = probe_bluetooth();
+                    ok
+                }
             }
             Control::Focus => {
-                let new_value = self
-                    .notice_proxy
-                    .as_ref()
-                    .and_then(|proxy| proxy.call("ToggleDoNotDisturb", &()).ok());
-                if new_value.is_some() {
-                    self.dnd = new_value;
+                if let Some(tx) = self.tx.clone() {
+                    let proxy = self.notice_proxy.clone();
+                    if let Some(cur) = self.dnd {
+                        self.dnd = Some(!cur);
+                    }
+                    std::thread::spawn(move || {
+                        let new_value = proxy
+                            .as_ref()
+                            .and_then(|p| p.call("ToggleDoNotDisturb", &()).ok());
+                        let _ = tx.send(ControlMsg::Focus(new_value.is_some(), new_value));
+                    });
+                    true
+                } else {
+                    let new_value = self
+                        .notice_proxy
+                        .as_ref()
+                        .and_then(|proxy| proxy.call("ToggleDoNotDisturb", &()).ok());
+                    if new_value.is_some() {
+                        self.dnd = new_value;
+                    }
+                    new_value.is_some()
                 }
-                new_value.is_some()
             }
             Control::Dark => self.save_appearance(Appearance {
                 mode: match self.appearance.mode {
@@ -181,9 +248,18 @@ impl ControlCenter {
                 ..self.appearance
             }),
             Control::Mute => {
-                let ok = toggle_audio_mute();
-                self.audio = probe_audio();
-                ok
+                self.audio.muted = !self.audio.muted;
+                if let Some(tx) = self.tx.clone() {
+                    std::thread::spawn(move || {
+                        let ok = toggle_audio_mute();
+                        let _ = tx.send(ControlMsg::Audio(ok, probe_audio()));
+                    });
+                    true
+                } else {
+                    let ok = toggle_audio_mute();
+                    self.audio = probe_audio();
+                    ok
+                }
             }
             Control::ScreenMirror | Control::Overview => {
                 spawn_app("astra-settings", &["--section", "display"]);
@@ -209,7 +285,7 @@ impl ControlCenter {
 }
 
 impl App for ControlCenter {
-    type Message = ControlSnapshot;
+    type Message = ControlMsg;
 
     fn input_region(&self) -> Option<Rect> {
         let sheet = self.sheet.get();
@@ -220,19 +296,49 @@ impl App for ControlCenter {
         }
     }
 
-    fn event(&mut self, event: Event<ControlSnapshot>) -> Action {
+    fn event(&mut self, event: Event<ControlMsg>) -> Action {
         match event {
-            Event::Message(snap) => {
-                self.network = snap.network;
-                self.bluetooth = snap.bluetooth;
-                self.audio = snap.audio;
-                if snap.brightness.is_some() {
-                    self.brightness = snap.brightness;
+            Event::Message(msg) => match msg {
+                ControlMsg::Snapshot(snap) => {
+                    self.network = snap.network;
+                    self.bluetooth = snap.bluetooth;
+                    self.audio = snap.audio;
+                    if snap.brightness.is_some() {
+                        self.brightness = snap.brightness;
+                    }
+                    self.dnd = snap.dnd;
+                    self.notice_proxy = snap.notice_proxy;
+                    self.save_cache();
                 }
-                self.dnd = snap.dnd;
-                self.notice_proxy = snap.notice_proxy;
-                self.save_cache();
-            }
+                ControlMsg::Network(ok, net) => {
+                    self.error = !ok;
+                    self.network = net;
+                    self.save_cache();
+                }
+                ControlMsg::Bluetooth(ok, bt) => {
+                    self.error = !ok;
+                    self.bluetooth = bt;
+                    self.save_cache();
+                }
+                ControlMsg::Audio(ok, audio) => {
+                    self.error = !ok;
+                    self.audio = audio;
+                    self.save_cache();
+                }
+                ControlMsg::Brightness(ok, brightness) => {
+                    self.error = !ok;
+                    if brightness.is_some() {
+                        self.brightness = brightness;
+                    }
+                }
+                ControlMsg::Focus(ok, dnd) => {
+                    self.error = !ok;
+                    if dnd.is_some() {
+                        self.dnd = dnd;
+                        self.save_cache();
+                    }
+                }
+            },
             Event::Resize(w, h) => self.size = (w, h),
             Event::AppearanceChanged(appearance) => self.appearance = appearance,
             Event::Key(key, modifiers) => {
@@ -813,6 +919,7 @@ pub fn run_control_center(
         })
     } else {
         let (tx, rx) = channel::channel();
+        app.tx = Some(tx.clone());
         std::thread::spawn(move || {
             let (network, bluetooth, audio, brightness, (notice_proxy, dnd)) =
                 std::thread::scope(|s| {
@@ -835,17 +942,22 @@ pub fn run_control_center(
                         dnd.join().unwrap_or((None, None)),
                     )
                 });
-            let _ = tx.send(ControlSnapshot {
+            let _ = tx.send(ControlMsg::Snapshot(ControlSnapshot {
                 network,
                 bluetooth,
                 audio,
                 brightness,
                 dnd,
                 notice_proxy,
-            });
+            }));
         });
         run_layer(
-            popup_layer_options(NAMESPACE, Anchor::TOP | Anchor::RIGHT, (408, 560), (0, 0, 0, 0)),
+            popup_layer_options(
+                NAMESPACE,
+                Anchor::TOP | Anchor::RIGHT,
+                (408, 560),
+                (0, 0, 0, 0),
+            ),
             app,
             rx,
         )

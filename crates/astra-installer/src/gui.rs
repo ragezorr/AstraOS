@@ -771,8 +771,8 @@ impl InstallerGui {
         let secrets = InstallSecrets {
             user_password: SecretString::new(self.password.text().to_owned()),
         };
-        self.password.set_text("");
-        self.password_confirm.set_text("");
+        self.password.clear_secret();
+        self.password_confirm.clear_secret();
 
         let request = WorkerRequest {
             plan: plan.clone(),
@@ -2683,11 +2683,17 @@ fn run_worker_thread(
     wipe_string(&mut encoded_request);
 
     let mut final_event = None;
+    let mut reached_destructive_stage = false;
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
             if let Some(event) = parse_worker_event(&line) {
                 match &event {
+                    WorkerEvent::StageStarted { stage, .. } => {
+                        if *stage != InstallStage::Preflight {
+                            reached_destructive_stage = true;
+                        }
+                    }
                     WorkerEvent::Completed { .. } | WorkerEvent::Failed { .. } => {
                         final_event = Some(event.clone());
                     }
@@ -2701,9 +2707,14 @@ fn run_worker_thread(
     let status = child.wait();
     if final_event.is_none() {
         let code = status.map_or(1, |s| s.code().unwrap_or(1));
+        let disk_state = if reached_destructive_stage {
+            DiskWriteState::ModifiedIncomplete
+        } else {
+            DiskWriteState::Untouched
+        };
         let _ = sender.send(GuiMessage::Worker(WorkerEvent::Failed {
             stage: InstallStage::Preflight,
-            disk_state: DiskWriteState::ModifiedIncomplete,
+            disk_state,
             message: format!(
                 "installer worker terminated unexpectedly on {} (exit {code})",
                 plan.disk.device_path

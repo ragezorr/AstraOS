@@ -101,7 +101,7 @@ fn main() -> ExitCode {
 
     install_signal_handlers();
 
-    let raw_request = match read_bounded_stdin() {
+    let mut raw_request = match read_bounded_stdin() {
         Ok(text) => text,
         Err(message) => {
             emit(&WorkerEvent::Failed {
@@ -113,7 +113,19 @@ fn main() -> ExitCode {
         }
     };
 
-    let request = match parse_worker_request(&raw_request) {
+    let parsed_request = parse_worker_request(&raw_request);
+    // Wipe raw stdin request immediately so plaintext secrets do not remain in heap RAM.
+    // SAFETY: writing 0x00 bytes preserves valid UTF-8 before immediate `clear()`.
+    unsafe {
+        for byte in raw_request.as_bytes_mut() {
+            std::ptr::write_volatile(byte, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    raw_request.clear();
+    drop(raw_request);
+
+    let request = match parsed_request {
         Ok(req) => req,
         Err(message) => {
             emit(&WorkerEvent::Failed {

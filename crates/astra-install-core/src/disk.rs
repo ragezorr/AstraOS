@@ -119,10 +119,12 @@ pub fn check_disk_eligibility(disk: &DiskInfo) -> DiskEligibility {
 
 pub fn discover_disks() -> io::Result<Vec<DiskInfo>> {
     let mounts_text = fs::read_to_string("/proc/mounts").unwrap_or_default();
+    let swaps_text = fs::read_to_string("/proc/swaps").unwrap_or_default();
     let by_id = Path::new("/dev/disk/by-id");
-    discover_disks_from(
+    discover_disks_from_with_swaps(
         Path::new("/sys"),
         &mounts_text,
+        &swaps_text,
         by_id.is_dir().then_some(by_id),
         Path::new("/dev"),
     )
@@ -131,6 +133,16 @@ pub fn discover_disks() -> io::Result<Vec<DiskInfo>> {
 pub fn discover_disks_from(
     sysfs_root: &Path,
     proc_mounts: &str,
+    by_id_dir: Option<&Path>,
+    dev_root: &Path,
+) -> io::Result<Vec<DiskInfo>> {
+    discover_disks_from_with_swaps(sysfs_root, proc_mounts, "", by_id_dir, dev_root)
+}
+
+pub fn discover_disks_from_with_swaps(
+    sysfs_root: &Path,
+    proc_mounts: &str,
+    proc_swaps: &str,
     by_id_dir: Option<&Path>,
     dev_root: &Path,
 ) -> io::Result<Vec<DiskInfo>> {
@@ -207,17 +219,56 @@ pub fn discover_disks_from(
     let mut disk_mounts: BTreeMap<String, Vec<MountedPartition>> = BTreeMap::new();
     let mut live_disks: BTreeSet<String> = BTreeSet::new();
 
+    // Detect active device-mapper / LUKS / LVM / MD-RAID holders on each disk and partition,
+    // and map holders back to their backing whole disks so mounted/swap holders are caught too.
+    let mut holder_to_disks: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (name, _, _, _, _, _, _, existing_partitions) in &raw_disks {
+        let mut sources = vec![(name.clone(), sys_block.join(name))];
+        for part in existing_partitions {
+            if let Some(part_name) = part.device_path.strip_prefix("/dev/") {
+                sources.push((part_name.to_owned(), sys_block.join(name).join(part_name)));
+            }
+        }
+        for (src_name, src_dir) in sources {
+            let holders = collect_block_holders(&sys_block, &src_dir);
+            for holder in holders {
+                holder_to_disks
+                    .entry(holder.clone())
+                    .or_default()
+                    .push(name.clone());
+                disk_mounts
+                    .entry(name.clone())
+                    .or_default()
+                    .push(MountedPartition {
+                        device: format!("/dev/{src_name}"),
+                        mountpoint: format!("holder:{holder}"),
+                    });
+            }
+        }
+    }
+
     for mount in &mounts {
-        if let Some(dev_name) = resolve_device_name(&mount.source, dev_root)
-            && let Some(whole_disk) = part_to_disk.get(&dev_name)
-        {
-            disk_mounts
-                .entry(whole_disk.clone())
-                .or_default()
-                .push(MountedPartition {
-                    device: format!("/dev/{dev_name}"),
-                    mountpoint: mount.mountpoint.clone(),
-                });
+        if let Some(dev_name) = resolve_device_name(&mount.source, dev_root) {
+            if let Some(whole_disk) = part_to_disk.get(&dev_name) {
+                disk_mounts
+                    .entry(whole_disk.clone())
+                    .or_default()
+                    .push(MountedPartition {
+                        device: format!("/dev/{dev_name}"),
+                        mountpoint: mount.mountpoint.clone(),
+                    });
+            }
+            if let Some(backing_disks) = holder_to_disks.get(&dev_name) {
+                for whole_disk in backing_disks {
+                    disk_mounts
+                        .entry(whole_disk.clone())
+                        .or_default()
+                        .push(MountedPartition {
+                            device: format!("/dev/{dev_name}"),
+                            mountpoint: mount.mountpoint.clone(),
+                        });
+                }
+            }
         }
 
         if LIVE_MOUNTPOINTS.contains(&mount.mountpoint.as_str())
@@ -225,6 +276,31 @@ pub fn discover_disks_from(
                 trace_live_disk(&mount.source, &mounts, &part_to_disk, &sys_block, dev_root)
         {
             live_disks.insert(live_disk);
+        }
+    }
+
+    for swap_source in parse_swaps(proc_swaps) {
+        if let Some(dev_name) = resolve_device_name(&swap_source, dev_root) {
+            if let Some(whole_disk) = part_to_disk.get(&dev_name) {
+                disk_mounts
+                    .entry(whole_disk.clone())
+                    .or_default()
+                    .push(MountedPartition {
+                        device: format!("/dev/{dev_name}"),
+                        mountpoint: "[SWAP]".to_owned(),
+                    });
+            }
+            if let Some(backing_disks) = holder_to_disks.get(&dev_name) {
+                for whole_disk in backing_disks {
+                    disk_mounts
+                        .entry(whole_disk.clone())
+                        .or_default()
+                        .push(MountedPartition {
+                            device: format!("/dev/{dev_name}"),
+                            mountpoint: "[SWAP]".to_owned(),
+                        });
+                }
+            }
         }
     }
 
@@ -305,6 +381,38 @@ fn unescape_mount_field(raw: &str) -> String {
         .replace("\\134", "\\")
 }
 
+fn parse_swaps(proc_swaps: &str) -> Vec<String> {
+    proc_swaps
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let source = line.split_whitespace().next()?;
+            source
+                .starts_with("/dev/")
+                .then(|| unescape_mount_field(source))
+        })
+        .collect()
+}
+
+fn collect_block_holders(sys_block: &Path, start_dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut visited = BTreeSet::new();
+    let mut queue = vec![start_dir.join("holders")];
+    while let Some(holders_dir) = queue.pop() {
+        let Ok(entries) = fs::read_dir(&holders_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if visited.insert(name.clone()) {
+                found.push(name.clone());
+                queue.push(sys_block.join(&name).join("holders"));
+            }
+        }
+    }
+    found
+}
+
 fn trace_live_disk(
     source: &str,
     mounts: &[MountEntry],
@@ -312,7 +420,29 @@ fn trace_live_disk(
     sys_block: &Path,
     dev_root: &Path,
 ) -> Option<String> {
+    let mut visited = BTreeSet::new();
+    trace_live_disk_inner(
+        source,
+        mounts,
+        part_to_disk,
+        sys_block,
+        dev_root,
+        &mut visited,
+    )
+}
+
+fn trace_live_disk_inner(
+    source: &str,
+    mounts: &[MountEntry],
+    part_to_disk: &BTreeMap<String, String>,
+    sys_block: &Path,
+    dev_root: &Path,
+    visited: &mut BTreeSet<String>,
+) -> Option<String> {
     let dev_name = resolve_device_name(source, dev_root)?;
+    if !visited.insert(dev_name.clone()) {
+        return None;
+    }
     if let Some(whole) = part_to_disk.get(&dev_name) {
         return Some(whole.clone());
     }
@@ -340,12 +470,13 @@ fn trace_live_disk(
         if let Some(backing_mount) = best_mount
             && backing_mount.source != source
         {
-            return trace_live_disk(
+            return trace_live_disk_inner(
                 &backing_mount.source,
                 mounts,
                 part_to_disk,
                 sys_block,
                 dev_root,
+                visited,
             );
         }
     }
@@ -621,6 +752,52 @@ overlay / overlay rw 0 0
         assert_eq!(
             check_disk_eligibility(vdb_info),
             DiskEligibility::Ineligible(vec![DiskRejectReason::TooSmall])
+        );
+    }
+
+    #[test]
+    fn detects_active_luks_lvm_holders_and_swap_partitions() {
+        let tmp = TempDir::new().unwrap();
+        let sys = tmp.path().join("sys");
+        let dev = tmp.path().join("dev");
+        fs::create_dir_all(&dev).unwrap();
+
+        // /dev/vda: 20 GiB disk with /dev/vda2 held by dm-0 (LUKS/LVM)
+        let vda = sys.join("block/vda");
+        write_file(&vda.join("size"), &(40 * 1024 * 1024).to_string());
+        write_file(&vda.join("ro"), "0");
+        write_file(&vda.join("removable"), "0");
+        write_file(&vda.join("vda2/partition"), "2");
+        write_file(&vda.join("vda2/size"), &(38 * 1024 * 1024).to_string());
+        write_file(&vda.join("vda2/holders/dm-0"), "");
+        write_file(&dev.join("vda"), "");
+        write_file(&dev.join("dm-0"), "");
+
+        // /dev/vdb: 20 GiB disk with active swap on /dev/vdb1
+        let vdb = sys.join("block/vdb");
+        write_file(&vdb.join("size"), &(40 * 1024 * 1024).to_string());
+        write_file(&vdb.join("ro"), "0");
+        write_file(&vdb.join("removable"), "0");
+        write_file(&vdb.join("vdb1/partition"), "1");
+        write_file(&vdb.join("vdb1/size"), &(4 * 1024 * 1024).to_string());
+        write_file(&dev.join("vdb"), "");
+        write_file(&dev.join("vdb1"), "");
+
+        let swaps = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n\
+                     /dev/vdb1                               partition\t2097148\t\t0\t\t-2\n";
+        let disks =
+            discover_disks_from_with_swaps(&sys, "/dev/dm-0 /mnt ext4 rw 0 0\n", swaps, None, &dev)
+                .unwrap();
+
+        let vda_info = disks.iter().find(|d| d.device_path == "/dev/vda").unwrap();
+        assert_eq!(
+            check_disk_eligibility(vda_info),
+            DiskEligibility::Ineligible(vec![DiskRejectReason::HasMountedPartitions])
+        );
+        let vdb_info = disks.iter().find(|d| d.device_path == "/dev/vdb").unwrap();
+        assert_eq!(
+            check_disk_eligibility(vdb_info),
+            DiskEligibility::Ineligible(vec![DiskRejectReason::HasMountedPartitions])
         );
     }
 }

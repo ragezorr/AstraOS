@@ -845,7 +845,7 @@ impl App for ScreenshotPreview {
             }
             Event::Pointer(Pointer::Leave, _, _) => {
                 self.pointer = None;
-                Action::Animate
+                Action::Redraw
             }
             Event::Pointer(Pointer::Press, x, y) => {
                 self.pointer = Some((x, y));
@@ -870,9 +870,11 @@ impl App for ScreenshotPreview {
                             return Action::Close;
                         }
                         2 => {
-                            copy_png_to_clipboard(&self.path);
-                            let path_str = self.path.to_string_lossy().into_owned();
-                            return Action::Copy(path_str);
+                            let path = self.path.clone();
+                            std::thread::spawn(move || {
+                                copy_png_to_clipboard(&path);
+                            });
+                            return Action::Redraw;
                         }
                         3 => {
                             let _ = fs::remove_file(&self.path);
@@ -883,19 +885,6 @@ impl App for ScreenshotPreview {
                     }
                 }
                 Action::Redraw
-            }
-            Event::Tick(dt) => {
-                if !self.live {
-                    return Action::Ignore;
-                }
-                if self.pointer.is_none() {
-                    self.elapsed += dt.clamp(0.0, 0.1);
-                    if self.elapsed >= PREVIEW_AUTO_DISMISS_SECS {
-                        self.glass.clear();
-                        return Action::Close;
-                    }
-                }
-                Action::Animate
             }
             _ => Action::Ignore,
         }

@@ -153,8 +153,8 @@ pub fn draw_session_screen(
     let (w, h) = canvas.logical_size();
     canvas.showcase_wallpaper(Rect(0, 0, w, h), 0);
 
-    let card_w = 356.min(w - 32);
-    let inner_w = card_w - 32;
+    let card_w = 356.min((w - 32).max(0));
+    let inner_w = (card_w - 32).max(0);
     let error_h = spec.error.map_or(0, |error| {
         let lines = canvas
             .wrap_text(

@@ -52,7 +52,6 @@ struct RelativeDelta {
 
 impl Astra {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
-        self.needs_redraw = true;
         match event {
             InputEvent::Keyboard { event, .. } => {
                 self.process_key_event(event.key_code(), event.state(), Event::time_msec(&event));
@@ -75,9 +74,12 @@ impl Astra {
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
-                let output = self.space.outputs().next().unwrap();
-
-                let output_geo = self.space.output_geometry(output).unwrap();
+                let Some(output) = self.space.outputs().next() else {
+                    return;
+                };
+                let Some(output_geo) = self.space.output_geometry(output) else {
+                    return;
+                };
 
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
                 let delta = self
@@ -98,8 +100,11 @@ impl Astra {
             }
             InputEvent::PointerButton { event, .. } => {
                 const BTN_LEFT: u32 = 0x110;
-                let pointer = self.seat.get_pointer().unwrap();
-                let keyboard = self.seat.get_keyboard().unwrap();
+                let (Some(pointer), Some(keyboard)) =
+                    (self.seat.get_pointer(), self.seat.get_keyboard())
+                else {
+                    return;
+                };
 
                 let serial = SERIAL_COUNTER.next_serial();
                 let button = event.button_code();
@@ -273,7 +278,9 @@ impl Astra {
                     }
                 }
 
-                let pointer = self.seat.get_pointer().unwrap();
+                let Some(pointer) = self.seat.get_pointer() else {
+                    return;
+                };
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
@@ -418,14 +425,10 @@ impl Astra {
             .next()
             .and_then(|output| self.space.output_geometry(output))
         {
-            location.x = location.x.clamp(
-                f64::from(output.loc.x),
-                f64::from(output.loc.x + output.size.w - 1),
-            );
-            location.y = location.y.clamp(
-                f64::from(output.loc.y),
-                f64::from(output.loc.y + output.size.h - 1),
-            );
+            let max_x = output.loc.x + (output.size.w - 1).max(0);
+            let max_y = output.loc.y + (output.size.h - 1).max(0);
+            location.x = location.x.clamp(f64::from(output.loc.x), f64::from(max_x));
+            location.y = location.y.clamp(f64::from(output.loc.y), f64::from(max_y));
         }
         if let Some(pointer) = self.seat.get_pointer() {
             let over_top_layer = self.lock_active
@@ -455,6 +458,10 @@ impl Astra {
                 && self.cursor_status != smithay::input::pointer::CursorImageStatus::default_named()
             {
                 self.cursor_status = smithay::input::pointer::CursorImageStatus::default_named();
+                self.needs_redraw = true;
+            }
+            let prev_loc = pointer.current_location();
+            if prev_loc != location {
                 self.needs_redraw = true;
             }
             pointer.motion(
@@ -509,9 +516,12 @@ mod tests {
 
     #[test]
     fn alt_shift_toggles_xkb_layout_and_notifies_panel_refresh() {
+        let _guard = crate::state::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let runtime = std::env::temp_dir().join(format!("astra-xkb-test-{}", std::process::id()));
         std::fs::create_dir_all(&runtime).unwrap();
-        // Safe in unit test setup: sets a dedicated runtime directory for Wayland socket binding.
+        // SAFETY: serialized by TEST_ENV_LOCK in unit tests.
         unsafe {
             std::env::set_var("XDG_RUNTIME_DIR", &runtime);
         }

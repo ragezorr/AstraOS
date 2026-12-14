@@ -661,9 +661,16 @@ pub(super) fn run_panel(
     let layout_events = Arc::new(AtomicBool::new(panel_watch.is_some()));
     let watcher_active = layout_events.clone();
     let tx_watch = tx.clone();
-    if let Some(stream) = panel_watch {
-        std::thread::spawn(move || {
-            let mut last_seq: Option<u64> = None;
+    std::thread::spawn(move || {
+        let mut current = panel_watch;
+        let mut last_seq: Option<u64> = None;
+        loop {
+            let Some(stream) = current.take().or_else(connect_panel_watch) else {
+                watcher_active.store(false, Ordering::Relaxed);
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            };
+            watcher_active.store(true, Ordering::Relaxed);
             for line in BufReader::new(stream).lines().map_while(Result::ok) {
                 let mut parts = line.split_whitespace();
                 let overlay = parts.next().and_then(PanelAction::from_overlay_name);
@@ -679,15 +686,21 @@ pub(super) fn run_panel(
                 }
             }
             watcher_active.store(false, Ordering::Relaxed);
-        });
-    }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
 
+    let wifi_connected = Arc::new(AtomicBool::new(app.net.wifi_connected));
+    let wifi_connected_net = wifi_connected.clone();
     let tx_net = tx.clone();
     std::thread::spawn(move || {
         loop {
-            if matches!(watch_network(&tx_net), Ok(false))
-                || tx_net.send(PanelMsg::Network(probe_network())).is_err()
-            {
+            if matches!(watch_network(&tx_net), Ok(false)) {
+                break;
+            }
+            let net = probe_network();
+            wifi_connected_net.store(net.wifi_connected, Ordering::Relaxed);
+            if tx_net.send(PanelMsg::Network(net)).is_err() {
                 break;
             }
             std::thread::sleep(Duration::from_secs(15));
@@ -727,11 +740,12 @@ pub(super) fn run_panel(
             if battery_tick && tx.send(PanelMsg::Battery(battery::probe())).is_err() {
                 return;
             }
-            // Signal strength may change independently of connection state.
+            // Signal strength may change independently of connection state; skip when Wi-Fi is off/disconnected.
             wifi_elapsed += interval;
             if wifi_elapsed >= 30 {
                 wifi_elapsed = 0;
-                if let Some((Some(ssid), signal)) = active_wifi_details()
+                if wifi_connected.load(Ordering::Relaxed)
+                    && let Some((Some(ssid), signal)) = active_wifi_details()
                     && tx.send(PanelMsg::WifiSignal(ssid, signal)).is_err()
                 {
                     return;

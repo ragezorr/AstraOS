@@ -542,6 +542,11 @@ fn alongside_warning(messages: &Messages, preview: &InstallPreview) -> Option<St
 fn read_password(source: &PasswordSource, input: &mut dyn BufRead) -> Result<SecretString, String> {
     let raw = match source {
         PasswordSource::Fd(fd) => {
+            if *fd <= 2 {
+                return Err(format!(
+                    "--password-fd must be greater than 2 (got {fd}); use --password-stdin for stdin"
+                ));
+            }
             let mut file = unsafe { File::from_raw_fd(*fd) };
             let mut text = String::new();
             file.read_to_string(&mut text)
@@ -590,10 +595,20 @@ fn read_password_prompt() -> Result<String, String> {
 fn execute_worker(
     messages: &Messages,
     plan: &InstallPlan,
-    encoded_request: String,
+    mut encoded_request: String,
     worker_override: Option<&Path>,
     output: &mut dyn Write,
 ) -> ExitCode {
+    let wipe_secret = |s: &mut String| {
+        // SAFETY: writing 0x00 bytes preserves valid UTF-8 before immediate `clear()`.
+        unsafe {
+            for byte in s.as_bytes_mut() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        s.clear();
+    };
     let mut cmd = if let Some(path) = worker_override {
         Command::new(path)
     } else if let Ok(custom) = std::env::var("ASTRA_INSTALL_WORKER")
@@ -615,6 +630,7 @@ fn execute_worker(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(err) => {
+            wipe_secret(&mut encoded_request);
             eprintln!("failed to launch installer worker: {err}");
             let _ = writeln!(output, "disk_state=untouched");
             return ExitCode::from(1);
@@ -628,15 +644,19 @@ fn execute_worker(
             eprintln!("failed to send installation request to worker: {err}");
         }
     }
-    drop(encoded_request);
+    wipe_secret(&mut encoded_request);
 
     let mut final_event: Option<WorkerEvent> = None;
+    let mut reached_destructive_stage = false;
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
             if let Some(event) = parse_worker_event(&line) {
                 match &event {
                     WorkerEvent::StageStarted { stage, percent } => {
+                        if *stage != InstallStage::Preflight {
+                            reached_destructive_stage = true;
+                        }
                         let _ = writeln!(
                             output,
                             "[{percent:3}%] {}",
@@ -699,12 +719,17 @@ fn execute_worker(
         }
         None => {
             let code = status.map_or(1, |s| s.code().unwrap_or(1));
+            let disk_state = if reached_destructive_stage {
+                DiskWriteState::ModifiedIncomplete
+            } else {
+                DiskWriteState::Untouched
+            };
             let _ = writeln!(
                 output,
                 "installer worker terminated unexpectedly on {} (exit {code})",
                 plan.disk.device_path
             );
-            let _ = writeln!(output, "disk_state=modified-incomplete");
+            let _ = writeln!(output, "disk_state={}", disk_state.as_slug());
             ExitCode::from(1)
         }
         _ => ExitCode::from(1),
@@ -954,6 +979,36 @@ mod tests {
         let out_text = String::from_utf8(output).unwrap();
         assert!(out_text.contains("disk_state=modified-incomplete"));
         assert!(out_text.contains("injected extract error"));
+    }
+
+    #[test]
+    fn reports_untouched_when_worker_exits_before_destructive_stage() {
+        let zones = setup_zoneinfo();
+        let tmp = TempDir::new().unwrap();
+        let worker = write_mock_worker(tmp.path(), "#!/bin/sh\nexit 1\n");
+        let fd = make_pipe_with_secret("AstraSecret!99");
+        let args = vec![
+            "--disk".to_owned(),
+            "/dev/vda".to_owned(),
+            "--username".to_owned(),
+            "danylo".to_owned(),
+            "--password-fd".to_owned(),
+            fd.to_string(),
+            "--yes".to_owned(),
+        ];
+        let mut input = Cursor::new(Vec::new());
+        let mut output = Vec::new();
+        let code = cmd_install_with(
+            &args,
+            &[test_disk()],
+            zones.path(),
+            Some(&worker),
+            &mut input,
+            &mut output,
+        );
+        assert_eq!(code, ExitCode::from(1));
+        let out_text = String::from_utf8(output).unwrap();
+        assert!(out_text.contains("disk_state=untouched"));
     }
 
     #[test]

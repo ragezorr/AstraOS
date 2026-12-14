@@ -15,10 +15,10 @@ use std::{cell::RefCell, path::PathBuf, process::ExitCode};
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, App, Appearance, Canvas, ControlState, Event, FocusManager, Keysym,
-    MenuItem, MenuState, Pointer, Rect, SessionAccount, SessionClock, SessionScreenHits,
-    SessionScreenSpec, TextInputState, TextKeyResult, Theme, ThemeMode, WidgetId, channel,
-    draw_menu, draw_session_screen, render_offscreen, run_lock, session_ids as ids,
+    A11yTree, Action, App, Appearance, Canvas, ControlState, Event, FocusManager, Keysym, MenuItem,
+    MenuState, Pointer, Rect, SessionAccount, SessionClock, SessionScreenHits, SessionScreenSpec,
+    TextInputState, TextKeyResult, Theme, ThemeMode, WidgetId, channel, draw_menu,
+    draw_session_screen, render_offscreen, run_lock, session_ids as ids,
 };
 use sys::{current_username, is_live_session, power_action, send_ctl, verify_user_password};
 
@@ -100,7 +100,9 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.mode = Mode::ControlCenter;
                 i += 1;
             }
-            "--notification-center" | "--notification-banner" | "--notification-center-expanded" => {
+            "--notification-center"
+            | "--notification-banner"
+            | "--notification-center-expanded" => {
                 cli.mode = Mode::Notifications {
                     banner: args[i] == "--notification-banner",
                     expanded: args[i] == "--notification-center-expanded",
@@ -363,7 +365,7 @@ impl LockApp {
             return Action::Ignore;
         }
         self.password.on_blur();
-        let pass = self.password.text().to_owned();
+        let mut pass = self.password.text().to_owned();
         let user = self.username.clone();
         let mock = self.mock_password.clone();
         let tx = self.tx.clone();
@@ -371,6 +373,14 @@ impl LockApp {
         self.error = None;
         std::thread::spawn(move || {
             let ok = verify_user_password(&user, &pass, mock.as_deref());
+            // SAFETY: zeroing UTF-8 bytes with 0x00 before immediate clear/drop.
+            unsafe {
+                for byte in pass.as_bytes_mut() {
+                    std::ptr::write_volatile(byte, 0);
+                }
+            }
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            pass.clear();
             let _ = tx.send(LockMsg::AuthResult(ok));
         });
         Action::Redraw
@@ -488,7 +498,7 @@ impl App for LockApp {
                     println!("AstraOS Lock unlocked");
                     Action::Close
                 } else {
-                    self.password.set_text("");
+                    self.password.clear_secret();
                     self.password.on_blur();
                     self.error = Some(self.messages.get("shell-lock-invalid"));
                     self.set_focus(Some(ids::PASSWORD));

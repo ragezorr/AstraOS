@@ -73,6 +73,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                     layer.layer_surface().send_configure();
                 }
                 drop(map);
+                data.state.reconfigure_lock_surfaces();
                 data.state.reflow_windows();
                 data.state.needs_redraw = true;
             }
@@ -92,14 +93,35 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
         data.state.socket_name.to_string_lossy()
     );
 
-    let mut first_frame = true;
+    let mut surface_current = false;
+    let mut last_window_size = backend.window_size();
+    let frame_interval = std::time::Duration::from_millis(16);
+    let mut last_frame_sent = std::time::Instant::now()
+        .checked_sub(frame_interval)
+        .unwrap_or_else(std::time::Instant::now);
+    let mut deferred_frame_deadline: Option<std::time::Instant> = None;
     while data.state.running {
+        if let Some(deadline) = deferred_frame_deadline
+            && std::time::Instant::now() >= deadline
+        {
+            deferred_frame_deadline = None;
+            last_frame_sent = std::time::Instant::now();
+            data.state.send_frames(&output);
+        }
         if std::mem::take(&mut data.state.needs_redraw) {
-            let full_damage = Rectangle::from_size(backend.window_size());
-            let age = if std::mem::take(&mut first_frame) {
-                0
-            } else {
+            let current_size = backend.window_size();
+            let resized = current_size != last_window_size;
+            if resized {
+                last_window_size = current_size;
+                surface_current = false;
+            }
+            // Query buffer_age BEFORE offscreen backdrop/screenshot passes switch the
+            // EGL context to surfaceless FBO rendering (otherwise eglQuerySurface
+            // fails with EGL_BAD_SURFACE).
+            let age = if surface_current {
                 backend.buffer_age().unwrap_or_default()
+            } else {
+                0
             };
             let elements = {
                 let renderer = backend.renderer();
@@ -186,22 +208,33 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                     elements
                 }
             };
-            // Preparing the backdrop may bind an offscreen EGL target. Present
-            // only after binding the window again and rendering actual damage.
-            let damaged = {
+            let damage = {
                 let (renderer, mut framebuffer) = backend.bind()?;
                 tracker
                     .render_output(renderer, &mut framebuffer, age, &elements, BACKGROUND)?
                     .damage
-                    .is_some()
+                    .cloned()
             };
-            if damaged {
-                backend.submit(Some(&[full_damage]))?;
+            if let Some(damage) = damage {
+                backend.submit(Some(&damage))?;
+                surface_current = true;
+            } else {
+                // Offscreen backdrop/screenshot passes may have left the EGL context
+                // surfaceless when render_output skipped drawing to the window surface.
+                surface_current = false;
             }
-            data.state.send_frames(&output);
-            data.update_clients()?;
+            let now = std::time::Instant::now();
+            if now.saturating_duration_since(last_frame_sent) >= frame_interval {
+                last_frame_sent = now;
+                deferred_frame_deadline = None;
+                data.state.send_frames(&output);
+            } else {
+                deferred_frame_deadline = Some(last_frame_sent + frame_interval);
+            }
         }
-        event_loop.dispatch(None, data)?;
+        let timeout = deferred_frame_deadline
+            .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
+        event_loop.dispatch(timeout, data)?;
         data.update_clients()?;
     }
     Ok(())

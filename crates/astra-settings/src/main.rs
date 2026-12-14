@@ -217,7 +217,12 @@ fn main() -> ExitCode {
             .unwrap_or_else(|| "en".to_owned())
     });
 
-    let mut app = SettingsApp::new(appearance, &locale);
+    let (tx, rx) = channel::channel();
+    let mut app = if cli.snapshot.is_some() {
+        SettingsApp::new(appearance, &locale)
+    } else {
+        SettingsApp::new_async(appearance, &locale, tx)
+    };
     app.section = cli.section;
 
     if let Some(path) = cli.snapshot {
@@ -236,7 +241,6 @@ fn main() -> ExitCode {
     }
 
     let title = app.messages.get("settings-title");
-    let (_tx, rx) = channel::channel();
     match astra_ui::run(
         WindowOptions {
             title: &title,
@@ -256,12 +260,20 @@ fn main() -> ExitCode {
     }
 }
 
+enum SettingsMsg {
+    Network(NetworkState),
+    Audio(AudioState),
+    Output(OutputInfo),
+    CommandError(String),
+}
+
 struct SettingsApp {
     size: (i32, i32),
     window_focused: bool,
     appearance: Appearance,
     theme: Theme,
     messages: Messages,
+    tx: Option<channel::Sender<SettingsMsg>>,
     section: Section,
     search: TextInputState,
     search_focused: bool,
@@ -273,6 +285,7 @@ struct SettingsApp {
     network: NetworkState,
     audio: AudioState,
     dragging_vol: bool,
+    dragging_vol_unmuted: bool,
     dragging_dock_size: bool,
     dragging_dock_mag: bool,
 
@@ -297,6 +310,27 @@ struct SettingsApp {
 
 impl SettingsApp {
     fn new(appearance: Appearance, locale: &str) -> Self {
+        let mut app = Self::new_base(appearance, locale, None);
+        app.network = probe_network();
+        app.audio = probe_audio();
+        app.output = probe_output();
+        app.wifi_anim
+            .snap(if app.network.wifi_enabled { 1.0 } else { 0.0 });
+        app.mute_anim.snap(if app.audio.muted { 1.0 } else { 0.0 });
+        app
+    }
+
+    fn new_async(appearance: Appearance, locale: &str, tx: channel::Sender<SettingsMsg>) -> Self {
+        let app = Self::new_base(appearance, locale, Some(tx));
+        app.probe_all_async();
+        app
+    }
+
+    fn new_base(
+        appearance: Appearance,
+        locale: &str,
+        tx: Option<channel::Sender<SettingsMsg>>,
+    ) -> Self {
         let session_cfg = session_env_path()
             .as_deref()
             .map(load_session_locale_from)
@@ -316,8 +350,8 @@ impl SettingsApp {
             .position(|(xkb, _)| *xkb == session_cfg.xkb_layout)
             .unwrap_or(0);
         let dock = DockConfig::current();
-        let network = probe_network();
-        let audio = probe_audio();
+        let network = NetworkState::default();
+        let audio = AudioState::default();
 
         Self {
             size: (WIDTH, HEIGHT),
@@ -325,13 +359,14 @@ impl SettingsApp {
             theme: Theme::for_mode(appearance.mode),
             appearance,
             messages: Messages::new(LANGUAGES[lang_idx].0),
+            tx,
             section: Section::Appearance,
             search: TextInputState::new("", false),
             search_focused: false,
             lang_idx,
             layout_idx,
             dock,
-            output: probe_output(),
+            output: OutputInfo::default(),
             theme_seg_anim: SpringValue::snappy(if appearance.mode == ThemeMode::Dark {
                 1.0
             } else {
@@ -355,11 +390,12 @@ impl SettingsApp {
             dock_autohide_anim: SpringValue::gentle(if dock.auto_hide { 1.0 } else { 0.0 }),
             dock_trash_anim: SpringValue::gentle(if dock.show_trash { 1.0 } else { 0.0 }),
             dock_indicators_anim: SpringValue::gentle(if dock.show_indicators { 1.0 } else { 0.0 }),
-            wifi_anim: SpringValue::gentle(if network.wifi_enabled { 1.0 } else { 0.0 }),
-            mute_anim: SpringValue::gentle(if audio.muted { 1.0 } else { 0.0 }),
+            wifi_anim: SpringValue::gentle(0.0),
+            mute_anim: SpringValue::gentle(0.0),
             network,
             audio,
             dragging_vol: false,
+            dragging_vol_unmuted: false,
             dragging_dock_size: false,
             dragging_dock_mag: false,
             banner: None,
@@ -367,6 +403,80 @@ impl SettingsApp {
             menu: MenuState::default(),
             pointer: None,
             hits: RefCell::new(SettingsHits::default()),
+        }
+    }
+
+    fn probe_all_async(&self) {
+        let Some(tx) = self.tx.clone() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            let tx_net = tx.clone();
+            let tx_aud = tx.clone();
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let _ = tx_net.send(SettingsMsg::Network(probe_network()));
+                });
+                s.spawn(move || {
+                    let _ = tx_aud.send(SettingsMsg::Audio(probe_audio()));
+                });
+                let _ = tx.send(SettingsMsg::Output(probe_output()));
+            });
+        });
+    }
+
+    fn refresh_network_async(&mut self) {
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                let _ = tx.send(SettingsMsg::Network(probe_network()));
+            });
+        } else {
+            self.network = probe_network();
+            self.wifi_anim
+                .snap(if self.network.wifi_enabled { 1.0 } else { 0.0 });
+        }
+    }
+
+    fn refresh_audio_async(&mut self) {
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                let _ = tx.send(SettingsMsg::Audio(probe_audio()));
+            });
+        } else {
+            self.audio = probe_audio();
+            self.mute_anim
+                .snap(if self.audio.muted { 1.0 } else { 0.0 });
+        }
+    }
+
+    fn refresh_output_async(&mut self) {
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                let _ = tx.send(SettingsMsg::Output(probe_output()));
+            });
+        } else {
+            self.output = probe_output();
+        }
+    }
+
+    fn apply_volume_async(&self, pct: u8, unmute: bool) {
+        let available = self.audio.available;
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                if unmute {
+                    let _ = set_audio_mute(false);
+                }
+                if let Err(err) = set_audio_volume(pct)
+                    && available
+                {
+                    let _ = tx.send(SettingsMsg::CommandError(err));
+                }
+            });
+        } else {
+            if unmute {
+                let _ = set_audio_mute(false);
+            }
+            let _ = set_audio_volume(pct);
         }
     }
 
@@ -626,18 +736,12 @@ impl SettingsApp {
             let cur = f32::from(self.audio.volume_pct) / 100.0;
             if let Some(next) = slider_key_step(cur, key.keysym, 0.05) {
                 let pct = (next * 100.0).round() as u8;
+                let was_muted = self.audio.muted;
                 self.audio.volume_pct = pct;
                 self.audio.muted = false;
                 self.mute_anim
                     .set_target(0.0, self.appearance.reduced_motion);
-                if let Err(err) = set_audio_volume(pct)
-                    && self.audio.available
-                {
-                    let msg = self
-                        .messages
-                        .get_with_args("settings-err-command", &[("detail", &err)]);
-                    self.banner = Some((AlertKind::Error, msg));
-                }
+                self.apply_volume_async(pct, was_muted);
                 return self.action_for_state();
             }
         }
@@ -680,7 +784,6 @@ impl SettingsApp {
                     let px = dock_size_from_norm(slider_value_from_x(sr, x));
                     if px != self.dock.icon_size {
                         self.dock.icon_size = px;
-                        let _ = self.dock.save_user();
                     }
                 }
                 if self.dragging_dock_mag
@@ -690,7 +793,6 @@ impl SettingsApp {
                     let snapped = if val < 5 { 0 } else { val };
                     if snapped != self.dock.magnification {
                         self.dock.magnification = snapped;
-                        let _ = self.dock.save_user();
                     }
                 }
                 if self.dragging_vol
@@ -698,10 +800,12 @@ impl SettingsApp {
                 {
                     let pct = (slider_value_from_x(sr, x) * 100.0).round() as u8;
                     if pct != self.audio.volume_pct {
+                        if self.audio.muted {
+                            self.dragging_vol_unmuted = true;
+                        }
                         self.audio.volume_pct = pct;
                         self.audio.muted = false;
                         self.mute_anim.set_target(0.0, reduced);
-                        let _ = set_audio_volume(pct);
                     }
                 }
                 self.action_for_state()
@@ -715,7 +819,11 @@ impl SettingsApp {
                     self.dragging_dock_mag = false;
                     self.save_dock();
                 }
-                self.dragging_vol = false;
+                if self.dragging_vol {
+                    self.dragging_vol = false;
+                    let unmute = std::mem::take(&mut self.dragging_vol_unmuted);
+                    self.apply_volume_async(self.audio.volume_pct, unmute);
+                }
                 self.action_for_state()
             }
             Pointer::Press | Pointer::SecondaryPress => {
@@ -761,20 +869,9 @@ impl SettingsApp {
                                 self.dock = DockConfig::current();
                                 self.sync_dock_springs();
                             }
-                            Section::Display => self.output = probe_output(),
-                            Section::Network => {
-                                self.network = probe_network();
-                                self.wifi_anim.snap(if self.network.wifi_enabled {
-                                    1.0
-                                } else {
-                                    0.0
-                                });
-                            }
-                            Section::Sound => {
-                                self.audio = probe_audio();
-                                self.mute_anim
-                                    .snap(if self.audio.muted { 1.0 } else { 0.0 });
-                            }
+                            Section::Display => self.refresh_output_async(),
+                            Section::Network => self.refresh_network_async(),
+                            Section::Sound => self.refresh_audio_async(),
                             _ => {}
                         }
                         return Action::Redraw;
@@ -956,26 +1053,27 @@ impl SettingsApp {
                 }
                 if h.wifi_switch.is_some_and(|r| r.contains(x, y)) {
                     let next = !self.network.wifi_enabled;
-                    match set_wifi_radio(next) {
-                        Ok(()) => {
-                            self.network = probe_network();
-                            self.wifi_anim.set_target(
-                                if self.network.wifi_enabled { 1.0 } else { 0.0 },
-                                reduced,
-                            );
-                            self.banner = None;
-                        }
-                        Err(err) => {
-                            let msg = self
-                                .messages
-                                .get_with_args("settings-err-command", &[("detail", &err)]);
-                            self.banner = Some((AlertKind::Error, msg));
-                        }
+                    self.network.wifi_enabled = next;
+                    self.wifi_anim
+                        .set_target(if next { 1.0 } else { 0.0 }, reduced);
+                    self.banner = None;
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            if let Err(err) = set_wifi_radio(next) {
+                                let _ = tx.send(SettingsMsg::CommandError(err));
+                            }
+                            let _ = tx.send(SettingsMsg::Network(probe_network()));
+                        });
+                    } else if let Err(err) = set_wifi_radio(next) {
+                        let msg = self
+                            .messages
+                            .get_with_args("settings-err-command", &[("detail", &err)]);
+                        self.banner = Some((AlertKind::Error, msg));
                     }
                     return self.action_for_state();
                 }
                 if h.net_refresh_btn.is_some_and(|r| r.contains(x, y)) {
-                    self.network = probe_network();
+                    self.refresh_network_async();
                     return Action::Redraw;
                 }
                 for (dev, is_conn, rect) in &h.net_device_btns {
@@ -991,17 +1089,21 @@ impl SettingsApp {
                             self.banner = None;
                             return Action::Redraw;
                         }
-                        match toggle_device_connection(dev, *is_conn) {
-                            Ok(()) => {
-                                self.network = probe_network();
-                                self.banner = None;
-                            }
-                            Err(err) => {
-                                let msg = self
-                                    .messages
-                                    .get_with_args("settings-err-command", &[("detail", &err)]);
-                                self.banner = Some((AlertKind::Error, msg));
-                            }
+                        self.banner = None;
+                        let dev_owned = dev.clone();
+                        let conn_flag = *is_conn;
+                        if let Some(tx) = self.tx.clone() {
+                            std::thread::spawn(move || {
+                                if let Err(err) = toggle_device_connection(&dev_owned, conn_flag) {
+                                    let _ = tx.send(SettingsMsg::CommandError(err));
+                                }
+                                let _ = tx.send(SettingsMsg::Network(probe_network()));
+                            });
+                        } else if let Err(err) = toggle_device_connection(&dev_owned, conn_flag) {
+                            let msg = self
+                                .messages
+                                .get_with_args("settings-err-command", &[("detail", &err)]);
+                            self.banner = Some((AlertKind::Error, msg));
                         }
                         return Action::Redraw;
                     }
@@ -1011,19 +1113,30 @@ impl SettingsApp {
                 {
                     self.dragging_vol = true;
                     let pct = (slider_value_from_x(sr, x) * 100.0).round() as u8;
+                    let was_muted = self.audio.muted;
+                    self.dragging_vol_unmuted = was_muted;
                     self.audio.volume_pct = pct;
                     self.audio.muted = false;
                     self.mute_anim.set_target(0.0, reduced);
-                    let _ = set_audio_volume(pct);
+                    self.apply_volume_async(pct, was_muted);
                     return self.action_for_state();
                 }
                 if h.mute_switch.is_some_and(|r| r.contains(x, y)) {
                     let next = !self.audio.muted;
+                    let available = self.audio.available;
                     self.audio.muted = next;
                     self.mute_anim
                         .set_target(if next { 1.0 } else { 0.0 }, reduced);
-                    if let Err(err) = set_audio_mute(next)
-                        && self.audio.available
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            if let Err(err) = set_audio_mute(next)
+                                && available
+                            {
+                                let _ = tx.send(SettingsMsg::CommandError(err));
+                            }
+                        });
+                    } else if let Err(err) = set_audio_mute(next)
+                        && available
                     {
                         let msg = self
                             .messages
@@ -1041,19 +1154,48 @@ impl SettingsApp {
 }
 
 impl App for SettingsApp {
-    type Message = ();
+    type Message = SettingsMsg;
 
     fn event(&mut self, event: Event<Self::Message>) -> Action {
         match event {
+            Event::Message(msg) => match msg {
+                SettingsMsg::Network(net) => {
+                    self.network = net;
+                    self.wifi_anim.set_target(
+                        if self.network.wifi_enabled { 1.0 } else { 0.0 },
+                        self.appearance.reduced_motion,
+                    );
+                    self.action_for_state()
+                }
+                SettingsMsg::Audio(audio) => {
+                    if !self.dragging_vol {
+                        self.audio = audio;
+                        self.mute_anim.set_target(
+                            if self.audio.muted { 1.0 } else { 0.0 },
+                            self.appearance.reduced_motion,
+                        );
+                    }
+                    self.action_for_state()
+                }
+                SettingsMsg::Output(output) => {
+                    self.output = output;
+                    Action::Redraw
+                }
+                SettingsMsg::CommandError(err) => {
+                    let msg = self
+                        .messages
+                        .get_with_args("settings-err-command", &[("detail", &err)]);
+                    self.banner = Some((AlertKind::Error, msg));
+                    Action::Redraw
+                }
+            },
             Event::Resize(w, h) => {
                 self.size = (w, h);
                 Action::Redraw
             }
             Event::Focus(focused) => {
                 if focused && !self.window_focused && self.section == Section::Network {
-                    self.network = probe_network();
-                    self.wifi_anim
-                        .snap(if self.network.wifi_enabled { 1.0 } else { 0.0 });
+                    self.refresh_network_async();
                 }
                 self.window_focused = focused;
                 Action::Redraw

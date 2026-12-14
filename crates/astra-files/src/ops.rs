@@ -93,10 +93,14 @@ pub fn list_directory(
         }
         let path = item.path();
         let sym_meta = fs::symlink_metadata(&path).ok();
-        let meta = fs::metadata(&path).ok().or(sym_meta.clone());
         let is_symlink = sym_meta
             .as_ref()
             .is_some_and(|m| m.file_type().is_symlink());
+        let meta = if is_symlink {
+            fs::metadata(&path).ok().or(sym_meta)
+        } else {
+            sym_meta
+        };
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         let size = meta
             .as_ref()
@@ -110,12 +114,7 @@ pub fn list_directory(
             hidden,
         });
     }
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
     Ok(entries)
 }
 

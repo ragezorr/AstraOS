@@ -45,29 +45,6 @@ vec3 sample_clamped(vec2 uv, vec2 margin) {
     return texture2D(tex, clamp(uv, margin, vec2(1.0) - margin)).rgb;
 }
 
-vec3 blur_vertical(vec2 uv, vec2 margin) {
-    float sigma_px = max(blur_sigma * output_scale, 0.0);
-    if (sigma_px < 0.05) {
-        return sample_clamped(uv, margin);
-    }
-    float radius = min(sigma_px * 3.0, 30.0);
-    float step_px = radius / 12.0;
-    float step_y = step_px / capture_size.y;
-    float inv_2s2 = 0.5 / (sigma_px * sigma_px);
-
-    vec3 sum = sample_clamped(uv, margin);
-    float weight_sum = 1.0;
-    for (int i = 1; i <= 12; i++) {
-        float d = step_px * float(i);
-        float w = exp(-d * d * inv_2s2);
-        vec2 offset = vec2(0.0, step_y * float(i));
-        sum += (sample_clamped(uv + offset, margin)
-              + sample_clamped(uv - offset, margin)) * w;
-        weight_sum += 2.0 * w;
-    }
-    return sum / weight_sum;
-}
-
 // Continuous cubic superellipse corner extent (x^3 + y^3 = 1).
 vec2 corner_extent(vec2 radius, vec2 half_size) {
     return clamp(radius * 1.5, vec2(0.0), half_size);
@@ -226,11 +203,11 @@ vec3 refracted_at(
     vec2 sample_uv = uv + offset * texel;
     vec3 color;
     if (glass_chroma <= 0.0001) {
-        color = blur_vertical(clamp(sample_uv + duv, margin, vec2(1.0) - margin), margin);
+        color = sample_clamped(sample_uv + duv, margin);
     } else {
-        color.r = blur_vertical(clamp(sample_uv + duv * (1.0 + glass_chroma), margin, vec2(1.0) - margin), margin).r;
-        color.g = blur_vertical(clamp(sample_uv + duv, margin, vec2(1.0) - margin), margin).g;
-        color.b = blur_vertical(clamp(sample_uv + duv * (1.0 - glass_chroma), margin, vec2(1.0) - margin), margin).b;
+        color.r = sample_clamped(sample_uv + duv * (1.0 + glass_chroma), margin).r;
+        color.g = sample_clamped(sample_uv + duv, margin).g;
+        color.b = sample_clamped(sample_uv + duv * (1.0 - glass_chroma), margin).b;
     }
     return color;
 }
@@ -273,17 +250,11 @@ void main() {
     float band = clamp(bevel_px > 0.0 ? bevel_px : radius, 1.0, min(half_size.x, half_size.y));
     vec2 margin = vec2(1.2) / capture_size;
     vec3 refracted;
-    if (abs(disp_px) < 0.01) {
-        vec2 texel = mix(0.75, 2.5, clamp(1.0 + sd_lens / band, 0.0, 1.0)) / capture_size;
-        refracted = 0.25 * (
-            blur_vertical(clamp(v_coords + vec2(0.375, -0.125) * texel, margin, vec2(1.0) - margin), margin) +
-            blur_vertical(clamp(v_coords + vec2(0.125, 0.375) * texel, margin, vec2(1.0) - margin), margin) +
-            blur_vertical(clamp(v_coords + vec2(-0.375, 0.125) * texel, margin, vec2(1.0) - margin), margin) +
-            blur_vertical(clamp(v_coords + vec2(-0.125, -0.375) * texel, margin, vec2(1.0) - margin), margin)
-        );
+    if (abs(disp_px) < 0.01 || -sd_lens > band + 1.0) {
+        // Flat interior (or zero displacement): texture is already 2D Gaussian-blurred.
+        refracted = sample_clamped(v_coords, margin);
     } else {
-        // 4-tap rotated-grid supersampling with lip footprint widening to avoid
-        // aliasing across high-contrast backdrop edges.
+        // 4-tap rotated-grid supersampling only within the thin refractive bevel rim.
         vec2 texel = mix(0.75, 2.5, clamp(1.0 + sd_lens / band, 0.0, 1.0)) / capture_size;
         refracted = 0.25 * (
             refracted_at(p, vec2(0.375, -0.125), half_size, radius, band, depth_px, disp_px, v_coords, texel, margin) +

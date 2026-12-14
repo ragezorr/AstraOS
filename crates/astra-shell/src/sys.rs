@@ -200,6 +200,9 @@ pub fn current_username() -> String {
 }
 
 pub fn send_ctl(command: &str) -> bool {
+    if command.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return false;
+    }
     let Some(path) = std::env::var_os("ASTRA_COMPOSITOR_CTL") else {
         return false;
     };
@@ -215,6 +218,9 @@ pub fn query_ctl(command: &str) -> Option<String> {
 }
 
 pub fn query_ctl_timeout(command: &str, timeout: Duration) -> Option<String> {
+    if command.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return None;
+    }
     let path = std::env::var_os("ASTRA_COMPOSITOR_CTL")?;
     let mut stream = UnixStream::connect(path).ok()?;
     let _ = stream.set_write_timeout(Some(timeout));
@@ -222,7 +228,7 @@ pub fn query_ctl_timeout(command: &str, timeout: Duration) -> Option<String> {
     writeln!(stream, "{command}").ok()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut out = String::new();
-    let _ = stream.read_to_string(&mut out);
+    stream.read_to_string(&mut out).ok()?;
     Some(out)
 }
 
@@ -234,7 +240,11 @@ pub fn connect_panel_watch() -> Option<UnixStream> {
 }
 
 pub fn spawn_app(program: &str, args: &[&str]) {
-    if std::env::var_os("ASTRA_COMPOSITOR_CTL").is_some() {
+    let has_ipc_delim = |s: &str| s.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0));
+    if std::env::var_os("ASTRA_COMPOSITOR_CTL").is_some()
+        && !has_ipc_delim(program)
+        && !args.iter().any(|a| has_ipc_delim(a))
+    {
         let mut cmd = format!("spawn\t{program}");
         for a in args {
             cmd.push('\t');
@@ -375,43 +385,19 @@ pub fn probe_local_clock(locale: &str, compact: bool) -> (String, String) {
 }
 
 pub fn probe_network() -> NetworkSummary {
-    let state_out = Command::new("nmcli")
+    let radio_out = Command::new("nmcli")
         .env("LC_ALL", "C")
-        .args(["-t", "-f", "STATE", "general"])
+        .args(["-t", "-f", "WIFI", "radio"])
         .output();
-    let Ok(out) = state_out else {
+    let Ok(out) = radio_out else {
         return NetworkSummary::default();
     };
     if !out.status.success() {
         return NetworkSummary::default();
     }
-    let state_str = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
-    let connected = state_str.starts_with("connected");
-    let wifi_enabled = Command::new("nmcli")
-        .env("LC_ALL", "C")
-        .args(["-t", "-f", "WIFI", "radio"])
-        .output()
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim()
-                .eq_ignore_ascii_case("enabled")
-        })
-        .unwrap_or(false);
-    let active_name = Command::new("nmcli")
-        .env("LC_ALL", "C")
-        .args(["-t", "-f", "NAME", "connection", "show", "--active"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty() && *l != "lo")
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
+    let wifi_enabled = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .eq_ignore_ascii_case("enabled");
 
     let (wifi_ssid, wifi_signal) = if wifi_enabled {
         active_wifi_details().unwrap_or((None, None))
@@ -422,12 +408,12 @@ pub fn probe_network() -> NetworkSummary {
 
     NetworkSummary {
         available: true,
-        connected,
+        connected: wifi_connected,
         wifi_enabled,
         wifi_connected,
         wifi_signal,
         wifi_ssid,
-        label: active_name,
+        label: String::new(),
     }
 }
 

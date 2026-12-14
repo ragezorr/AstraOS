@@ -3,8 +3,8 @@ use std::error::Error;
 use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, AppBadgeKind, Appearance, Canvas, CursorShape, Face, MenuItem, MenuPlacement,
-    MenuState, Metrics, OffscreenSurface, Rect, Theme, ThemeMode, UiIcon, WidgetId,
-    draw_dock_menu, draw_menu, render_offscreen,
+    MenuState, Metrics, OffscreenSurface, Rect, Theme, ThemeMode, UiIcon, WidgetId, draw_dock_menu,
+    draw_menu, render_offscreen,
 };
 
 pub fn menus(mode: ThemeMode, locale: &str) -> Result<OffscreenSurface, Box<dyn Error>> {

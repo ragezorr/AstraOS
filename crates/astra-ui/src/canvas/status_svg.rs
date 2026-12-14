@@ -314,7 +314,9 @@ mod tests {
             });
             let lit = surface
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[3] > 60)
                 .count();
             assert!(lit > 20, "expected rendered pixels for {icon:?}, got {lit}");

@@ -61,7 +61,8 @@ pub fn parse_worker_request(input: &str) -> Result<WorkerRequest, String> {
     if input.len() > MAX_WORKER_REQUEST_BYTES {
         return Err("worker request exceeds maximum allowed size".to_owned());
     }
-    let raw: RawWorkerRequest = toml::from_str(input).map_err(|err| err.to_string())?;
+    let raw: RawWorkerRequest = toml::from_str(input)
+        .map_err(|err| format!("malformed worker request: {}", err.message()))?;
     let secrets = InstallSecrets {
         user_password: SecretString::new(raw.secrets.user_password),
     };
@@ -373,5 +374,15 @@ mod tests {
                 _ => assert_eq!(event, parsed),
             }
         }
+    }
+
+    #[test]
+    fn parse_worker_request_errors_never_leak_secret_line() {
+        let malformed = "[secrets]\nuser_password = \"SuperSecret!42\n";
+        let err = parse_worker_request(malformed).unwrap_err();
+        assert!(
+            !err.contains("SuperSecret!42"),
+            "TOML parse error must not include plaintext secret: {err}"
+        );
     }
 }

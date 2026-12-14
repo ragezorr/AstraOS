@@ -151,7 +151,7 @@ fn read_png(path: &Path) -> Result<OffscreenSurface, Box<dyn Error>> {
         return Err("expected an RGB snapshot from AstraOS".into());
     }
     let mut pixels = Vec::with_capacity((frame.width * frame.height * 4) as usize);
-    for rgb in raw[..frame.buffer_size()].chunks_exact(3) {
+    for rgb in raw[..frame.buffer_size()].as_chunks::<3>().0 {
         pixels.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
     }
     Ok(OffscreenSurface {

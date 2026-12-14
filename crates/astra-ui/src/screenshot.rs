@@ -169,7 +169,10 @@ pub fn draw_screenshot_selection(
     let tw = canvas.measure_text(&label, Face::Interface, Metrics::FONT_CAPTION);
     let pw = tw + 16;
     let ph = 22;
-    let px = (sel.0 + sel.2 - pw).clamp(viewport.0 + 8, (viewport.0 + viewport.2 - pw - 8).max(8));
+    let px = (sel.0 + sel.2 - pw).clamp(
+        viewport.0 + 8,
+        (viewport.0 + viewport.2 - pw - 8).max(viewport.0 + 8),
+    );
     let py = if sel.1 + sel.3 + ph + 10 <= viewport.1 + viewport.3 {
         sel.1 + sel.3 + 8
     } else {
@@ -554,8 +557,10 @@ pub fn draw_screenshot_toolbar(
     {
         let tw = canvas.measure_text(tip_text, Face::Interface, Metrics::FONT_CAPTION) + 18;
         let th = 24;
-        let tx = (btn.0 + btn.2 / 2 - tw / 2)
-            .clamp(viewport.0 + 8, (viewport.0 + viewport.2 - tw - 8).max(8));
+        let tx = (btn.0 + btn.2 / 2 - tw / 2).clamp(
+            viewport.0 + 8,
+            (viewport.0 + viewport.2 - tw - 8).max(viewport.0 + 8),
+        );
         let ty = bounds.1 - th - 8;
         let tip = Rect(tx, ty, tw, th);
         canvas.dock_glass_surface(

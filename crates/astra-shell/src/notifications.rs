@@ -116,7 +116,7 @@ fn save_hint_image_data(id: u32, hints: &HashMap<&str, OwnedValue>) -> Option<Pa
         if has_alpha {
             rgba.extend_from_slice(row);
         } else {
-            for px in row.chunks_exact(3) {
+            for px in row.as_chunks::<3>().0 {
                 rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
             }
         }
@@ -749,7 +749,7 @@ mod tests {
 
     #[test]
     fn extracts_image_data_hint_and_prioritizes_icon_candidates() {
-        let pixels = vec![24u8, 128, 255, 255].repeat(8 * 8);
+        let pixels = [24u8, 128, 255, 255].repeat(8 * 8);
         let raw = zbus::zvariant::Value::from((8i32, 8i32, 32i32, true, 8i32, 4i32, pixels));
         let mut hints: HashMap<&str, OwnedValue> = HashMap::new();
         hints.insert("image-data", raw.try_into().unwrap());

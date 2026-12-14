@@ -90,25 +90,34 @@ impl XdgShellHandler for Astra {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
 
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
+            let Some(pointer) = seat.get_pointer() else {
+                return;
+            };
 
-            let window = self
+            let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
-                .unwrap()
-                .clone();
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
+                .cloned()
+            else {
+                return;
+            };
             let (_, maximized, _) = surface_title_and_states(wl_surface);
             let initial_window_location = if maximized {
                 self.restore_window_for_drag(&surface, start_data.location)
-                    .unwrap_or_else(|| self.space.element_location(&window).unwrap())
+                    .or_else(|| self.space.element_location(&window))
             } else {
-                self.space.element_location(&window).unwrap()
+                self.space.element_location(&window)
+            };
+            let Some(initial_window_location) = initial_window_location else {
+                return;
             };
 
             let grab = MoveSurfaceGrab {
@@ -129,20 +138,28 @@ impl XdgShellHandler for Astra {
         serial: Serial,
         edges: xdg_toplevel::ResizeEdge,
     ) {
-        let seat = Seat::from_resource(&seat).unwrap();
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
 
         let wl_surface = surface.wl_surface();
 
         if let Some(start_data) = check_grab(&seat, wl_surface, serial) {
-            let pointer = seat.get_pointer().unwrap();
+            let Some(pointer) = seat.get_pointer() else {
+                return;
+            };
 
-            let window = self
+            let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().unwrap().wl_surface() == wl_surface)
-                .unwrap()
-                .clone();
-            let initial_window_location = self.space.element_location(&window).unwrap();
+                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == wl_surface))
+                .cloned()
+            else {
+                return;
+            };
+            let Some(initial_window_location) = self.space.element_location(&window) else {
+                return;
+            };
             let initial_window_size = window.geometry().size;
 
             surface.with_pending_state(|state| {
@@ -323,7 +340,9 @@ pub fn handle_commit(popups: &mut PopupManager, space: &mut Space<Window>, surfa
                 let y = area.loc.y + (area.size.h - 640).max(0) / 2;
                 space.map_element(window.clone(), (x, y), true);
             }
-            window.toplevel().unwrap().send_configure();
+            if let Some(toplevel) = window.toplevel() {
+                toplevel.send_configure();
+            }
         }
     }
 
@@ -333,9 +352,7 @@ pub fn handle_commit(popups: &mut PopupManager, space: &mut Space<Window>, surfa
         match popup {
             PopupKind::Xdg(ref xdg) => {
                 if !xdg.is_initial_configure_sent() {
-                    // NOTE: This should never fail as the initial configure is always
-                    // allowed.
-                    xdg.send_configure().expect("initial configure failed");
+                    let _ = xdg.send_configure();
                 }
             }
             PopupKind::InputMethod(ref _input_method) => {}
@@ -351,14 +368,20 @@ impl Astra {
         let Some(window) = self
             .space
             .elements()
-            .find(|w| w.toplevel().unwrap().wl_surface() == &root)
+            .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
         else {
             return;
         };
 
-        let output = self.space.outputs().next().unwrap();
-        let output_geo = self.space.output_geometry(output).unwrap();
-        let window_geo = self.space.element_geometry(window).unwrap();
+        let Some(output) = self.space.outputs().next() else {
+            return;
+        };
+        let Some(output_geo) = self.space.output_geometry(output) else {
+            return;
+        };
+        let Some(window_geo) = self.space.element_geometry(window) else {
+            return;
+        };
 
         // The target geometry for the positioner should be relative to its parent's geometry, so
         // we will compute that here.

@@ -1,5 +1,5 @@
 use crate::mounts::MountGuard;
-use crate::steps::{query_uuid, run_cmd};
+use crate::steps::{query_uuid, run_cmd, run_cmd_allow_codes};
 use astra_install_core::{AlongsidePlan, partition_path};
 use std::fs;
 use std::path::Path;
@@ -57,12 +57,13 @@ pub fn check(disk: &str, plan: &AlongsidePlan) -> Result<(), String> {
     run_cmd("e2fsck", &["-fn", &existing], None)?;
     let properties = run_cmd("dumpe2fs", &["-h", &existing], None)?;
     let block_size = number_after(&properties, "Block size:")?;
+    const SHRINK_SAFETY_MARGIN_BYTES: u64 = 256 * 1024 * 1024;
     let minimum = run_cmd("resize2fs", &["-P", &existing], None)?;
     let minimum_blocks = number_after(&minimum, "Estimated minimum size of the filesystem:")?;
-    if minimum_blocks
+    let required_bytes = minimum_blocks
         .checked_mul(block_size)
-        .is_none_or(|bytes| bytes >= geometry.existing_sectors * 512)
-    {
+        .and_then(|bytes| bytes.checked_add(SHRINK_SAFETY_MARGIN_BYTES));
+    if required_bytes.is_none_or(|bytes| bytes >= geometry.existing_sectors * 512) {
         return Err("The existing ext4 filesystem cannot be shrunk by the amount requested".into());
     }
 
@@ -71,7 +72,7 @@ pub fn check(disk: &str, plan: &AlongsidePlan) -> Result<(), String> {
     guard.mount_read_only(&efi, &esp, "vfat")?;
     check_efi_directory(&esp)?;
     guard.unmount_all()?;
-    boot_order(&run_cmd("efibootmgr", &[], None)?)?;
+    let _ = run_cmd("efibootmgr", &[], None)?;
     Ok(())
 }
 
@@ -82,7 +83,8 @@ pub fn partition(disk: &str, plan: &AlongsidePlan) -> Result<(), String> {
     let script = partition_script(disk, plan)?;
     let existing = partition_path(disk, 2);
     let size = format!("{}s", geometry.existing_sectors);
-    run_cmd("e2fsck", &["-fp", &existing], None)?;
+    // e2fsck -fp returns 0 (clean) or 1 (filesystem errors corrected).
+    run_cmd_allow_codes("e2fsck", &["-fp", &existing], None, &[0, 1])?;
     run_cmd("resize2fs", &[&existing, &size], None)?;
     // Update the table only after the filesystem fits inside the smaller partition.
     run_cmd(
@@ -161,16 +163,17 @@ pub fn bootloader_id() -> &'static str {
     BOOTLOADER_ID
 }
 
-fn boot_order(output: &str) -> Result<&str, String> {
+fn boot_order(output: &str) -> Option<&str> {
     output
         .lines()
-        .find_map(|line| line.strip_prefix("BootOrder: "))
+        .find_map(|line| line.strip_prefix("BootOrder:"))
+        .map(str::trim)
         .filter(|order| {
-            order
-                .split(',')
-                .all(|id| id.len() == 4 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            !order.is_empty()
+                && order
+                    .split(',')
+                    .all(|id| id.len() == 4 && id.bytes().all(|b| b.is_ascii_hexdigit()))
         })
-        .ok_or_else(|| "Could not read the existing UEFI boot order".into())
 }
 
 fn entries(output: &str) -> impl Iterator<Item = &str> {
@@ -182,30 +185,30 @@ fn entries(output: &str) -> impl Iterator<Item = &str> {
 
 pub fn register_bootloader(disk: &str) -> Result<(), String> {
     let before = run_cmd("efibootmgr", &[], None)?;
-    let order = boot_order(&before)?;
-    let index = order.split(',').count().to_string();
+    let existing_count = boot_order(&before).map_or(0, |order| order.split(',').count());
+    let index = existing_count.to_string();
     // Indexed creation preserves firmware entries that efibootmgr --bootorder would reject.
-    let after = run_cmd(
-        "efibootmgr",
-        &[
-            "--create",
-            "--index",
-            &index,
-            "--disk",
-            disk,
-            "--part",
-            "1",
-            "--label",
-            BOOTLOADER_ID,
-            "--loader",
-            EFI_LOADER,
-        ],
-        None,
-    )?;
+    let mut args = vec!["--create"];
+    if existing_count > 0 {
+        args.extend(["--index", &index]);
+    }
+    args.extend([
+        "--disk",
+        disk,
+        "--part",
+        "1",
+        "--label",
+        BOOTLOADER_ID,
+        "--loader",
+        EFI_LOADER,
+    ]);
+    let after = run_cmd("efibootmgr", &args, None)?;
     let mut new = entries(&after).filter(|id| !entries(&before).any(|old| old == *id));
     let id = new.next().ok_or("Could not identify the new UEFI entry")?;
-    if new.next().is_some() || boot_order(&after)? != format!("{order},{id}") {
-        return Err("UEFI entries changed while adding AstraOS".into());
+    if let Some(after_order) = boot_order(&after)
+        && !after_order.split(',').any(|entry| entry == id)
+    {
+        return Err("New AstraOS UEFI entry is missing from BootOrder".into());
     }
     Ok(())
 }

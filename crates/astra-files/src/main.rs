@@ -181,6 +181,64 @@ struct HitState {
     modal_keep_both: Option<Rect>,
 }
 
+impl HitState {
+    fn hover_target(&self, x: i32, y: i32) -> Option<(u8, usize)> {
+        if let Some((idx, _)) = self.entry_rects.iter().find(|(_, r)| r.contains(x, y)) {
+            return Some((1, *idx));
+        }
+        if let Some((id, _)) = self.sidebar_items.iter().find(|(_, r)| r.contains(x, y)) {
+            return Some((2, id.0 as usize));
+        }
+        if let Some(idx) = self.path_crumbs.iter().position(|(_, r)| r.contains(x, y)) {
+            return Some((3, idx));
+        }
+        let fixed = [
+            (4, self.back),
+            (5, self.forward),
+            (6, self.path_bar),
+            (7, self.view_list),
+            (8, self.view_grid),
+            (9, self.view_columns),
+            (10, self.search),
+            (11, self.menu_btn),
+            (12, self.close_btn),
+        ];
+        for (tag, rect) in fixed {
+            if rect.contains(x, y) {
+                return Some((tag, 0));
+            }
+        }
+        let optional = [
+            (13, self.minimize_btn),
+            (14, self.maximize_btn),
+            (15, self.clear_search),
+            (16, self.cancel_op),
+            (17, self.modal_cancel),
+            (18, self.modal_close),
+            (19, self.modal_confirm),
+            (20, self.modal_keep_both),
+        ];
+        for (tag, rect) in optional {
+            if rect.is_some_and(|r| r.contains(x, y)) {
+                return Some((tag, 0));
+            }
+        }
+        None
+    }
+}
+
+fn spawn_detached(mut cmd: std::process::Command) -> std::io::Result<()> {
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 struct CliOptions {
     start_dir: Option<PathBuf>,
     snapshot: Option<PathBuf>,
@@ -369,7 +427,10 @@ struct FilesApp {
     trash_dir: PathBuf,
     history_back: Vec<PathBuf>,
     history_forward: Vec<PathBuf>,
+    all_entries: Vec<FileEntry>,
     entries: Vec<FileEntry>,
+    cached_places: (Vec<PlaceEntry>, Vec<PlaceEntry>),
+    columns_preview: RefCell<Option<(PathBuf, bool, Vec<FileEntry>)>>,
     selected: BTreeSet<usize>,
     cursor: Option<usize>,
     clipboard: Vec<PathBuf>,
@@ -381,6 +442,7 @@ struct FilesApp {
     path_input: TextInputState,
     scroll: Cell<ScrollState>,
     pointer: Option<(i32, i32)>,
+    last_hover: Option<(u8, usize)>,
     last_click: Option<(usize, Instant)>,
 
     banner: Option<(AlertKind, String)>,
@@ -436,7 +498,10 @@ impl FilesApp {
             trash_dir,
             history_back: Vec::new(),
             history_forward: Vec::new(),
+            all_entries: Vec::new(),
             entries: Vec::new(),
+            cached_places: (Vec::new(), Vec::new()),
+            columns_preview: RefCell::new(None),
             selected: BTreeSet::new(),
             cursor: None,
             clipboard: Vec::new(),
@@ -447,6 +512,7 @@ impl FilesApp {
             path_input: TextInputState::new("", false),
             scroll: Cell::default(),
             pointer: None,
+            last_hover: None,
             last_click: None,
             banner: None,
             active_op: None,
@@ -581,17 +647,19 @@ impl FilesApp {
         if self.is_in_trash() {
             let _ = std::fs::create_dir_all(&self.cwd);
         }
-        match list_directory(&self.cwd, self.show_hidden, self.search.text()) {
+        self.cached_places = self.places();
+        self.columns_preview.borrow_mut().take();
+        self.last_click = None;
+        match list_directory(&self.cwd, self.show_hidden, "") {
             Ok(entries) => {
-                self.entries = entries;
-                self.selected.clear();
-                self.cursor = (!self.entries.is_empty()).then_some(0);
-                self.scroll.get_mut().offset = 0;
+                self.all_entries = entries;
+                self.apply_search_filter();
                 if matches!(self.banner, Some((AlertKind::Error, _))) {
                     self.banner = None;
                 }
             }
             Err(err) => {
+                self.all_entries.clear();
                 self.entries.clear();
                 self.selected.clear();
                 self.cursor = None;
@@ -601,6 +669,24 @@ impl FilesApp {
                 self.banner = Some((AlertKind::Error, msg));
             }
         }
+    }
+
+    fn apply_search_filter(&mut self) {
+        let needle = self.search.text().trim().to_lowercase();
+        if needle.is_empty() {
+            self.entries = self.all_entries.clone();
+        } else {
+            self.entries = self
+                .all_entries
+                .iter()
+                .filter(|e| e.name.to_lowercase().contains(&needle))
+                .cloned()
+                .collect();
+        }
+        self.selected.clear();
+        self.cursor = (!self.entries.is_empty()).then_some(0);
+        self.scroll.get_mut().offset = 0;
+        self.columns_preview.borrow_mut().take();
     }
 
     fn navigate_to(&mut self, dest: PathBuf, push_history: bool) {
@@ -667,10 +753,10 @@ impl FilesApp {
         if first.is_dir {
             self.navigate_to(first.path.clone(), true);
         } else {
-            // Try xdg-open if available, otherwise keep safe no-op message
-            let _ = std::process::Command::new("xdg-open")
-                .arg(&first.path)
-                .spawn();
+            // Try xdg-open if available, reaping child on a detached waiter thread.
+            let mut cmd = std::process::Command::new("xdg-open");
+            cmd.arg(&first.path);
+            let _ = spawn_detached(cmd);
         }
     }
 
@@ -681,8 +767,8 @@ impl FilesApp {
             .filter(|e| e.is_dir)
             .map(|e| e.path.clone())
             .unwrap_or_else(|| self.cwd.clone());
-        let mut cmd = terminal_command_for_dir(&dir);
-        if let Err(err) = cmd.spawn() {
+        let cmd = terminal_command_for_dir(&dir);
+        if let Err(err) = spawn_detached(cmd) {
             let msg = self
                 .messages
                 .get_with_args("files-err-terminal", &[("detail", &err.to_string())]);
@@ -1198,36 +1284,27 @@ impl FilesApp {
             self.path_input.select_all();
             return Action::Redraw;
         }
-        if mods.ctrl && mods.shift && matches!(key.keysym, Keysym::n | Keysym::N) {
-            self.open_new_folder_modal();
-            return Action::Redraw;
-        }
-        if mods.ctrl && matches!(key.keysym, Keysym::h | Keysym::H) {
-            self.show_hidden = !self.show_hidden;
-            self.reload_dir();
-            return Action::Redraw;
-        }
 
         if self.focus == FocusTarget::Search {
             if key.keysym == Keysym::Escape {
                 if !self.search.text().is_empty() {
                     self.search.set_text("");
-                    self.reload_dir();
+                    self.apply_search_filter();
                 } else {
                     self.focus = FocusTarget::List;
                 }
                 return Action::Redraw;
             }
-            match self.search.handle_key(&key, mods) {
+            return match self.search.handle_key(&key, mods) {
                 TextKeyResult::Changed => {
-                    self.reload_dir();
-                    return Action::Redraw;
+                    self.apply_search_filter();
+                    Action::Redraw
                 }
-                TextKeyResult::CursorMoved => return Action::Redraw,
-                TextKeyResult::Copy(Some(t)) => return Action::Copy(t),
-                TextKeyResult::RequestPaste => return Action::Paste,
-                _ => {}
-            }
+                TextKeyResult::CursorMoved => Action::Redraw,
+                TextKeyResult::Copy(Some(t)) => Action::Copy(t),
+                TextKeyResult::RequestPaste => Action::Paste,
+                _ => Action::Ignore,
+            };
         }
 
         if self.focus == FocusTarget::Path {
@@ -1257,6 +1334,16 @@ impl FilesApp {
                     _ => return Action::Ignore,
                 },
             }
+        }
+
+        if mods.ctrl && mods.shift && matches!(key.keysym, Keysym::n | Keysym::N) {
+            self.open_new_folder_modal();
+            return Action::Redraw;
+        }
+        if mods.ctrl && matches!(key.keysym, Keysym::h | Keysym::H) {
+            self.show_hidden = !self.show_hidden;
+            self.reload_dir();
+            return Action::Redraw;
         }
 
         // List / Grid navigation & shortcuts
@@ -1372,6 +1459,42 @@ impl FilesApp {
 
     fn handle_pointer(&mut self, pointer: Pointer, x: i32, y: i32) -> Action {
         self.pointer = (!matches!(pointer, Pointer::Leave)).then_some((x, y));
+
+        if matches!(pointer, Pointer::Move) {
+            let hits = self.hits.borrow();
+            if self.menu.is_visible() {
+                self.menu.pointer = Some((x, y));
+                let hit = hits.menu_rows.iter().position(|r| r.contains(x, y));
+                let prev = self.menu.highlighted;
+                self.menu.set_highlighted(hit, true);
+                return if prev != self.menu.highlighted {
+                    Action::Redraw
+                } else {
+                    Action::Ignore
+                };
+            }
+            let hover = hits.hover_target(x, y);
+            if hover != self.last_hover {
+                self.last_hover = hover;
+                return Action::Redraw;
+            }
+            return Action::Ignore;
+        }
+        if matches!(pointer, Pointer::Leave) {
+            let mut changed = self.last_hover.take().is_some();
+            if self.menu.is_visible() {
+                self.menu.pointer = None;
+                self.menu
+                    .set_highlighted(None, self.appearance.reduced_motion);
+                changed = true;
+            }
+            return if changed {
+                Action::Redraw
+            } else {
+                Action::Ignore
+            };
+        }
+
         let hits = self.hits.borrow().clone();
 
         match pointer {
@@ -1407,24 +1530,7 @@ impl FilesApp {
                 }
                 Action::Ignore
             }
-            Pointer::SecondaryRelease => Action::Ignore,
-            Pointer::Move => {
-                if self.menu.is_visible() {
-                    self.menu.pointer = Some((x, y));
-                    let hit = hits.menu_rows.iter().position(|r| r.contains(x, y));
-                    self.menu.set_highlighted(hit, true);
-                    return Action::Redraw;
-                }
-                Action::Redraw
-            }
-            Pointer::Leave => {
-                if self.menu.is_visible() {
-                    self.menu.pointer = None;
-                    self.menu
-                        .set_highlighted(None, self.appearance.reduced_motion);
-                }
-                Action::Redraw
-            }
+            Pointer::SecondaryRelease | Pointer::Move | Pointer::Leave => Action::Ignore,
             Pointer::Press => {
                 if let Some(modal) = &mut self.modal {
                     if hits.modal_cancel.is_some_and(|r| r.contains(x, y))
@@ -1527,7 +1633,7 @@ impl FilesApp {
                 }
 
                 // Sidebar click
-                let (places, devices) = self.places();
+                let (ref places, ref devices) = self.cached_places;
                 for (id, rect) in &hits.sidebar_items {
                     if rect.contains(x, y)
                         && let Some(p) = places
@@ -1735,7 +1841,7 @@ impl App for FilesApp {
         let prev_hits = self.hits.borrow().clone();
         let hovered = |rect: Rect| self.pointer.is_some_and(|(x, y)| rect.contains(x, y));
 
-        let (places, devices) = self.places();
+        let (ref places, ref devices) = self.cached_places;
 
         let place_items: Vec<SidebarItem<'_>> = places
             .iter()
@@ -2367,8 +2473,20 @@ impl App for FilesApp {
                         .or_else(|| self.entries.first());
                     if let Some(entry) = preview_entry {
                         if entry.is_dir {
-                            let children = list_directory(&entry.path, self.show_hidden, "")
-                                .unwrap_or_default();
+                            let mut preview_cache = self.columns_preview.borrow_mut();
+                            let needs_refresh = preview_cache
+                                .as_ref()
+                                .is_none_or(|(p, h, _)| *p != entry.path || *h != self.show_hidden);
+                            if needs_refresh {
+                                let children = list_directory(&entry.path, self.show_hidden, "")
+                                    .unwrap_or_default();
+                                *preview_cache =
+                                    Some((entry.path.clone(), self.show_hidden, children));
+                            }
+                            let children = preview_cache
+                                .as_ref()
+                                .map(|(_, _, c)| c.as_slice())
+                                .unwrap_or(&[]);
                             if children.is_empty() {
                                 canvas.label(
                                     Rect(right_col.0 + 16, right_col.1 + 16, right_col.2 - 32, 22),
@@ -2939,6 +3057,60 @@ mod tests {
             focused.pixels[i..i + 4] != inactive.pixels[i..i + 4]
         }));
         assert_eq!(focused.pixels, returned.pixels);
+    }
+
+    #[test]
+    fn search_focus_does_not_trash_or_navigate_on_delete_or_backspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let subdir = dir.path().join("child");
+        std::fs::create_dir(&subdir).unwrap();
+        let file_path = subdir.join("important.txt");
+        std::fs::write(&file_path, "keep me").unwrap();
+
+        let (tx, _rx) = channel::channel();
+        let mut app = FilesApp::new(
+            subdir.clone(),
+            Appearance::default(),
+            Messages::new("en"),
+            tx,
+        );
+        app.cursor = Some(0);
+        app.selected.insert(0);
+        app.focus = FocusTarget::Search;
+        app.search.set_text("imp");
+
+        let make_key = |keysym| KeyEvent {
+            raw_code: 0,
+            keysym,
+            utf8: None,
+            time: 0,
+        };
+        let no_mods = Modifiers::default();
+        let ctrl_mods = Modifiers {
+            ctrl: true,
+            ..Modifiers::default()
+        };
+
+        // Delete at end of search text must never fall through to trash_selected().
+        let action = app.handle_key(make_key(Keysym::Delete), no_mods);
+        assert!(matches!(action, Action::Ignore));
+        assert!(file_path.exists(), "Delete in Search must not trash files");
+
+        // Ctrl+C with no search text selected must never fall through to copy_selected().
+        let action = app.handle_key(make_key(Keysym::c), ctrl_mods);
+        assert!(matches!(action, Action::Ignore));
+        assert!(app.clipboard.is_empty());
+
+        // BackSpace when search is empty must never fall through to go_up().
+        app.search.set_text("");
+        let action = app.handle_key(make_key(Keysym::BackSpace), no_mods);
+        assert!(matches!(action, Action::Ignore));
+        assert_eq!(app.cwd, subdir);
+
+        // Return in search must not open_selected() behind the user's back.
+        let action = app.handle_key(make_key(Keysym::Return), no_mods);
+        assert!(matches!(action, Action::Ignore));
+        assert_eq!(app.cwd, subdir);
     }
 
     #[test]

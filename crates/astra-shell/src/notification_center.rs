@@ -69,7 +69,11 @@ enum Update {
 }
 
 fn load_icon_candidates(candidates: &str) -> Option<Arc<AppIconImage>> {
-    for candidate in candidates.split('\t').map(str::trim).filter(|s| !s.is_empty()) {
+    for candidate in candidates
+        .split('\t')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         if let Some(img) = load_app_icon_by_id(candidate) {
             return Some(img);
         }
@@ -194,9 +198,7 @@ fn builtin_icon_for_name(app: &str) -> Option<UiIcon> {
     } else if lower.contains("setting") || lower.contains("настр") || lower.contains("налашт")
     {
         Some(UiIcon::Settings)
-    } else if lower.contains("screenshot")
-        || lower.contains("скриншот")
-        || lower.contains("знімок")
+    } else if lower.contains("screenshot") || lower.contains("скриншот") || lower.contains("знімок")
     {
         Some(UiIcon::Screenshot)
     } else if lower.contains("bluetooth") {
@@ -339,8 +341,10 @@ impl NotificationCenter {
             return;
         }
         self.banner_paused = paused;
-        if let Some(proxy) = &self.proxy {
-            let _ = proxy.call::<_, _, ()>("SetBannerPaused", &(paused,));
+        if let Some(proxy) = self.proxy.clone() {
+            std::thread::spawn(move || {
+                let _ = proxy.call::<_, _, ()>("SetBannerPaused", &(paused,));
+            });
         }
     }
 
@@ -1120,8 +1124,7 @@ pub fn run_notifications(
             let _ = notice_tx.send(Update::Connected(client.clone()));
             let mut loaded_icons = HashMap::new();
             let initial = client.call("Snapshot", &()).ok();
-            let initial_hints: HashMap<u32, String> =
-                client.call("Icons", &()).unwrap_or_default();
+            let initial_hints: HashMap<u32, String> = client.call("Icons", &()).unwrap_or_default();
             let icons = preload_notice_icons(initial.as_ref(), &initial_hints, &mut loaded_icons);
             if (!initial_hints.is_empty() || !icons.is_empty())
                 && notice_tx.send(Update::Icons(initial_hints, icons)).is_err()
@@ -1134,8 +1137,7 @@ pub fn run_notifications(
             if let Ok(mut changes) = client.receive_signal("Changed") {
                 while changes.next().is_some() {
                     let state = client.call("Snapshot", &()).ok();
-                    let hints: HashMap<u32, String> =
-                        client.call("Icons", &()).unwrap_or_default();
+                    let hints: HashMap<u32, String> = client.call("Icons", &()).unwrap_or_default();
                     let icons = preload_notice_icons(state.as_ref(), &hints, &mut loaded_icons);
                     if (!hints.is_empty() || !icons.is_empty())
                         && notice_tx.send(Update::Icons(hints, icons)).is_err()
@@ -1437,7 +1439,7 @@ mod tests {
     fn resolves_real_app_icon_from_hint_candidates_and_desktop_name() {
         let icon_file =
             std::env::temp_dir().join(format!("astra-notify-icon-test-{}", std::process::id()));
-        let rgba = vec![0u8, 122, 255, 255].repeat(24 * 24);
+        let rgba = [0u8, 122, 255, 255].repeat(24 * 24);
         astra_ui::save_rgba_png(&icon_file, 24, 24, &rgba).unwrap();
 
         let mut app = NotificationCenter::new(Appearance::default(), "en", true, true);

@@ -220,6 +220,19 @@ struct LayoutHits {
     menu_rows: Vec<Rect>,
 }
 
+struct RenderCell {
+    x: i32,
+    y: i32,
+    wide: i32,
+    c: char,
+    fg: Color,
+    bg: Color,
+    underline: bool,
+    beam_cursor: bool,
+    underline_cursor: bool,
+    zerowidth: Option<Vec<char>>,
+}
+
 struct Terminal {
     tabs: Vec<Session>,
     active: usize,
@@ -227,11 +240,14 @@ struct Terminal {
     sender: Sender<(u64, PtyEvent)>,
     directory: Option<PathBuf>,
     size: (i32, i32),
+    last_grid: Size,
     appearance: Appearance,
     theme: Theme,
     labels: Labels,
     error: Option<String>,
     pointer: Option<(i32, i32)>,
+    last_header_hover: Option<(u8, usize)>,
+    scroll_accum: f64,
     pressed: bool,
     selecting: bool,
     focused: bool,
@@ -239,6 +255,7 @@ struct Terminal {
     tab_lens_ready: bool,
     menu: MenuState,
     hits: RefCell<LayoutHits>,
+    render_cells: RefCell<Vec<RenderCell>>,
     sample_lines: Vec<String>,
 }
 
@@ -249,6 +266,10 @@ impl Terminal {
         appearance: Appearance,
         labels: Labels,
     ) -> Self {
+        let initial_grid = Size {
+            cols: ((WIDTH - 2 * GRID_X) / CELL_WIDTH).max(2) as usize,
+            rows: ((HEIGHT - GRID_Y - 10) / CELL_HEIGHT).max(1) as usize,
+        };
         Self {
             tabs: Vec::new(),
             active: 0,
@@ -256,11 +277,14 @@ impl Terminal {
             sender,
             directory,
             size: (WIDTH, HEIGHT),
+            last_grid: initial_grid,
             theme: Theme::for_mode(appearance.mode),
             appearance,
             labels,
             error: None,
             pointer: None,
+            last_header_hover: None,
+            scroll_accum: 0.0,
             pressed: false,
             selecting: false,
             focused: true,
@@ -268,6 +292,7 @@ impl Terminal {
             tab_lens_ready: false,
             menu: MenuState::default(),
             hits: RefCell::new(LayoutHits::default()),
+            render_cells: RefCell::new(Vec::new()),
             sample_lines: Vec::new(),
         }
     }
@@ -504,8 +529,103 @@ impl Terminal {
         )
     }
 
+    fn header_hover_target(hits: &LayoutHits, x: i32, y: i32) -> Option<(u8, usize)> {
+        if y >= HEADER {
+            return None;
+        }
+        if hits.close_btn.contains(x, y) {
+            return Some((1, 0));
+        }
+        if hits.minimize_btn.is_some_and(|r| r.contains(x, y)) {
+            return Some((2, 0));
+        }
+        if hits.maximize_btn.is_some_and(|r| r.contains(x, y)) {
+            return Some((3, 0));
+        }
+        if hits.menu_btn.contains(x, y) {
+            return Some((4, 0));
+        }
+        if hits.new_btn.is_some_and(|r| r.contains(x, y)) {
+            return Some((5, 0));
+        }
+        if let Some(idx) = hits
+            .close_rects
+            .iter()
+            .position(|cr| cr.is_some_and(|r| r.contains(x, y)))
+        {
+            return Some((6, idx));
+        }
+        if let Some(idx) = hits.tab_rects.iter().position(|r| r.contains(x, y)) {
+            return Some((7, idx));
+        }
+        None
+    }
+
     fn handle_pointer(&mut self, pointer: Pointer, x: i32, y: i32) -> Action {
         self.pointer = (!matches!(pointer, Pointer::Leave)).then_some((x, y));
+        if matches!(pointer, Pointer::Move) {
+            if self.menu.is_visible() {
+                self.menu.pointer = Some((x, y));
+                let hit = self
+                    .hits
+                    .borrow()
+                    .menu_rows
+                    .iter()
+                    .position(|r| r.contains(x, y));
+                let prev = self.menu.highlighted;
+                self.menu.set_highlighted(hit, true);
+                return if prev != self.menu.highlighted {
+                    Action::Redraw
+                } else {
+                    Action::Ignore
+                };
+            }
+            if self.selecting
+                && let Some(tab) = self.tabs.get(self.active)
+            {
+                let mut terminal = tab.terminal.lock();
+                let point = self.point(x, y, terminal.renderable_content().display_offset);
+                if let Some(selection) = &mut terminal.selection {
+                    selection.update(point, Side::Right);
+                }
+                return Action::Redraw;
+            }
+            let hover = {
+                let hits = self.hits.borrow();
+                Self::header_hover_target(&hits, x, y)
+            };
+            if hover != self.last_header_hover {
+                self.last_header_hover = hover;
+                return Action::Redraw;
+            }
+            return Action::Ignore;
+        }
+        if matches!(pointer, Pointer::Leave) {
+            let mut changed = self.last_header_hover.take().is_some();
+            if self.menu.is_visible() {
+                self.menu.pointer = None;
+                self.menu
+                    .set_highlighted(None, self.appearance.reduced_motion);
+                changed = true;
+            }
+            return if changed {
+                Action::Redraw
+            } else {
+                Action::Ignore
+            };
+        }
+        if let Pointer::Scroll(amount) = pointer {
+            if let Some(tab) = self.tabs.get(self.active) {
+                self.scroll_accum += -amount / 7.0;
+                let lines = self.scroll_accum.trunc() as i32;
+                if lines != 0 {
+                    self.scroll_accum -= lines as f64;
+                    tab.terminal.lock().scroll_display(Scroll::Delta(lines));
+                    return Action::Redraw;
+                }
+            }
+            return Action::Ignore;
+        }
         let hits = self.hits.borrow().clone();
         match pointer {
             Pointer::SecondaryPress => {
@@ -589,37 +709,6 @@ impl Terminal {
                     }
                 }
             }
-            Pointer::Move => {
-                if self.menu.is_visible() {
-                    self.menu.pointer = Some((x, y));
-                    let hit = hits.menu_rows.iter().position(|r| r.contains(x, y));
-                    self.menu.set_highlighted(hit, true);
-                    return Action::Redraw;
-                }
-                if self.selecting
-                    && let Some(tab) = self.tabs.get(self.active)
-                {
-                    let mut terminal = tab.terminal.lock();
-                    let point = self.point(x, y, terminal.renderable_content().display_offset);
-                    if let Some(selection) = &mut terminal.selection {
-                        selection.update(point, Side::Right);
-                    }
-                }
-            }
-            Pointer::Leave => {
-                if self.menu.is_visible() {
-                    self.menu.pointer = None;
-                    self.menu
-                        .set_highlighted(None, self.appearance.reduced_motion);
-                }
-            }
-            Pointer::Scroll(amount) => {
-                if let Some(tab) = self.tabs.get(self.active) {
-                    tab.terminal
-                        .lock()
-                        .scroll_display(Scroll::Delta((-amount / 7.0).round() as i32));
-                }
-            }
             _ => (),
         }
         Action::Redraw
@@ -632,7 +721,10 @@ impl Terminal {
         let tab = &mut self.tabs[index];
         match event {
             PtyEvent::ChildExit(_) | PtyEvent::Exit => return self.close_tab(index),
-            PtyEvent::Wakeup => tab.acknowledge_wake(),
+            PtyEvent::Wakeup => {
+                // Keep wake_pending armed until `render_terminal()` actually reads the grid,
+                // avoiding thousands of redundant wakeups during VSync wait or in inactive tabs.
+            }
             PtyEvent::Title(title) => {
                 tab.title = Some(title.chars().filter(|c| !c.is_control()).take(80).collect())
             }
@@ -666,67 +758,135 @@ impl Terminal {
         }
     }
 
-    fn render_terminal(&self, canvas: &mut Canvas<'_>, tab: &Session) {
-        let terminal = tab.terminal.lock();
-        let content = terminal.renderable_content();
-        for cell in content.display_iter {
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
-                continue;
-            }
-            let x = GRID_X + cell.point.column.0 as i32 * CELL_WIDTH;
-            let y = GRID_Y + (cell.point.line.0 + content.display_offset as i32) * CELL_HEIGHT;
-            let wide = if cell.flags.contains(Flags::WIDE_CHAR) {
-                2
-            } else {
-                1
-            };
-            let rect = Rect(x, y, CELL_WIDTH * wide, CELL_HEIGHT);
-            let mut fg = ansi(cell.fg, self.theme, content.colors);
-            let mut bg = ansi(cell.bg, self.theme, content.colors);
-            if cell.flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if content
-                .selection
-                .is_some_and(|selection| selection.contains(cell.point))
-            {
-                fg = self.theme.on_accent;
-                bg = self.theme.accent;
-            }
-            if self.focused
-                && cell.point == content.cursor.point
-                && content.cursor.shape != CursorShape::Hidden
-            {
-                match content.cursor.shape {
-                    CursorShape::Block => {
-                        fg = self.theme.on_accent;
-                        bg = self.theme.accent;
+    fn render_terminal(&self, canvas: &mut Canvas<'_>, tab: &Session) -> (i32, i32, i32) {
+        let mut cells = self.render_cells.borrow_mut();
+        cells.clear();
+        let (history, screen, display_offset) = {
+            tab.acknowledge_wake();
+            let terminal = tab.terminal.lock();
+            let history = terminal.grid().history_size() as i32;
+            let screen = terminal.grid().screen_lines() as i32;
+            let content = terminal.renderable_content();
+            let display_offset = content.display_offset as i32;
+            for cell in content.display_iter {
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let is_cursor = self.focused
+                    && cell.point == content.cursor.point
+                    && content.cursor.shape != CursorShape::Hidden;
+                let selected = content
+                    .selection
+                    .is_some_and(|selection| selection.contains(cell.point));
+                let hidden = cell.flags.contains(Flags::HIDDEN);
+                let underline = cell.flags.contains(Flags::UNDERLINE);
+                let inverse = cell.flags.contains(Flags::INVERSE);
+                let has_glyph = cell.c != ' ' && !hidden;
+
+                let mut fg = ansi(cell.fg, self.theme, content.colors);
+                let mut bg = ansi(cell.bg, self.theme, content.colors);
+                if inverse {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                if selected {
+                    fg = self.theme.on_accent;
+                    bg = self.theme.accent;
+                }
+                let mut beam_cursor = false;
+                let mut underline_cursor = false;
+                if is_cursor {
+                    match content.cursor.shape {
+                        CursorShape::Block => {
+                            fg = self.theme.on_accent;
+                            bg = self.theme.accent;
+                        }
+                        CursorShape::Beam => beam_cursor = true,
+                        CursorShape::Underline => underline_cursor = true,
+                        _ => (),
                     }
-                    CursorShape::Beam => canvas.fill(Rect(x, y, 2, CELL_HEIGHT), self.theme.accent),
-                    CursorShape::Underline => canvas.fill(
-                        Rect(x, y + CELL_HEIGHT - 2, CELL_WIDTH, 2),
-                        self.theme.accent,
-                    ),
-                    _ => (),
                 }
+                if !has_glyph
+                    && bg == self.theme.background
+                    && !underline
+                    && !beam_cursor
+                    && !underline_cursor
+                {
+                    continue;
+                }
+                let x = GRID_X + cell.point.column.0 as i32 * CELL_WIDTH;
+                let y = GRID_Y + (cell.point.line.0 + display_offset) * CELL_HEIGHT;
+                let wide = if cell.flags.contains(Flags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                let zerowidth = has_glyph
+                    .then(|| cell.zerowidth())
+                    .flatten()
+                    .filter(|zw| !zw.is_empty())
+                    .map(|zw| zw.to_vec());
+                cells.push(RenderCell {
+                    x,
+                    y,
+                    wide,
+                    c: if has_glyph { cell.c } else { ' ' },
+                    fg,
+                    bg,
+                    underline,
+                    beam_cursor,
+                    underline_cursor,
+                    zerowidth,
+                });
             }
-            if bg != self.theme.background {
-                canvas.fill(rect, bg);
+            (history, screen, display_offset)
+        };
+
+        // Render from snapshot after releasing `FairMutex` so PTY reader is never blocked.
+        for cell in cells.iter() {
+            let rect = Rect(cell.x, cell.y, CELL_WIDTH * cell.wide, CELL_HEIGHT);
+            if cell.bg != self.theme.background {
+                canvas.fill(rect, cell.bg);
             }
-            if cell.c != ' ' && !cell.flags.contains(Flags::HIDDEN) {
+            if cell.c != ' ' {
                 let mut glyph = [0; 4];
-                canvas.text(rect, cell.c.encode_utf8(&mut glyph), Face::Mono, 15, fg);
-                for character in cell.zerowidth().unwrap_or_default() {
-                    canvas.text(rect, character.encode_utf8(&mut glyph), Face::Mono, 15, fg);
+                canvas.text(
+                    rect,
+                    cell.c.encode_utf8(&mut glyph),
+                    Face::Mono,
+                    15,
+                    cell.fg,
+                );
+                if let Some(zw) = &cell.zerowidth {
+                    for character in zw {
+                        canvas.text(
+                            rect,
+                            character.encode_utf8(&mut glyph),
+                            Face::Mono,
+                            15,
+                            cell.fg,
+                        );
+                    }
                 }
             }
-            if cell.flags.contains(Flags::UNDERLINE) {
-                canvas.fill(Rect(x, y + 16, CELL_WIDTH * wide, 1), fg);
+            if cell.underline {
+                canvas.fill(
+                    Rect(cell.x, cell.y + 16, CELL_WIDTH * cell.wide, 1),
+                    cell.fg,
+                );
+            }
+            if cell.beam_cursor {
+                canvas.fill(Rect(cell.x, cell.y, 2, CELL_HEIGHT), self.theme.accent);
+            } else if cell.underline_cursor {
+                canvas.fill(
+                    Rect(cell.x, cell.y + CELL_HEIGHT - 2, CELL_WIDTH * cell.wide, 2),
+                    self.theme.accent,
+                );
             }
         }
+        (history, screen, display_offset)
     }
 }
 
@@ -737,8 +897,12 @@ impl App for Terminal {
         match event {
             Event::Resize(width, height) => {
                 self.size = (width, height);
-                for tab in &self.tabs {
-                    tab.resize(self.grid());
+                let new_grid = self.grid();
+                if new_grid != self.last_grid {
+                    self.last_grid = new_grid;
+                    for tab in &self.tabs {
+                        tab.resize(new_grid);
+                    }
                 }
                 Action::Redraw
             }
@@ -889,12 +1053,7 @@ impl App for Terminal {
                 theme.danger,
             );
         } else if let Some(tab) = self.tabs.get(self.active) {
-            self.render_terminal(canvas, tab);
-            let term = tab.terminal.lock();
-            let history = term.grid().history_size() as i32;
-            let screen = term.grid().screen_lines() as i32;
-            let display_offset = term.grid().display_offset() as i32;
-            drop(term);
+            let (history, screen, display_offset) = self.render_terminal(canvas, tab);
             if history > 0 {
                 let viewport = Rect(0, HEADER + 4, width - 2, (height - HEADER - 8).max(20));
                 let scroll = ScrollState {

@@ -368,17 +368,35 @@ pub fn load_png_image(path: &Path) -> Option<AppIconImage> {
 }
 
 fn decode_png_file(path: &Path) -> Option<AppIconImage> {
+    const MAX_PNG_PIXELS: usize = 4096 * 4096;
+    const MAX_PNG_BYTES: usize = MAX_PNG_PIXELS * 4;
+
     let file = File::open(path).ok()?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
+    let mut decoder = png::Decoder::new_with_limits(
+        BufReader::new(file),
+        png::Limits {
+            bytes: MAX_PNG_BYTES,
+        },
+    );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let header_info = reader.info();
+    let header_px = (header_info.width as usize).checked_mul(header_info.height as usize)?;
+    let output_size = reader.output_buffer_size();
+    if header_px == 0
+        || header_px > MAX_PNG_PIXELS
+        || output_size == 0
+        || output_size > MAX_PNG_BYTES
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; output_size];
     let info = reader.next_frame(&mut buf).ok()?;
     let bytes = &buf[..info.buffer_size()];
     let width = info.width;
     let height = info.height;
     let px_count = (width as usize).checked_mul(height as usize)?;
-    if px_count == 0 || px_count > 4096 * 4096 {
+    if px_count == 0 || px_count > MAX_PNG_PIXELS {
         return None;
     }
 
@@ -386,14 +404,14 @@ fn decode_png_file(path: &Path) -> Option<AppIconImage> {
         png::ColorType::Rgba => bytes.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(px_count * 4);
-            for chunk in bytes.chunks_exact(3) {
+            for chunk in bytes.as_chunks::<3>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
             }
             out
         }
         png::ColorType::GrayscaleAlpha => {
             let mut out = Vec::with_capacity(px_count * 4);
-            for chunk in bytes.chunks_exact(2) {
+            for chunk in bytes.as_chunks::<2>().0 {
                 out.extend_from_slice(&[chunk[0], chunk[0], chunk[0], chunk[1]]);
             }
             out
@@ -436,7 +454,7 @@ fn decode_svg_bytes(data: &[u8]) -> Option<AppIconImage> {
     // Convert tiny-skia premultiplied RGBA8888 into straight-alpha RGBA8888.
     let raw = pixmap.data();
     let mut rgba = Vec::with_capacity(raw.len());
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         let a = px[3];
         if a == 0 {
             rgba.extend_from_slice(&[0, 0, 0, 0]);
@@ -476,8 +494,11 @@ mod tests {
         )
         .unwrap();
 
-        let found =
-            resolve_icon_path_in_dirs("demo-app", &[icons_dir.clone()], &[pixmaps_dir.clone()]);
+        let found = resolve_icon_path_in_dirs(
+            "demo-app",
+            std::slice::from_ref(&icons_dir),
+            std::slice::from_ref(&pixmaps_dir),
+        );
         assert_eq!(found.as_deref(), Some(svg_path.as_path()));
 
         let decoded = load_icon_from_path(&svg_path).expect("svg icon decodes");
@@ -539,16 +560,43 @@ mod tests {
     fn loads_file_uri_and_extensionless_png_icons() {
         let dir = tempfile::tempdir().unwrap();
         let raw_path = dir.path().join("chrome temp icon");
-        let rgba = vec![40u8, 140, 255, 255].repeat(16 * 16);
+        let rgba = [40u8, 140, 255, 255].repeat(16 * 16);
         save_rgba_png(&raw_path, 16, 16, &rgba).unwrap();
 
-        let uri = format!(
-            "file://{}",
-            raw_path.to_str().unwrap().replace(' ', "%20")
-        );
+        let uri = format!("file://{}", raw_path.to_str().unwrap().replace(' ', "%20"));
         let resolved = resolve_icon_path(&uri).expect("file:// URI resolves extensionless PNG");
         assert_eq!(resolved, raw_path);
         let img = load_desktop_icon(&uri).expect("extensionless PNG decodes");
         assert_eq!((img.width(), img.height()), (16, 16));
+    }
+
+    #[test]
+    fn rejects_oversized_png_header_without_allocating_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_path = dir.path().join("bomb.png");
+        // Valid PNG signature + IHDR declaring 65536x65536 RGBA (16 GiB) with valid CRC.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        let mut ihdr = Vec::from(&b"IHDR"[..]);
+        ihdr.extend_from_slice(&65_536u32.to_be_bytes());
+        ihdr.extend_from_slice(&65_536u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in &ihdr {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        bytes.extend_from_slice(&ihdr);
+        bytes.extend_from_slice(&(!crc).to_be_bytes());
+        fs::write(&bad_path, bytes).unwrap();
+
+        assert!(decode_png_file(&bad_path).is_none());
     }
 }
