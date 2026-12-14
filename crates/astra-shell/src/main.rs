@@ -6,6 +6,7 @@ mod launcher;
 mod notification_center;
 mod notifications;
 mod panel;
+mod screenshot;
 mod status_popup;
 mod sys;
 mod system_menu;
@@ -40,6 +41,8 @@ enum Mode {
     About,
     ControlCenter,
     Notifications(bool),
+    Screenshot(Option<String>),
+    ScreenshotPreview(PathBuf),
     StatusPopup(status_popup::StatusKind, i32),
     Lock,
     Ctl(String),
@@ -99,6 +102,21 @@ fn parse_cli() -> Result<Cli, String> {
             "--notification-center" | "--notification-banner" => {
                 cli.mode = Mode::Notifications(args[i] == "--notification-banner");
                 i += 1;
+            }
+            "--screenshot" => {
+                let next = args
+                    .get(i + 1)
+                    .filter(|arg| {
+                        matches!(arg.as_str(), "full" | "window" | "selection" | "full-now")
+                    })
+                    .cloned();
+                i += if next.is_some() { 2 } else { 1 };
+                cli.mode = Mode::Screenshot(next);
+            }
+            "--screenshot-preview" => {
+                let path = args.get(i + 1).ok_or("missing --screenshot-preview path")?;
+                cli.mode = Mode::ScreenshotPreview(PathBuf::from(path));
+                i += 2;
             }
             "--status-popup" => {
                 let kind = match args.get(i + 1).map(String::as_str) {
@@ -207,6 +225,12 @@ fn main() -> ExitCode {
         }
         Mode::Notifications(banner) => {
             notification_center::run_notifications(appearance, &locale, banner, cli.snapshot)
+        }
+        Mode::Screenshot(mode) => {
+            screenshot::run_screenshot(mode.as_deref(), appearance, &locale, cli.snapshot)
+        }
+        Mode::ScreenshotPreview(path) => {
+            screenshot::run_screenshot_preview(path, appearance, &locale, cli.snapshot)
         }
         Mode::StatusPopup(kind, right) => {
             status_popup::run_status_popup(kind, right, appearance, &locale, cli.snapshot)

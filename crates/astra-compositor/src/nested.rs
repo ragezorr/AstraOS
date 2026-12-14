@@ -24,6 +24,7 @@ use crate::{
     AppResult, CalloopData,
     cursor::CursorCache,
     dock_glass::{GlassCache, OutputElement, insert_backdrop, insert_overlay_backdrop},
+    screenshot::fulfill_pending_screenshot,
     state::{BACKGROUND, build_wallpaper_buffer},
 };
 
@@ -116,6 +117,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                     &data.state.cursor_status,
                     data.state.grab_cursor,
                 );
+                let cursor_count = elements.len();
                 if data.state.lock_active {
                     for (lock_out, lock_surface) in &data.state.lock_surfaces {
                         if lock_out == &output {
@@ -165,6 +167,15 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                         &mut elements,
                         data.state.dock_glass,
                     );
+                    if data.state.pending_screenshot.is_some() {
+                        let req = data.state.pending_screenshot.take();
+                        fulfill_pending_screenshot(
+                            renderer,
+                            &output,
+                            &elements[cursor_count..],
+                            req,
+                        );
+                    }
                     insert_overlay_backdrop(
                         renderer,
                         &mut overlay_glass,

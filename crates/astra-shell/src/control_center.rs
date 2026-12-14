@@ -174,7 +174,7 @@ impl ControlCenter {
                 return Action::Close;
             }
             Control::Screenshot => {
-                spawn_app("astra-settings", &["--section", "display"]);
+                crate::sys::send_ctl("screenshot");
                 return Action::Close;
             }
             Control::SoundOutput => {

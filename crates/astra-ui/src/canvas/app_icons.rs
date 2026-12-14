@@ -76,6 +76,10 @@ impl AppIconImage {
         self.height
     }
 
+    pub(crate) fn premul_rgba(&self) -> &[u8] {
+        &self.premul_rgba
+    }
+
     pub fn is_full_bleed(&self) -> bool {
         self.framing.full_bleed
     }

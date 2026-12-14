@@ -211,10 +211,14 @@ pub fn send_ctl(command: &str) -> bool {
 }
 
 pub fn query_ctl(command: &str) -> Option<String> {
+    query_ctl_timeout(command, Duration::from_millis(250))
+}
+
+pub fn query_ctl_timeout(command: &str, timeout: Duration) -> Option<String> {
     let path = std::env::var_os("ASTRA_COMPOSITOR_CTL")?;
     let mut stream = UnixStream::connect(path).ok()?;
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let _ = stream.set_read_timeout(Some(timeout));
     writeln!(stream, "{command}").ok()?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let mut out = String::new();

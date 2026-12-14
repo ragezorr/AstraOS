@@ -5,6 +5,7 @@ mod dock;
 #[cfg(feature = "icon-loader")]
 mod icon_loader;
 mod launcher;
+mod screenshot;
 mod session_screen;
 mod wayland;
 pub mod widgets;
@@ -13,7 +14,7 @@ pub use anim::{AnimatedValue, SpringValue, ease_out_cubic, lerp, mix_color};
 pub use canvas::{
     AppBadgeKind, AppIconImage, Appearance, Canvas, Color, Face, FrameCache, GlassStyle, Metrics,
     OffscreenSurface, Rect, ShadowLevel, Theme, ThemeMode, ToolbarIcon, UiIcon, WindowSidebar,
-    render_offscreen,
+    render_offscreen, save_png_bgra, save_png_rgba,
 };
 pub use cursor::{CursorShape, CursorSprite};
 pub use dock::{
@@ -24,12 +25,19 @@ pub use dock::{
 };
 #[cfg(feature = "icon-loader")]
 pub use icon_loader::{
-    astraos_brand_icon, load_desktop_icon, load_icon_from_path, load_svg_icon_bytes,
-    resolve_icon_path,
+    astraos_brand_icon, load_desktop_icon, load_icon_from_path, load_png_image,
+    load_svg_icon_bytes, resolve_icon_path,
 };
 pub use launcher::{
     LauncherDir, LauncherItem, LauncherLayout, LauncherMetrics, LauncherSpec, draw_launcher,
     move_launcher_selection,
+};
+pub use screenshot::{
+    SCREENSHOT_THUMBNAIL_RADIUS, SCREENSHOT_TOOLBAR_RADIUS, ScreenshotHandle, ScreenshotMode,
+    ScreenshotThumbnailHits, ScreenshotThumbnailSpec, ScreenshotToolbarHits, ScreenshotToolbarSpec,
+    draw_screenshot_countdown, draw_screenshot_full_highlight, draw_screenshot_selection,
+    draw_screenshot_thumbnail, draw_screenshot_toolbar, draw_screenshot_window_highlight,
+    screenshot_handle_at, screenshot_toolbar_bounds,
 };
 pub use session_screen::{
     SessionAccount, SessionClock, SessionScreenHits, SessionScreenSpec, draw_session_screen,

@@ -7,6 +7,7 @@ mod grabs;
 mod handlers;
 mod input;
 mod nested;
+mod screenshot;
 mod state;
 
 use std::{
@@ -60,6 +61,7 @@ struct CalloopData {
     quick_settings_child: Option<Child>,
     notification_center_child: Option<Child>,
     notification_banner_child: Option<Child>,
+    screenshot_child: Option<Child>,
     pending_banner: Option<std::time::Instant>,
     status_popup_child: Option<(String, Child)>,
     exit_with_client: bool,
@@ -72,6 +74,7 @@ impl CalloopData {
             &mut self.quick_settings_child,
             &mut self.notification_center_child,
             &mut self.notification_banner_child,
+            &mut self.screenshot_child,
         ] {
             if slot
                 .as_mut()
@@ -95,6 +98,7 @@ impl CalloopData {
             &mut self.quick_settings_child,
             &mut self.notification_center_child,
             &mut self.notification_banner_child,
+            &mut self.screenshot_child,
         ] {
             if let Some(mut child) = slot.take() {
                 let _ = child.kill();
@@ -301,6 +305,31 @@ impl CalloopData {
                 match self.state.spawn_shell_args(&args) {
                     Ok(child) => self.status_popup_child = Some((kind, child)),
                     Err(err) => eprintln!("Could not launch AstraOS status popup: {err}"),
+                }
+            }
+        }
+        if let Some(mode) = self.state.open_screenshot.take()
+            && can_open_overlay
+        {
+            if self.screenshot_child.is_some() && mode == "toggle" {
+                if let Some(mut child) = self.screenshot_child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            } else {
+                self.close_panel_overlays();
+                if let Some(mut child) = self.screenshot_child.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                let args = if mode == "toggle" {
+                    vec!["--screenshot".to_owned()]
+                } else {
+                    vec!["--screenshot".to_owned(), mode]
+                };
+                match self.state.spawn_shell_args(&args) {
+                    Ok(child) => self.screenshot_child = Some(child),
+                    Err(err) => eprintln!("Could not launch AstraOS Screenshot: {err}"),
                 }
             }
         }
@@ -511,6 +540,7 @@ fn main() -> AppResult {
         quick_settings_child: None,
         notification_center_child: None,
         notification_banner_child: None,
+        screenshot_child: None,
         pending_banner: None,
         status_popup_child: None,
         exit_with_client: opts.exit_with_client,

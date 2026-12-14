@@ -289,6 +289,10 @@ fn resolve_icon_path_in_dirs(
     None
 }
 
+pub fn load_png_image(path: &Path) -> Option<AppIconImage> {
+    decode_png_file(path)
+}
+
 fn decode_png_file(path: &Path) -> Option<AppIconImage> {
     let file = File::open(path).ok()?;
     let mut decoder = png::Decoder::new(BufReader::new(file));

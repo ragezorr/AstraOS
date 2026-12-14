@@ -1311,6 +1311,106 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draws an RGBA image scaled to fit inside a smooth antialiased rounded rect.
+    pub fn rounded_image(&mut self, rect: Rect, radius: i32, image: &AppIconImage) {
+        if rect.2 <= 0 || rect.3 <= 0 || image.width() == 0 || image.height() == 0 {
+            return;
+        }
+        let scale = self.scale;
+        let bounds = self.clip.intersection(Rect(
+            rect.0 * scale,
+            rect.1 * scale,
+            rect.2 * scale,
+            rect.3 * scale,
+        ));
+        if bounds.2 == 0 || bounds.3 == 0 {
+            return;
+        }
+        let fscale = scale as f32;
+        let half_w = rect.2 as f32 * 0.5;
+        let half_h = rect.3 as f32 * 0.5;
+        let cx = rect.0 as f32 + half_w;
+        let cy = rect.1 as f32 + half_h;
+        let rad = (radius.min(rect.2 / 2).min(rect.3 / 2).max(0)) as f32;
+        let src_w = image.width() as f32;
+        let src_h = image.height() as f32;
+        // Aspect-cover crop so the thumbnail fills the rounded card without letterboxing.
+        let dst_aspect = rect.2 as f32 / rect.3.max(1) as f32;
+        let src_aspect = src_w / src_h.max(1.0);
+        let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+            let cw = src_h * dst_aspect;
+            ((src_w - cw) * 0.5, 0.0, cw, src_h)
+        } else {
+            let ch = src_w / dst_aspect;
+            (0.0, (src_h - ch) * 0.5, src_w, ch)
+        };
+        let iw = image.width() as usize;
+        let ih = image.height() as usize;
+        let rgba = image.premul_rgba();
+
+        for py in bounds.1..bounds.1 + bounds.3 {
+            let wy = (py as f32 + 0.5) / fscale;
+            let ry = (wy - cy).abs();
+            let v = ((wy - rect.1 as f32) / rect.3.max(1) as f32).clamp(0.0, 1.0);
+            let sy = (crop_y + v * crop_h - 0.5).clamp(0.0, (ih - 1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(ih - 1);
+            let fy = sy - y0 as f32;
+
+            for px in bounds.0..bounds.0 + bounds.2 {
+                let wx = (px as f32 + 0.5) / fscale;
+                let rx = (wx - cx).abs();
+                let d = sdf_box(rx, ry, half_w, half_h, rad);
+                let cov = (0.5 - d * fscale).clamp(0.0, 1.0);
+                if cov <= 0.0 {
+                    continue;
+                }
+                let u = ((wx - rect.0 as f32) / rect.2.max(1) as f32).clamp(0.0, 1.0);
+                let sx = (crop_x + u * crop_w - 0.5).clamp(0.0, (iw - 1) as f32);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(iw - 1);
+                let fx = sx - x0 as f32;
+
+                let sample = |x: usize, y: usize| {
+                    let i = (y * iw + x) * 4;
+                    (
+                        f32::from(rgba[i]),
+                        f32::from(rgba[i + 1]),
+                        f32::from(rgba[i + 2]),
+                        f32::from(rgba[i + 3]),
+                    )
+                };
+                let c00 = sample(x0, y0);
+                let c10 = sample(x1, y0);
+                let c01 = sample(x0, y1);
+                let c11 = sample(x1, y1);
+                let mix = |a: f32, b: f32, t: f32| a + (b - a) * t;
+                let r = mix(mix(c00.0, c10.0, fx), mix(c01.0, c11.0, fx), fy);
+                let g = mix(mix(c00.1, c10.1, fx), mix(c01.1, c11.1, fx), fy);
+                let b = mix(mix(c00.2, c10.2, fx), mix(c01.2, c11.2, fx), fy);
+                let a = mix(mix(c00.3, c10.3, fx), mix(c01.3, c11.3, fx), fy);
+                let out_a = (cov * a).clamp(0.0, 255.0).round() as u8;
+                if out_a > 0 {
+                    let unpremul = |c: f32| {
+                        if a > 1.0 {
+                            (c * 255.0 / a).clamp(0.0, 255.0).round() as u8
+                        } else {
+                            0
+                        }
+                    };
+                    self.alpha_fill_scaled(
+                        px,
+                        py,
+                        1,
+                        1,
+                        Color(unpremul(r), unpremul(g), unpremul(b)),
+                        out_a,
+                    );
+                }
+            }
+        }
+    }
+
     pub fn shadow(&mut self, rect: Rect, radius: i32, theme: Theme) {
         self.shadow_level_inner(rect, radius, ShadowLevel::Medium, 1.0, theme, false);
     }
@@ -3630,6 +3730,32 @@ impl UiIcon {
             _ => Metrics::ICON_SMALL,
         }
     }
+}
+
+pub fn save_png_bgra(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<(), Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let bytes = encode_png_bgra(width, height, bgra);
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+pub fn save_png_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Error> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut bgra = Vec::with_capacity(rgba.len());
+    for px in rgba.as_chunks::<4>().0 {
+        bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+    }
+    let bytes = encode_png_bgra(width, height, &bgra);
+    std::fs::write(path, bytes)?;
+    Ok(())
 }
 
 fn encode_png_bgra(width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {

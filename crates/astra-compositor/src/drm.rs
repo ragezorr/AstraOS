@@ -41,6 +41,7 @@ use crate::{
     cursor::CursorCache,
     dock_glass::{DockGlassRenderer, OutputElement, insert_backdrop, insert_overlay_backdrop},
     input::keyboard_leds,
+    screenshot::{ScreenshotRenderer, fulfill_pending_screenshot},
     state::{BACKGROUND, build_wallpaper_buffer},
 };
 
@@ -181,7 +182,7 @@ fn render<R>(
     software: bool,
 ) -> AppResult
 where
-    R: Bind<Dmabuf> + ImportDma + DockGlassRenderer,
+    R: Bind<Dmabuf> + ImportDma + DockGlassRenderer + ScreenshotRenderer,
     R::Error: 'static,
     R::TextureId: Texture + Clone + Send + 'static,
 {
@@ -266,6 +267,7 @@ where
                 &data.state.cursor_status,
                 data.state.grab_cursor,
             );
+            let cursor_count = elements.len();
             if data.state.lock_active {
                 for (lock_out, lock_surface) in &data.state.lock_surfaces {
                     if lock_out == &output {
@@ -306,6 +308,15 @@ where
                     &mut elements,
                     data.state.dock_glass,
                 );
+                if data.state.pending_screenshot.is_some() {
+                    let req = data.state.pending_screenshot.take();
+                    fulfill_pending_screenshot(
+                        &mut renderer,
+                        &output,
+                        &elements[cursor_count..],
+                        req,
+                    );
+                }
                 insert_overlay_backdrop(
                     &mut renderer,
                     &mut overlay_glass,

@@ -63,6 +63,7 @@ use crate::{
     decoration::DecorationManager,
     dock::{DOCK_NAMESPACE, DockState},
     dock_glass::{DockGlassSpec, OverlayGlassSpec},
+    screenshot::{PendingScreenshot, parse_capture_frame_cmd},
 };
 
 pub(crate) const PANEL_NAMESPACE: &str = "astra-panel";
@@ -96,6 +97,8 @@ pub struct Astra {
     pub open_quick_settings: bool,
     pub open_notification_center: bool,
     pub open_notification_banner: bool,
+    pub open_screenshot: Option<String>,
+    pub pending_screenshot: Option<PendingScreenshot>,
     pub open_status_popup: Option<(String, i32)>,
     pub active_panel_overlay: Option<String>,
     pub panel_watchers: Vec<UnixStream>,
@@ -202,6 +205,8 @@ impl Astra {
             open_quick_settings: false,
             open_notification_center: false,
             open_notification_banner: false,
+            open_screenshot: None,
+            pending_screenshot: None,
             open_status_popup: None,
             active_panel_overlay: None,
             panel_watchers: Vec::new(),
@@ -464,6 +469,35 @@ impl Astra {
                 self.space.map_element(window, location, false);
             }
         }
+    }
+
+    pub fn format_windows(&self) -> String {
+        let mut out = String::new();
+        for window in self.space.elements().rev() {
+            let Some(mut geo) = self.space.element_geometry(window) else {
+                continue;
+            };
+            if let Some(tb) = self.window_titlebar_rect(window) {
+                geo = geo.merge(tb);
+            }
+            let title = window
+                .toplevel()
+                .map(|tl| crate::decoration::surface_title_and_states(tl.wl_surface()).0)
+                .unwrap_or_default();
+            let clean_title: String = title
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(80)
+                .collect();
+            let _ = std::fmt::Write::write_fmt(
+                &mut out,
+                format_args!(
+                    "{} {} {} {} {}\n",
+                    geo.loc.x, geo.loc.y, geo.size.w, geo.size.h, clean_title
+                ),
+            );
+        }
+        out
     }
 
     pub fn format_outputs(&self) -> String {
@@ -948,6 +982,31 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
             state.minimize_dock_app(app);
         } else if let Some(app) = trimmed.strip_prefix("activate-dock ") {
             let _ = writeln!(stream, "{}", state.activate_dock_app(app));
+        } else if trimmed == "list-windows" {
+            let _ = stream.write_all(state.format_windows().as_bytes());
+        } else if let Some(rest) = trimmed.strip_prefix("capture-frame ") {
+            if let Some((rect, path)) = parse_capture_frame_cmd(rest) {
+                state.pending_screenshot = Some(PendingScreenshot {
+                    rect,
+                    path,
+                    reply: stream,
+                });
+                state.needs_redraw = true;
+                return;
+            }
+            let _ = writeln!(stream, "err invalid-capture-command");
+        } else if trimmed == "screenshot" {
+            if !state.greeter_mode && !state.lock_active {
+                state.open_screenshot = Some("toggle".to_owned());
+            }
+        } else if let Some(mode) = trimmed.strip_prefix("screenshot ") {
+            let mode = mode.trim();
+            if matches!(mode, "full" | "window" | "selection" | "full-now")
+                && !state.greeter_mode
+                && !state.lock_active
+            {
+                state.open_screenshot = Some(mode.to_owned());
+            }
         } else if trimmed == "get-outputs" {
             let _ = stream.write_all(state.format_outputs().as_bytes());
         } else if let Some(val) = trimmed.strip_prefix("set-scale ") {

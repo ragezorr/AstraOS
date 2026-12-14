@@ -280,6 +280,7 @@ impl Astra {
             Lock,
             Close,
             Minimize,
+            Screenshot(&'static str),
             Hardware(&'static str),
         }
 
@@ -302,6 +303,26 @@ impl Astra {
                 }
                 if block_shortcuts {
                     return FilterResult::Forward;
+                }
+                if symbol == keysyms::KEY_Print {
+                    return FilterResult::Intercept(Shortcut::Screenshot("toggle"));
+                }
+                if modifiers.logo
+                    && modifiers.shift
+                    && let Some(raw) = key.raw_latin_sym_or_raw_current_sym().map(|s| s.raw())
+                {
+                    match raw {
+                        keysyms::KEY_3 | keysyms::KEY_numbersign => {
+                            return FilterResult::Intercept(Shortcut::Screenshot("full-now"));
+                        }
+                        keysyms::KEY_4 | keysyms::KEY_dollar => {
+                            return FilterResult::Intercept(Shortcut::Screenshot("selection"));
+                        }
+                        keysyms::KEY_5 | keysyms::KEY_percent => {
+                            return FilterResult::Intercept(Shortcut::Screenshot("toggle"));
+                        }
+                        _ => {}
+                    }
                 }
                 match (modifiers.logo, symbol) {
                     (true, keysyms::KEY_Return) => FilterResult::Intercept(Shortcut::Terminal),
@@ -345,6 +366,7 @@ impl Astra {
                 Some(Shortcut::Panel) => self.focus_shell_bar(crate::state::PANEL_NAMESPACE, true),
                 Some(Shortcut::Dock) => self.focus_shell_bar(crate::dock::DOCK_NAMESPACE, true),
                 Some(Shortcut::Lock) => self.open_lock = true,
+                Some(Shortcut::Screenshot(mode)) => self.open_screenshot = Some(mode.to_owned()),
                 Some(Shortcut::Hardware(action)) => self.handle_hardware_key(action),
                 Some(action @ (Shortcut::Close | Shortcut::Minimize)) => {
                     let surface = self
