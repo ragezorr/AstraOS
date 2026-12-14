@@ -10,12 +10,9 @@ use astra_ui::{
 use smithay::{
     backend::{
         allocator::Fourcc,
-        renderer::{
-            ImportMem,
-            element::{
-                Element, Id, Kind,
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-            },
+        renderer::element::{
+            Element, Id, Kind,
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
         },
     },
     desktop::Window,
@@ -33,6 +30,7 @@ use smithay::{
 
 use crate::{
     dock_glass::OutputElement,
+    rounded_window::RoundedWindowRenderer,
     state::{Astra, work_area},
 };
 
@@ -438,7 +436,7 @@ impl Astra {
         output: &Output,
         elements: &mut Vec<OutputElement<R>>,
     ) where
-        R: smithay::backend::renderer::ImportAll + ImportMem,
+        R: RoundedWindowRenderer,
         R::TextureId: Clone + Send + 'static,
     {
         if self.decorations.refresh_appearance() {

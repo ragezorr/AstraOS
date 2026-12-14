@@ -4,13 +4,10 @@ use astra_ui::CursorShape;
 use smithay::{
     backend::{
         allocator::Fourcc,
-        renderer::{
-            ImportAll, ImportMem,
-            element::{
-                Kind,
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-                surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
-            },
+        renderer::element::{
+            Kind,
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
         },
     },
     input::pointer::{CursorIcon, CursorImageStatus, CursorImageSurfaceData},
@@ -18,7 +15,7 @@ use smithay::{
     wayland::compositor::with_states,
 };
 
-use crate::{dock_glass::OutputElement, grabs::ResizeEdge};
+use crate::{dock_glass::OutputElement, grabs::ResizeEdge, rounded_window::RoundedWindowRenderer};
 
 /// Lazily caches pre-rasterized AstraOS cursor sprites as Smithay `MemoryRenderBuffer`s.
 #[derive(Default)]
@@ -58,7 +55,7 @@ impl CursorCache {
         override_shape: Option<CursorShape>,
     ) -> Vec<OutputElement<R>>
     where
-        R: ImportAll + ImportMem,
+        R: RoundedWindowRenderer,
         R::TextureId: Send + Clone + 'static,
     {
         if let Some(shape) = override_shape {
@@ -121,7 +118,7 @@ impl CursorCache {
         shape: CursorShape,
     ) -> Vec<OutputElement<R>>
     where
-        R: ImportAll + ImportMem,
+        R: RoundedWindowRenderer,
         R::TextureId: Send + Clone + 'static,
     {
         let (buffer, (hx, hy)) = self.buffer_for(shape, output_scale);

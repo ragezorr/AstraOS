@@ -7,6 +7,7 @@ mod grabs;
 mod handlers;
 mod input;
 mod nested;
+mod rounded_window;
 mod screenshot;
 mod state;
 

@@ -22,7 +22,9 @@ use smithay::{
     wayland::compositor::{RectangleKind, SurfaceAttributes, with_states},
 };
 
-use crate::{AppResult, dock::DOCK_NAMESPACE, state::BACKGROUND};
+use crate::{
+    AppResult, dock::DOCK_NAMESPACE, rounded_window::RoundedWindowRenderer, state::BACKGROUND,
+};
 
 render_elements! {
     pub(crate) SceneElement<R, E> where R: ImportAll + ImportMem;
@@ -32,7 +34,7 @@ render_elements! {
     DockGlass=TextureRenderElement<R::TextureId>,
 }
 
-pub(crate) type OutputElement<R> = SceneElement<R, WaylandSurfaceRenderElement<R>>;
+pub(crate) type OutputElement<R> = SceneElement<R, <R as RoundedWindowRenderer>::WindowSurface>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DockGlassSpec {
@@ -363,7 +365,7 @@ pub(crate) fn parse_overlay_glass_cmd(value: &str) -> Option<OverlayGlassCmd> {
     }))
 }
 
-pub(crate) trait DockGlassRenderer: ImportAll + ImportMem + Sized {
+pub(crate) trait DockGlassRenderer: RoundedWindowRenderer {
     type Glass: Default;
 
     fn clear_patch(_glass: &mut Self::Glass) {}

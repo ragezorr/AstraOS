@@ -4,7 +4,7 @@ use smithay::{
     backend::{
         allocator::Fourcc,
         renderer::{
-            Bind, ExportMem, ImportAll, ImportMem, Offscreen,
+            Bind, ExportMem, Offscreen,
             damage::OutputDamageTracker,
             element::{
                 Element, Id,
@@ -20,7 +20,9 @@ use smithay::{
     utils::{Logical, Physical, Point, Rectangle, Transform},
 };
 
-use crate::{AppResult, dock_glass::OutputElement, state::BACKGROUND};
+use crate::{
+    AppResult, dock_glass::OutputElement, rounded_window::RoundedWindowRenderer, state::BACKGROUND,
+};
 
 pub(crate) const SCREENSHOT_NAMESPACE: &str = "astra-screenshot";
 pub(crate) const SCREENSHOT_PREVIEW_NAMESPACE: &str = "astra-screenshot-preview";
@@ -38,7 +40,7 @@ pub(crate) struct CapturedFrame {
     is_rgba: bool,
 }
 
-pub(crate) trait ScreenshotRenderer: ImportAll + ImportMem + Sized {
+pub(crate) trait ScreenshotRenderer: RoundedWindowRenderer {
     fn capture_scene(
         &mut self,
         output: &Output,
@@ -58,7 +60,7 @@ fn capture_offscreen<R, B>(
     is_rgba: bool,
 ) -> AppResult<CapturedFrame>
 where
-    R: Offscreen<B> + Bind<B> + ExportMem + ImportAll + ImportMem,
+    R: Offscreen<B> + Bind<B> + ExportMem + RoundedWindowRenderer,
     R::TextureId: 'static,
     R::Error: 'static,
 {

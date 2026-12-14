@@ -25,7 +25,6 @@ use smithay::{
         session::{Event as SessionEvent, Session, libseat::LibSeatSession},
         udev::primary_gpu,
     },
-    desktop::space::space_render_elements,
     output::Mode,
     reexports::{
         calloop::EventLoop,
@@ -41,6 +40,7 @@ use crate::{
     cursor::CursorCache,
     dock_glass::{DockGlassRenderer, OutputElement, insert_backdrop, insert_overlay_backdrop},
     input::keyboard_leds,
+    rounded_window::build_scene_elements,
     screenshot::{ScreenshotRenderer, fulfill_pending_screenshot},
     state::{BACKGROUND, build_wallpaper_buffer},
 };
@@ -217,6 +217,7 @@ where
     let mut tracker = OutputDamageTracker::from_output(&output);
     let mut dock_glass = R::Glass::default();
     let mut overlay_glass = R::Glass::default();
+    let mut rounded_windows = R::RoundedCache::default();
     let mut cursor_cache = CursorCache::default();
     let wallpaper = build_wallpaper_buffer(mode.size.to_logical(1));
     let mut active = true;
@@ -313,9 +314,13 @@ where
                     }
                 }
             } else {
-                let space_elements =
-                    space_render_elements(&mut renderer, [&data.state.space], &output, 1.0)?;
-                elements.extend(space_elements.into_iter().map(OutputElement::Space));
+                elements.extend(build_scene_elements(
+                    &data.state,
+                    &mut renderer,
+                    &mut rounded_windows,
+                    &output,
+                    1.0,
+                ));
                 data.state
                     .insert_ssd_titlebars(&mut renderer, &output, &mut elements);
                 if let Ok(bg) = MemoryRenderBufferRenderElement::from_buffer(

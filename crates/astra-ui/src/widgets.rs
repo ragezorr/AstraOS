@@ -4453,7 +4453,7 @@ pub fn draw_ssd_titlebar(
     } else {
         Color(248, 249, 252)
     };
-    let radius = if spec.maximized { 0 } else { 12 };
+    let radius = Metrics::RADIUS_WINDOW;
 
     canvas.clear_transparent();
     if radius > 0 {
@@ -7350,13 +7350,10 @@ mod tests {
                     assert_eq!(actual.close_rect, expected.close_rect);
                     assert_eq!(actual.minimize_rect, expected.minimize_rect);
                     assert_eq!(actual.maximize_rect, expected.maximize_rect);
-                    // Top-left corner is transparent when floating (rounded), opaque when maximized
+                    // Top-left corner is transparent (rounded to Metrics::RADIUS_WINDOW)
+                    // in both floating and maximized states to match native AstraOS windows.
                     let corner_alpha = surface.pixels[3];
-                    if maximized {
-                        assert_eq!(corner_alpha, 255);
-                    } else {
-                        assert_eq!(corner_alpha, 0);
-                    }
+                    assert_eq!(corner_alpha, 0);
                 }
             }
         }

@@ -14,7 +14,7 @@ use smithay::{
         },
         winit::{self, WinitEvent},
     },
-    desktop::{layer_map_for_output, space::space_render_elements},
+    desktop::layer_map_for_output,
     output::Mode,
     reexports::{calloop::EventLoop, winit::window::WindowAttributes},
     utils::{Rectangle, Transform},
@@ -24,6 +24,7 @@ use crate::{
     AppResult, CalloopData,
     cursor::CursorCache,
     dock_glass::{GlassCache, OutputElement, insert_backdrop, insert_overlay_backdrop},
+    rounded_window::{RoundedWindowCache, build_scene_elements},
     screenshot::fulfill_pending_screenshot,
     state::{BACKGROUND, build_wallpaper_buffer},
 };
@@ -50,6 +51,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
     let mut tracker = OutputDamageTracker::from_output(&output);
     let mut dock_glass = GlassCache::default();
     let mut overlay_glass = GlassCache::default();
+    let mut rounded_windows = RoundedWindowCache::default();
     let mut cursor_cache = CursorCache::default();
     let wallpaper_size = (640, 360).into();
     let wallpaper = build_wallpaper_buffer(wallpaper_size);
@@ -162,11 +164,13 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                     }
                     elements
                 } else {
-                    elements.extend(
-                        space_render_elements(renderer, [&data.state.space], &output, 1.0)?
-                            .into_iter()
-                            .map(OutputElement::Space),
-                    );
+                    elements.extend(build_scene_elements(
+                        &data.state,
+                        renderer,
+                        &mut rounded_windows,
+                        &output,
+                        1.0,
+                    ));
                     data.state
                         .insert_ssd_titlebars(renderer, &output, &mut elements);
                     if let Some(geometry) = data.state.space.output_geometry(&output)
