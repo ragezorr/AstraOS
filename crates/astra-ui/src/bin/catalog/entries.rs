@@ -481,6 +481,35 @@ pub const CATEGORIES: &[Category] = &[
                 app("astra-settings", &["--section", "appearance"]),
             ),
             Entry::new(
+                "appearance-focus",
+                "settings-title",
+                app("astra-settings", &["--section", "appearance", "--appearance-focus"]),
+            )
+            .state("settings-appearance-theme-focus"),
+            Entry::new(
+                "wallpaper",
+                "settings-nav-wallpaper",
+                app("astra-settings", &["--section", "wallpaper"]),
+            ),
+            Entry::new(
+                "wallpaper-custom",
+                "settings-nav-wallpaper",
+                app("astra-settings", &["--section", "wallpaper", "--wallpaper-state", "custom"]),
+            )
+            .state("settings-wallpaper-custom"),
+            Entry::new(
+                "wallpaper-picker",
+                "settings-nav-wallpaper",
+                app("astra-settings", &["--section", "wallpaper", "--wallpaper-state", "picker"]),
+            )
+            .state("settings-wallpaper-browse"),
+            Entry::new(
+                "wallpaper-error",
+                "settings-nav-wallpaper",
+                app("astra-settings", &["--section", "wallpaper", "--wallpaper-state", "error"]),
+            )
+            .state("catalog-state-error"),
+            Entry::new(
                 "dock-settings",
                 "settings-nav-dock",
                 app("astra-settings", &["--section", "dock"]),

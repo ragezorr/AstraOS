@@ -289,6 +289,17 @@ impl Theme {
         }
     }
 
+    /// Settings uses a raised surface for its full window of grouped controls.
+    pub const fn for_settings(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self::LIGHT,
+            ThemeMode::Dark => Self {
+                background: Color(42, 42, 42),
+                ..Self::DARK
+            },
+        }
+    }
+
     /// Text and status indicators that stay legible over the translucent menu tint.
     pub const fn for_status_popover(mode: ThemeMode) -> Self {
         match mode {
@@ -298,7 +309,7 @@ impl Theme {
                 ..Self::LIGHT
             },
             ThemeMode::Dark => Self {
-                secondary: Color(215, 215, 223),
+                secondary: Color(217, 217, 217),
                 accent: Color(98, 188, 255),
                 on_accent: Self::DARK.background,
                 ..Self::DARK
@@ -326,16 +337,16 @@ impl Theme {
     };
 
     const DARK: Self = Self {
-        background: Color(13, 13, 15),
-        panel: Color(28, 28, 31),
-        sidebar: Color(22, 22, 24),
-        highlight: Color(44, 44, 48),
-        border: Color(56, 56, 61),
-        text: Color(255, 255, 255),
-        secondary: Color(161, 161, 170),
-        accent: Color(0, 145, 255),
-        on_accent: Color(255, 255, 255),
-        danger: Color(255, 66, 69),
+        background: Color(30, 30, 30),
+        panel: Color(48, 48, 48),
+        sidebar: Color(45, 45, 45),
+        highlight: Color(62, 62, 62),
+        border: Color(71, 71, 71),
+        text: Color(242, 242, 242),
+        secondary: Color(185, 185, 185),
+        accent: Color(43, 145, 255),
+        on_accent: Color(18, 18, 18),
+        danger: Color(255, 123, 132),
         success: Color(48, 209, 88),
         warning: Color(255, 159, 10),
     };
@@ -1383,7 +1394,20 @@ impl<'a> Canvas<'a> {
 
     /// Draws an RGBA image scaled to fit inside a smooth antialiased rounded rect.
     pub fn rounded_image(&mut self, rect: Rect, radius: i32, image: &AppIconImage) {
-        if rect.2 <= 0 || rect.3 <= 0 || image.width() == 0 || image.height() == 0 {
+        self.rounded_rgba(
+            rect,
+            radius,
+            (image.width(), image.height()),
+            image.premul_rgba(),
+        );
+    }
+
+    pub fn wallpaper_preview(&mut self, rect: Rect, image: &crate::wallpaper::WallpaperImage) {
+        self.rounded_rgba(rect, Metrics::RADIUS_CARD, image.size(), image.rgba());
+    }
+
+    fn rounded_rgba(&mut self, rect: Rect, radius: i32, (width, height): (u32, u32), rgba: &[u8]) {
+        if rect.2 <= 0 || rect.3 <= 0 || width == 0 || height == 0 {
             return;
         }
         let scale = self.scale;
@@ -1402,21 +1426,14 @@ impl<'a> Canvas<'a> {
         let cx = rect.0 as f32 + half_w;
         let cy = rect.1 as f32 + half_h;
         let rad = (radius.min(rect.2 / 2).min(rect.3 / 2).max(0)) as f32;
-        let src_w = image.width() as f32;
-        let src_h = image.height() as f32;
-        // Aspect-cover crop so the thumbnail fills the rounded card without letterboxing.
-        let dst_aspect = rect.2 as f32 / rect.3.max(1) as f32;
-        let src_aspect = src_w / src_h.max(1.0);
-        let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
-            let cw = src_h * dst_aspect;
-            ((src_w - cw) * 0.5, 0.0, cw, src_h)
-        } else {
-            let ch = src_w / dst_aspect;
-            (0.0, (src_h - ch) * 0.5, src_w, ch)
-        };
-        let iw = image.width() as usize;
-        let ih = image.height() as usize;
-        let rgba = image.premul_rgba();
+        let (crop_x, crop_y, crop_w, crop_h) = crate::wallpaper::cover_crop(
+            (f64::from(width), f64::from(height)),
+            (f64::from(rect.2), f64::from(rect.3)),
+        );
+        let (crop_x, crop_y, crop_w, crop_h) =
+            (crop_x as f32, crop_y as f32, crop_w as f32, crop_h as f32);
+        let iw = width as usize;
+        let ih = height as usize;
 
         for py in bounds.1..bounds.1 + bounds.3 {
             let wy = (py as f32 + 0.5) / fscale;
@@ -4068,7 +4085,11 @@ mod tests {
 
     #[test]
     fn themes_meet_wcag_contrast_targets() {
-        for theme in [Theme::light(), Theme::dark()] {
+        for theme in [
+            Theme::light(),
+            Theme::dark(),
+            Theme::for_settings(ThemeMode::Dark),
+        ] {
             assert!(theme.text.contrast_ratio(theme.background) >= 4.5);
             assert!(theme.text.contrast_ratio(theme.panel) >= 4.5);
             assert!(theme.text.contrast_ratio(theme.sidebar) >= 4.5);
@@ -4079,6 +4100,16 @@ mod tests {
             assert!(theme.on_accent.contrast_ratio(theme.danger) >= 3.0);
             assert!(theme.accent.contrast_ratio(theme.background) >= 3.0);
         }
+    }
+
+    #[test]
+    fn dark_settings_surfaces_use_neutral_grays() {
+        let theme = Theme::for_settings(ThemeMode::Dark);
+        for Color(r, g, b) in [theme.background, theme.sidebar, theme.panel, theme.border] {
+            assert_eq!((r, g), (g, b));
+        }
+        assert!(Theme::dark().background.relative_luminance() < theme.background.relative_luminance());
+        assert!(theme.background.relative_luminance() < theme.panel.relative_luminance());
     }
 
     #[test]

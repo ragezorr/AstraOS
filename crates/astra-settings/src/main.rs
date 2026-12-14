@@ -1,4 +1,6 @@
+mod appearance_page;
 mod backend;
+mod wallpaper_page;
 
 use std::{cell::RefCell, path::PathBuf, process::ExitCode};
 
@@ -7,12 +9,13 @@ use astra_ui::{
     A11yTree, Action, AlertKind, App, Appearance, ButtonSpec, ButtonVariant, Canvas, Color,
     ControlSize, ControlState, DOCK_ICON_MAX, DOCK_ICON_MIN, DockConfig, DockPosition, DockStyle,
     Event, Face, KeyEvent, Keysym, MenuItem, MenuState, Metrics, Modifiers, Pointer, Rect,
-    SearchFieldSpec, SegmentedSpec, SelectSpec, SidebarGroup, SidebarItem, SidebarSpec,
-    SidebarStyle, SliderSpec, SpringValue, TextInputState, TextKeyResult, Theme, ThemeMode,
-    ToggleSpec, UiIcon, WidgetId, WindowControlsSpec, WindowOptions, WindowSidebar, channel,
-    draw_alert, draw_button, draw_menu, draw_search_field, draw_segmented_control, draw_select,
-    draw_settings_card, draw_settings_divider, draw_sidebar, draw_slider, draw_switch_row,
-    draw_toolbar_title, draw_window_controls, render_offscreen, slider_key_step,
+    ScrollState, SearchFieldSpec, SegmentedSpec, SelectSpec, SidebarGroup, SidebarItem,
+    SidebarSpec, SidebarStyle, SliderSpec, SpringValue, TextInputState, TextKeyResult, Theme,
+    ThemeMode, ToggleSpec, ToolbarItemSpec, UiIcon, WidgetId, WindowControlsSpec, WindowOptions,
+    WindowSidebar, channel, draw_alert, draw_button, draw_menu, draw_preference_group,
+    draw_preference_heading, draw_scrollbar, draw_search_field, draw_segmented_control,
+    draw_select, draw_settings_divider, draw_sidebar, draw_slider, draw_switch_row,
+    draw_toolbar_group, draw_window_controls, render_offscreen, slider_key_step,
     slider_value_from_x,
 };
 use backend::{
@@ -21,9 +24,22 @@ use backend::{
     set_audio_mute, set_audio_volume, set_wifi_radio, toggle_device_connection,
 };
 
-const HEADER: i32 = 52;
-const WIDTH: i32 = 880;
-const HEIGHT: i32 = 640;
+use wallpaper_page::{
+    Change as WallpaperChange, PageHits as WallpaperHits, PageView as WallpaperView, PreviewState,
+    WallpaperPage,
+};
+
+const HEADER: i32 = 54;
+const WIDTH: i32 = 840;
+const HEIGHT: i32 = 642;
+const CONTENT_PADDING: i32 = 20;
+const DOCK_HEIGHT: i32 = 534;
+const LANGUAGE_HEIGHT: i32 = 240;
+const DISPLAY_HEIGHT: i32 = 240;
+const SOUND_HEIGHT: i32 = 196;
+const NETWORK_STATUS_HEIGHT: i32 = 112;
+const DEVICES_TOP: i32 = 154;
+const DEVICE_ROW: i32 = 42;
 
 const LANGUAGES: [(&str, &str, &str); 3] = [
     ("en", "en_US.UTF-8", "English"),
@@ -42,6 +58,7 @@ const ROTATIONS: [&str; 4] = ["normal", "90", "180", "270"];
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Section {
     Appearance,
+    Wallpaper,
     Dock,
     Language,
     Display,
@@ -50,14 +67,19 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Appearance,
+        Self::Wallpaper,
         Self::Dock,
-        Self::Language,
         Self::Display,
         Self::Network,
         Self::Sound,
+        Self::Language,
     ];
+
+    fn personalization(self) -> bool {
+        matches!(self, Self::Appearance | Self::Wallpaper | Self::Dock)
+    }
 
     fn id(self) -> WidgetId {
         WidgetId(100 + self as u64)
@@ -66,6 +88,7 @@ impl Section {
     fn label_key(self) -> &'static str {
         match self {
             Self::Appearance => "settings-nav-appearance",
+            Self::Wallpaper => "settings-nav-wallpaper",
             Self::Dock => "settings-nav-dock",
             Self::Language => "settings-nav-language",
             Self::Display => "settings-nav-display",
@@ -77,6 +100,7 @@ impl Section {
     fn icon(self) -> UiIcon {
         match self {
             Self::Appearance => UiIcon::Palette,
+            Self::Wallpaper => UiIcon::Image,
             Self::Dock => UiIcon::Dock,
             Self::Language => UiIcon::Globe,
             Self::Display => UiIcon::Display,
@@ -88,6 +112,7 @@ impl Section {
     fn icon_color(self) -> Color {
         match self {
             Self::Appearance => Color(128, 92, 255),
+            Self::Wallpaper => Color(25, 157, 122),
             Self::Dock => Color(46, 128, 255),
             Self::Language => Color(0, 136, 255),
             Self::Display => Color(30, 178, 214),
@@ -104,6 +129,29 @@ enum OpenMenu {
     Layout,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AppearanceField {
+    Light,
+    Dark,
+    WindowButtons,
+    Motion,
+    Transparency,
+}
+
+impl AppearanceField {
+    const ALL: [Self; 5] = [
+        Self::Light,
+        Self::Dark,
+        Self::WindowButtons,
+        Self::Motion,
+        Self::Transparency,
+    ];
+
+    fn id(self) -> WidgetId {
+        WidgetId(200 + self as u64)
+    }
+}
+
 #[derive(Default, Clone)]
 struct SettingsHits {
     sidebar_items: Vec<(WidgetId, Rect)>,
@@ -111,11 +159,11 @@ struct SettingsHits {
     close_btn: Rect,
     minimize_btn: Option<Rect>,
     maximize_btn: Option<Rect>,
-    // Appearance
-    theme_seg: Option<Rect>,
-    motion_switch: Option<Rect>,
-    transp_switch: Option<Rect>,
-    colored_controls_switch: Option<Rect>,
+    history_buttons: Vec<(WidgetId, Rect)>,
+    content_viewport: Rect,
+    scroll: ScrollState,
+    appearance: Vec<(AppearanceField, Rect)>,
+    wallpaper: WallpaperHits,
     // Dock
     dock_size_slider: Option<Rect>,
     dock_mag_slider: Option<Rect>,
@@ -147,6 +195,8 @@ struct Cli {
     theme: Option<ThemeMode>,
     locale: Option<String>,
     snapshot: Option<PathBuf>,
+    wallpaper_state: Option<PreviewState>,
+    appearance_focus: bool,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -155,6 +205,8 @@ fn parse_cli() -> Result<Cli, String> {
         theme: None,
         locale: None,
         snapshot: None,
+        wallpaper_state: None,
+        appearance_focus: false,
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -164,6 +216,7 @@ fn parse_cli() -> Result<Cli, String> {
                 let v = args.get(i + 1).ok_or("missing --section value")?;
                 cli.section = match v.as_str() {
                     "appearance" => Section::Appearance,
+                    "wallpaper" => Section::Wallpaper,
                     "dock" => Section::Dock,
                     "language" => Section::Language,
                     "display" => Section::Display,
@@ -192,8 +245,30 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.snapshot = Some(PathBuf::from(v));
                 i += 2;
             }
+            "--wallpaper-state" => {
+                let state = args.get(i + 1).ok_or("missing --wallpaper-state value")?;
+                cli.wallpaper_state = Some(match state.as_str() {
+                    "custom" => PreviewState::Custom,
+                    "picker" => PreviewState::Picker,
+                    "error" => PreviewState::Error,
+                    other => return Err(format!("unknown wallpaper state: {other}")),
+                });
+                i += 2;
+            }
+            "--appearance-focus" => {
+                cli.appearance_focus = true;
+                i += 1;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    if cli.wallpaper_state.is_some()
+        && (cli.snapshot.is_none() || cli.section != Section::Wallpaper)
+    {
+        return Err("--wallpaper-state requires --section wallpaper and --snapshot".to_owned());
+    }
+    if cli.appearance_focus && (cli.snapshot.is_none() || cli.section != Section::Appearance) {
+        return Err("--appearance-focus requires an appearance snapshot".to_owned());
     }
     Ok(cli)
 }
@@ -224,6 +299,19 @@ fn main() -> ExitCode {
         SettingsApp::new_async(appearance, &locale, tx)
     };
     app.section = cli.section;
+    if cli.appearance_focus {
+        app.appearance_focus = Some(match appearance.mode {
+            ThemeMode::Light => AppearanceField::Light,
+            ThemeMode::Dark => AppearanceField::Dark,
+        });
+    }
+    if cli.section == Section::Wallpaper {
+        if let Some(state) = cli.wallpaper_state {
+            app.wallpaper.set_preview_state(state);
+        } else {
+            app.wallpaper.finish(WallpaperChange::Load.run());
+        }
+    }
 
     if let Some(path) = cli.snapshot {
         let surface = match render_offscreen(WIDTH, HEIGHT, 1, |c| app.draw(c)) {
@@ -265,6 +353,7 @@ enum SettingsMsg {
     Audio(AudioState),
     Output(OutputInfo),
     CommandError(String),
+    Wallpaper(std::io::Result<Option<astra_ui::wallpaper::WallpaperImage>>),
 }
 
 struct SettingsApp {
@@ -275,8 +364,14 @@ struct SettingsApp {
     messages: Messages,
     tx: Option<channel::Sender<SettingsMsg>>,
     section: Section,
+    back: Vec<Section>,
+    forward: Vec<Section>,
+    scroll_offset: i32,
+    sidebar_focused: bool,
+    appearance_focus: Option<AppearanceField>,
     search: TextInputState,
     search_focused: bool,
+    wallpaper: WallpaperPage,
 
     lang_idx: usize,
     layout_idx: usize,
@@ -289,7 +384,6 @@ struct SettingsApp {
     dragging_dock_size: bool,
     dragging_dock_mag: bool,
 
-    theme_seg_anim: SpringValue,
     motion_anim: SpringValue,
     transp_anim: SpringValue,
     colored_controls_anim: SpringValue,
@@ -356,22 +450,23 @@ impl SettingsApp {
         Self {
             size: (WIDTH, HEIGHT),
             window_focused: true,
-            theme: Theme::for_mode(appearance.mode),
+            theme: Theme::for_settings(appearance.mode),
             appearance,
             messages: Messages::new(LANGUAGES[lang_idx].0),
             tx,
             section: Section::Appearance,
+            back: Vec::new(),
+            forward: Vec::new(),
+            scroll_offset: 0,
+            sidebar_focused: false,
+            appearance_focus: None,
             search: TextInputState::new("", false),
             search_focused: false,
+            wallpaper: WallpaperPage::default(),
             lang_idx,
             layout_idx,
             dock,
             output: OutputInfo::default(),
-            theme_seg_anim: SpringValue::snappy(if appearance.mode == ThemeMode::Dark {
-                1.0
-            } else {
-                0.0
-            }),
             motion_anim: SpringValue::gentle(if appearance.reduced_motion { 1.0 } else { 0.0 }),
             transp_anim: SpringValue::gentle(if appearance.reduced_transparency {
                 1.0
@@ -403,6 +498,69 @@ impl SettingsApp {
             menu: MenuState::default(),
             pointer: None,
             hits: RefCell::new(SettingsHits::default()),
+        }
+    }
+
+    fn select_section(&mut self, section: Section) {
+        if self.section != section {
+            self.back.push(self.section);
+            self.forward.clear();
+        }
+        self.search.set_text("");
+        self.search_focused = false;
+        self.show_section(section);
+    }
+
+    fn go_history(&mut self, backward: bool) -> Action {
+        let (from, to) = if backward {
+            (&mut self.back, &mut self.forward)
+        } else {
+            (&mut self.forward, &mut self.back)
+        };
+        let Some(section) = from.pop() else {
+            return Action::Ignore;
+        };
+        to.push(self.section);
+        self.search_focused = false;
+        self.search.set_text("");
+        self.show_section(section);
+        Action::Redraw
+    }
+
+    fn show_section(&mut self, section: Section) {
+        if self.section != section {
+            self.wallpaper.leave();
+            self.banner = None;
+            self.scroll_offset = 0;
+            self.appearance_focus = None;
+            self.section = section;
+        }
+        match section {
+            Section::Wallpaper => {
+                let change = self.wallpaper.begin_load();
+                self.wallpaper_change(change);
+            }
+            Section::Dock => {
+                self.dock = DockConfig::current();
+                self.sync_dock_springs();
+            }
+            Section::Display => self.refresh_output_async(),
+            Section::Network => self.refresh_network_async(),
+            Section::Sound => self.refresh_audio_async(),
+            Section::Appearance | Section::Language => {}
+        }
+    }
+
+    fn wallpaper_change(&mut self, change: Option<WallpaperChange>) {
+        let Some(change) = change else {
+            return;
+        };
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                let _ = tx.send(SettingsMsg::Wallpaper(change.run()));
+            });
+        } else {
+            self.wallpaper.finish(change.run());
         }
     }
 
@@ -482,7 +640,6 @@ impl SettingsApp {
 
     fn has_active_animations(&self) -> bool {
         self.menu.is_animating()
-            || self.theme_seg_anim.is_active()
             || self.motion_anim.is_active()
             || self.transp_anim.is_active()
             || self.colored_controls_anim.is_active()
@@ -519,15 +676,79 @@ impl SettingsApp {
             .collect()
     }
 
-    fn save_appearance(&mut self) {
-        self.theme = Theme::for_mode(self.appearance.mode);
-        match self.appearance.save_user() {
-            Ok(()) => {
-                self.banner = Some((
-                    AlertKind::Success,
-                    self.messages.get("settings-appearance-saved"),
-                ));
+    fn activate_appearance(&mut self, field: AppearanceField) -> Action {
+        match field {
+            AppearanceField::Light | AppearanceField::Dark => {
+                let mode = if field == AppearanceField::Dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+                if self.appearance.mode == mode {
+                    return Action::Redraw;
+                }
+                self.appearance.mode = mode;
             }
+            AppearanceField::WindowButtons => {
+                self.appearance.colored_window_controls = !self.appearance.colored_window_controls;
+                self.colored_controls_anim.set_target(
+                    f32::from(u8::from(self.appearance.colored_window_controls)),
+                    self.appearance.reduced_motion,
+                );
+            }
+            AppearanceField::Motion => {
+                self.appearance.reduced_motion = !self.appearance.reduced_motion;
+                self.motion_anim.set_target(
+                    f32::from(u8::from(self.appearance.reduced_motion)),
+                    self.appearance.reduced_motion,
+                );
+            }
+            AppearanceField::Transparency => {
+                self.appearance.reduced_transparency = !self.appearance.reduced_transparency;
+                self.transp_anim.set_target(
+                    f32::from(u8::from(self.appearance.reduced_transparency)),
+                    self.appearance.reduced_motion,
+                );
+            }
+        }
+        self.save_appearance();
+        self.action_for_state()
+    }
+
+    fn network_devices_height(&self) -> i32 {
+        16 + DEVICE_ROW * self.network.devices.len().max(1) as i32
+    }
+
+    fn content_height(&self) -> i32 {
+        let page = match self.section {
+            Section::Appearance => appearance_page::HEIGHT,
+            Section::Wallpaper => 0,
+            Section::Dock => DOCK_HEIGHT,
+            Section::Language => LANGUAGE_HEIGHT,
+            Section::Display => DISPLAY_HEIGHT,
+            Section::Network if self.network.available => {
+                DEVICES_TOP + self.network_devices_height()
+            }
+            Section::Network => 44,
+            Section::Sound => SOUND_HEIGHT + if self.audio.available { 0 } else { 56 },
+        };
+        2 * CONTENT_PADDING + page + if self.banner.is_some() { 54 } else { 0 }
+    }
+
+    fn scroll_content(&mut self, delta: i32) -> Action {
+        let mut scroll = self.hits.borrow().scroll;
+        if scroll.scroll_by(delta) {
+            self.scroll_offset = scroll.offset;
+            Action::Redraw
+        } else {
+            Action::Ignore
+        }
+    }
+
+    fn save_appearance(&mut self) {
+        self.theme = Theme::for_settings(self.appearance.mode);
+        match self.appearance.save_user() {
+            Ok(()) => self.banner = None,
             Err(err) => {
                 let msg = self
                     .messages
@@ -671,6 +892,10 @@ impl SettingsApp {
             };
         }
 
+        if mods.alt && matches!(key.keysym, Keysym::Left | Keysym::Right) {
+            return self.go_history(key.keysym == Keysym::Left);
+        }
+
         if (mods.ctrl && matches!(key.keysym, Keysym::f | Keysym::F))
             || (!self.search_focused && key.keysym == Keysym::slash)
         {
@@ -689,22 +914,74 @@ impl SettingsApp {
             if matches!(key.keysym, Keysym::Return | Keysym::KP_Enter) {
                 let matches = self.filtered_sections();
                 if let Some(&first) = matches.first() {
-                    self.section = first;
+                    self.select_section(first);
                 }
                 self.search_focused = false;
                 return Action::Redraw;
             }
             match self.search.handle_key(&key, mods) {
-                TextKeyResult::Changed => {
-                    let matches = self.filtered_sections();
-                    if !matches.is_empty() && !matches.contains(&self.section) {
-                        self.section = matches[0];
-                    }
-                    return Action::Redraw;
-                }
+                TextKeyResult::Changed => return Action::Redraw,
                 TextKeyResult::CursorMoved => return Action::Redraw,
                 TextKeyResult::Copy(Some(text)) => return Action::Copy(text),
                 TextKeyResult::RequestPaste => return Action::Paste,
+                _ => {}
+            }
+        }
+
+        if self.section == Section::Wallpaper && !self.search_focused {
+            let handled = self
+                .wallpaper
+                .key(key.keysym, mods.shift, &self.hits.borrow().wallpaper);
+            if let Some(change) = handled {
+                self.wallpaper_change(change);
+                return Action::Redraw;
+            }
+        }
+
+        if !self.search_focused && matches!(key.keysym, Keysym::Page_Up | Keysym::Page_Down) {
+            let page = (self.hits.borrow().content_viewport.3 - 36).max(32);
+            return self.scroll_content(if key.keysym == Keysym::Page_Up {
+                -page
+            } else {
+                page
+            });
+        }
+
+        if self.section == Section::Appearance && !self.search_focused {
+            let fields = AppearanceField::ALL;
+            match key.keysym {
+                Keysym::Tab | Keysym::ISO_Left_Tab => {
+                    let backward = mods.shift || key.keysym == Keysym::ISO_Left_Tab;
+                    let current = fields
+                        .iter()
+                        .position(|field| Some(*field) == self.appearance_focus);
+                    let next = match (current, backward) {
+                        (Some(index), false) => (index + 1) % fields.len(),
+                        (Some(index), true) => (index + fields.len() - 1) % fields.len(),
+                        (None, false) => 0,
+                        (None, true) => fields.len() - 1,
+                    };
+                    self.appearance_focus = Some(fields[next]);
+                    self.sidebar_focused = false;
+                    let hits = self.hits.borrow();
+                    if let Some((_, rect)) = hits
+                        .appearance
+                        .iter()
+                        .find(|(field, _)| *field == fields[next])
+                    {
+                        let mut scroll = hits.scroll;
+                        let top = rect.1 - hits.content_viewport.1 + scroll.offset;
+                        scroll.scroll_to_reveal(top - 4, rect.3 + 8);
+                        self.scroll_offset = scroll.offset;
+                    }
+                    return Action::Redraw;
+                }
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                    if let Some(field) = self.appearance_focus {
+                        return self.activate_appearance(field);
+                    }
+                }
+                Keysym::Escape if self.appearance_focus.take().is_some() => return Action::Redraw,
                 _ => {}
             }
         }
@@ -752,14 +1029,16 @@ impl SettingsApp {
         }
         match key.keysym {
             Keysym::Up => {
+                self.sidebar_focused = true;
                 let idx = visible.iter().position(|s| *s == self.section).unwrap_or(0);
-                self.section = visible[idx.saturating_sub(1)];
+                self.select_section(visible[idx.saturating_sub(1)]);
                 self.banner = None;
                 Action::Redraw
             }
             Keysym::Down => {
+                self.sidebar_focused = true;
                 let idx = visible.iter().position(|s| *s == self.section).unwrap_or(0);
-                self.section = visible[(idx + 1).min(visible.len() - 1)];
+                self.select_section(visible[(idx + 1).min(visible.len() - 1)]);
                 self.banner = None;
                 Action::Redraw
             }
@@ -852,6 +1131,15 @@ impl SettingsApp {
                     return Action::ToggleMaximize;
                 }
 
+                if let Some((id, _)) = h
+                    .history_buttons
+                    .iter()
+                    .find(|(_, rect)| rect.contains(x, y))
+                {
+                    return self.go_history(*id == WidgetId(6));
+                }
+                self.sidebar_focused = false;
+                self.appearance_focus = None;
                 if h.search_field.contains(x, y) {
                     self.search_focused = true;
                     return Action::Redraw;
@@ -862,18 +1150,7 @@ impl SettingsApp {
                     if r.contains(x, y)
                         && let Some(sec) = Section::ALL.iter().copied().find(|s| s.id() == *id)
                     {
-                        self.section = sec;
-                        self.banner = None;
-                        match sec {
-                            Section::Dock => {
-                                self.dock = DockConfig::current();
-                                self.sync_dock_springs();
-                            }
-                            Section::Display => self.refresh_output_async(),
-                            Section::Network => self.refresh_network_async(),
-                            Section::Sound => self.refresh_audio_async(),
-                            _ => {}
-                        }
+                        self.select_section(sec);
                         return Action::Redraw;
                     }
                 }
@@ -882,60 +1159,20 @@ impl SettingsApp {
                     return Action::Move;
                 }
 
-                // Section-specific controls
-                if let Some(r) = h.theme_seg
-                    && r.contains(x, y)
+                if !h.content_viewport.contains(x, y) {
+                    return Action::Redraw;
+                }
+                if self.section == Section::Wallpaper
+                    && let Some(change) = self.wallpaper.pointer(pointer, x, y, &h.wallpaper)
                 {
-                    let dark = x >= r.0 + r.2 / 2;
-                    self.appearance.mode = if dark {
-                        ThemeMode::Dark
-                    } else {
-                        ThemeMode::Light
-                    };
-                    self.theme_seg_anim
-                        .set_target(if dark { 1.0 } else { 0.0 }, reduced);
-                    self.save_appearance();
-                    return self.action_for_state();
+                    self.wallpaper_change(change);
+                    return Action::Redraw;
                 }
-                if h.motion_switch.is_some_and(|r| r.contains(x, y)) {
-                    self.appearance.reduced_motion = !self.appearance.reduced_motion;
-                    self.motion_anim.set_target(
-                        if self.appearance.reduced_motion {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                        self.appearance.reduced_motion,
-                    );
-                    self.save_appearance();
-                    return self.action_for_state();
-                }
-                if h.transp_switch.is_some_and(|r| r.contains(x, y)) {
-                    self.appearance.reduced_transparency = !self.appearance.reduced_transparency;
-                    self.transp_anim.set_target(
-                        if self.appearance.reduced_transparency {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                        reduced,
-                    );
-                    self.save_appearance();
-                    return self.action_for_state();
-                }
-                if h.colored_controls_switch.is_some_and(|r| r.contains(x, y)) {
-                    self.appearance.colored_window_controls =
-                        !self.appearance.colored_window_controls;
-                    self.colored_controls_anim.set_target(
-                        if self.appearance.colored_window_controls {
-                            1.0
-                        } else {
-                            0.0
-                        },
-                        reduced,
-                    );
-                    self.save_appearance();
-                    return self.action_for_state();
+
+                // Section-specific controls
+                if let Some((field, _)) = h.appearance.iter().find(|(_, rect)| rect.contains(x, y))
+                {
+                    return self.activate_appearance(*field);
                 }
                 if let Some(sr) = h.dock_size_slider
                     && sr.contains(x, y)
@@ -1148,6 +1385,17 @@ impl SettingsApp {
 
                 self.action_for_state()
             }
+            Pointer::Scroll(delta)
+                if h.content_viewport.contains(x, y) && !self.menu.is_visible() =>
+            {
+                if self.section == Section::Wallpaper
+                    && let Some(change) = self.wallpaper.pointer(pointer, x, y, &h.wallpaper)
+                {
+                    self.wallpaper_change(change);
+                    return Action::Redraw;
+                }
+                self.scroll_content(delta.ceil() as i32)
+            }
             _ => Action::Ignore,
         }
     }
@@ -1181,6 +1429,10 @@ impl App for SettingsApp {
                     self.output = output;
                     Action::Redraw
                 }
+                SettingsMsg::Wallpaper(result) => {
+                    self.wallpaper.finish(result);
+                    Action::Redraw
+                }
                 SettingsMsg::CommandError(err) => {
                     let msg = self
                         .messages
@@ -1206,11 +1458,7 @@ impl App for SettingsApp {
             }
             Event::AppearanceChanged(a) => {
                 self.appearance = a;
-                self.theme = Theme::for_mode(a.mode);
-                self.theme_seg_anim.set_target(
-                    if a.mode == ThemeMode::Dark { 1.0 } else { 0.0 },
-                    a.reduced_motion,
-                );
+                self.theme = Theme::for_settings(a.mode);
                 self.motion_anim
                     .set_target(if a.reduced_motion { 1.0 } else { 0.0 }, a.reduced_motion);
                 self.transp_anim.set_target(
@@ -1228,12 +1476,6 @@ impl App for SettingsApp {
             Event::Tick(dt) => {
                 let reduced = self.appearance.reduced_motion;
                 if reduced {
-                    self.theme_seg_anim
-                        .snap(if self.appearance.mode == ThemeMode::Dark {
-                            1.0
-                        } else {
-                            0.0
-                        });
                     self.motion_anim.snap(if self.appearance.reduced_motion {
                         1.0
                     } else {
@@ -1259,7 +1501,6 @@ impl App for SettingsApp {
                     self.menu.tick(dt, true);
                     return Action::Redraw;
                 }
-                self.theme_seg_anim.advance(dt);
                 self.motion_anim.advance(dt);
                 self.transp_anim.advance(dt);
                 self.colored_controls_anim.advance(dt);
@@ -1281,50 +1522,73 @@ impl App for SettingsApp {
         let (width, height) = self.size;
         let theme = self.theme;
         let appearance = self.appearance;
-        let sidebar_w = 232;
+        let sidebar_w = (width / 4 + 12).clamp(192, 252);
+        let viewport = Rect(
+            sidebar_w + 1,
+            HEADER + 1,
+            width - sidebar_w - 1,
+            height - HEADER - 2,
+        );
+        let mut scroll = ScrollState {
+            offset: self.scroll_offset,
+            content_size: self.content_height(),
+            viewport_size: viewport.3,
+        };
+        scroll.clamp();
         canvas.window_chrome(
             width,
             height,
-            HEADER,
+            if scroll.offset > 0 { HEADER } else { 0 },
             Some(WindowSidebar {
                 width: sidebar_w,
-                toolbar_scrolled: false,
+                toolbar_scrolled: scroll.offset > 0,
             }),
             theme,
             appearance,
         );
 
         let mut a11y = A11yTree::default();
-        let prev = self.hits.borrow().clone();
+        let prev = self.hits.borrow();
         let hovered = |r: Rect| self.pointer.is_some_and(|(x, y)| r.contains(x, y));
 
         let visible_sections = self.filtered_sections();
-        let nav_labels: Vec<String> = visible_sections
+        let nav_labels: Vec<_> = visible_sections
             .iter()
-            .map(|s| self.messages.get(s.label_key()))
+            .map(|section| self.messages.get(section.label_key()))
             .collect();
-        let nav_items: Vec<SidebarItem<'_>> = visible_sections
+        let nav_items: Vec<_> = visible_sections
             .iter()
-            .enumerate()
-            .map(|(i, s)| SidebarItem {
-                id: s.id(),
-                label: &nav_labels[i],
-                icon: s.icon(),
-                icon_color: Some(s.icon_color()),
+            .zip(&nav_labels)
+            .map(|(section, label)| SidebarItem {
+                id: section.id(),
+                label,
+                icon: section.icon(),
+                icon_color: Some(section.icon_color()),
                 badge: None,
-                active: *s == self.section,
+                active: *section == self.section,
                 disabled: false,
             })
             .collect();
-        let groups = [SidebarGroup {
-            title: None,
-            items: &nav_items,
-        }];
-        let hovered_sb = prev
-            .sidebar_items
+        let boundary = visible_sections
             .iter()
-            .find(|(_, r)| hovered(*r))
-            .map(|(id, _)| *id);
+            .take_while(|section| section.personalization())
+            .count();
+        let personalization = self.messages.get("settings-group-personalization");
+        let system = self.messages.get("settings-group-system");
+        let mut groups = Vec::with_capacity(2);
+        if boundary > 0 {
+            groups.push(SidebarGroup {
+                title: Some(&personalization),
+                items: &nav_items[..boundary],
+            });
+        }
+        if boundary < nav_items.len() {
+            groups.push(SidebarGroup {
+                title: Some(&system),
+                items: &nav_items[boundary..],
+            });
+        }
+
         let sidebar_rect = Rect(4, 0, sidebar_w - 8, height);
         let sb_layout = draw_sidebar(
             canvas,
@@ -1334,28 +1598,44 @@ impl App for SettingsApp {
                 id: WidgetId(1),
                 title: None,
                 groups: &groups,
-                hovered: hovered_sb,
-                focused: None,
+                hovered: prev
+                    .sidebar_items
+                    .iter()
+                    .find(|(_, r)| hovered(*r))
+                    .map(|(id, _)| *id),
+                focused: (self.window_focused && self.sidebar_focused && !self.search_focused)
+                    .then_some(self.section.id()),
                 collapsed: false,
                 top_inset: 84,
-                style: SidebarStyle::Integrated {
+                style: SidebarStyle::Preferences {
                     window_focused: self.window_focused,
                 },
             },
             theme,
             appearance,
         );
+        if nav_items.is_empty() {
+            canvas.label(
+                Rect(16, 96, sidebar_w - 32, 26),
+                &self.messages.get("settings-search-no-results"),
+                Metrics::FONT_SECONDARY,
+                theme.secondary,
+            );
+        }
+        let close_label = self.messages.get("settings-window-close");
+        let minimize_label = self.messages.get("settings-window-minimize");
+        let maximize_label = self.messages.get("settings-window-maximize");
         let wc = draw_window_controls(
             canvas,
             &mut a11y,
             (14, 19),
             &WindowControlsSpec {
                 close_id: WidgetId(2),
-                close_label: "Close",
+                close_label: &close_label,
                 minimize_id: Some(WidgetId(3)),
-                minimize_label: "Minimize",
+                minimize_label: &minimize_label,
                 maximize_id: Some(WidgetId(4)),
-                maximize_label: "Zoom",
+                maximize_label: &maximize_label,
                 window_focused: self.window_focused,
                 pointer: self.pointer,
                 pressed: false,
@@ -1365,14 +1645,14 @@ impl App for SettingsApp {
         );
         let title = self.messages.get("settings-title");
         let title_x = wc.group_rect.0 + wc.group_rect.2 + 12;
-        let title_w = (sidebar_rect.0 + sidebar_rect.2 - title_x - 8).max(40);
-        canvas.label(
-            Rect(title_x, 16, title_w, 20),
+        canvas.text(
+            Rect(title_x, 14, sidebar_w - title_x - 12, 25),
             &title,
+            Face::InterfaceSemibold,
             Metrics::FONT_BODY,
             theme.text,
         );
-        let search_r = Rect(sidebar_rect.0 + 10, HEADER, sidebar_rect.2 - 20, 30);
+        let search_r = Rect(14, HEADER - 2, sidebar_w - 28, 30);
         let search_ph = self.messages.get("settings-search-placeholder");
         draw_search_field(
             canvas,
@@ -1390,11 +1670,56 @@ impl App for SettingsApp {
             appearance,
         );
 
-        let main_x = sidebar_w + 20;
-        let main_w = (width - main_x - 20).max(320);
-
-        let sec_title = self.messages.get(self.section.label_key());
-        draw_toolbar_title(canvas, Rect(main_x, 8, main_w, 36), &sec_title, None, theme);
+        let main_w = (viewport.2 - 2 * CONTENT_PADDING).clamp(1, 680);
+        let main_x = viewport.0 + (viewport.2 - main_w) / 2;
+        let back_label = self.messages.get("settings-nav-back");
+        let forward_label = self.messages.get("settings-nav-forward");
+        let history = [
+            (
+                WidgetId(6),
+                UiIcon::ChevronLeft,
+                &back_label,
+                self.back.is_empty(),
+            ),
+            (
+                WidgetId(7),
+                UiIcon::ChevronRight,
+                &forward_label,
+                self.forward.is_empty(),
+            ),
+        ]
+        .map(|(id, icon, label, disabled)| ToolbarItemSpec {
+            id,
+            label,
+            show_label: false,
+            icon: Some(icon),
+            active: false,
+            state: ControlState {
+                hovered: prev
+                    .history_buttons
+                    .iter()
+                    .any(|(item, rect)| *item == id && hovered(*rect)),
+                disabled,
+                ..Default::default()
+            },
+        });
+        let (history_group, history_buttons) = draw_toolbar_group(
+            canvas,
+            &mut a11y,
+            (main_x, 9),
+            &history,
+            theme,
+            appearance,
+            self.pointer,
+        );
+        let title_x = history_group.0 + history_group.2 + 14;
+        canvas.text(
+            Rect(title_x, 9, main_x + main_w - title_x, 36),
+            &self.messages.get(self.section.label_key()),
+            Face::InterfaceSemibold,
+            Metrics::FONT_TITLE,
+            theme.text,
+        );
 
         let mut hits = SettingsHits {
             sidebar_items: sb_layout.item_rects,
@@ -1402,14 +1727,59 @@ impl App for SettingsApp {
             close_btn: wc.close_rect,
             minimize_btn: wc.minimize_rect,
             maximize_btn: wc.maximize_rect,
+            history_buttons,
+            content_viewport: viewport,
+            scroll,
             ..Default::default()
         };
+        drop(prev);
 
-        let mut y = HEADER + 16;
+        let content_top = viewport.1 + CONTENT_PADDING - scroll.offset;
+        canvas.with_clip(viewport, |canvas| {
+            self.draw_content(
+                canvas,
+                &mut a11y,
+                &mut hits,
+                Rect(main_x, content_top, main_w, height - content_top),
+            );
+        });
+
+        draw_scrollbar(canvas, &mut a11y, WidgetId(8), viewport, scroll, theme);
+
+        if self.menu.is_visible() {
+            hits.menu_rows = draw_menu(
+                canvas,
+                &mut a11y,
+                WidgetId(300),
+                &self.menu,
+                theme,
+                appearance,
+            )
+            .map(|(_, rows)| rows)
+            .unwrap_or_default();
+        }
+
+        *self.hits.borrow_mut() = hits;
+    }
+}
+
+impl SettingsApp {
+    fn draw_content(
+        &self,
+        canvas: &mut Canvas<'_>,
+        a11y: &mut A11yTree,
+        hits: &mut SettingsHits,
+        bounds: Rect,
+    ) {
+        let Rect(main_x, mut y, main_w, available) = bounds;
+        let height = y + available;
+        let theme = self.theme;
+        let appearance = self.appearance;
+        let hovered = |rect: Rect| self.pointer.is_some_and(|(x, y)| rect.contains(x, y));
         if let Some((kind, msg)) = &self.banner {
             draw_alert(
                 canvas,
-                &mut a11y,
+                a11y,
                 Rect(main_x, y, main_w, 42),
                 WidgetId(9),
                 *kind,
@@ -1420,135 +1790,26 @@ impl App for SettingsApp {
         }
 
         match self.section {
-            Section::Appearance => {
-                let card = Rect(main_x, y, main_w, 278);
-                draw_settings_card(canvas, card, theme, appearance);
-                let ix = card.0 + 18;
-                let iw = card.2 - 36;
-                let mut cy = card.1 + 16;
-
-                // Row 1: Theme (left label, right-aligned segmented pill)
-                canvas.label(
-                    Rect(ix, cy + 6, (iw - 230).max(80), 22),
-                    &self.messages.get("settings-appearance-theme"),
-                    Metrics::FONT_BODY,
-                    theme.text,
-                );
-                let seg_w = 220.min(iw);
-                let seg_r = Rect(ix + iw - seg_w, cy, seg_w, 34);
-                let light_lbl = self.messages.get("settings-appearance-light");
-                let dark_lbl = self.messages.get("settings-appearance-dark");
-                let opts = [light_lbl.as_str(), dark_lbl.as_str()];
-                let selected = usize::from(self.appearance.mode == ThemeMode::Dark);
-                draw_segmented_control(
-                    canvas,
-                    &mut a11y,
-                    seg_r,
-                    &SegmentedSpec {
-                        id: WidgetId(201),
-                        labels: &opts,
-                        selected,
-                        focused: false,
-                        animated_index: Some(self.theme_seg_anim.value()),
+            Section::Wallpaper => {
+                hits.wallpaper = self.wallpaper.draw(
+                    &mut WallpaperView {
+                        canvas,
+                        a11y: a11y,
+                        messages: &self.messages,
+                        theme,
+                        appearance,
                         pointer: self.pointer,
+                        focused: self.window_focused && !self.search_focused,
                     },
-                    theme,
-                    appearance,
+                    Rect(main_x, y, main_w, height - y - 16),
                 );
-                hits.theme_seg = Some(seg_r);
-                cy += 48;
-                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
-                cy += 12;
-
-                // Row 2: Reduced motion (right-aligned switch)
-                let mot_r = Rect(ix, cy, iw, 46);
-                let mot_title = self.messages.get("settings-appearance-motion");
-                let mot_desc = self.messages.get("settings-appearance-motion-desc");
-                draw_switch_row(
-                    canvas,
-                    &mut a11y,
-                    mot_r,
-                    &mot_title,
-                    Some(&mot_desc),
-                    &ToggleSpec {
-                        id: WidgetId(202),
-                        label: &mot_title,
-                        checked: self.appearance.reduced_motion,
-                        indeterminate: false,
-                        state: ControlState {
-                            hovered: hovered(mot_r),
-                            ..Default::default()
-                        },
-                        progress: Some(self.motion_anim.value()),
-                        lift: None,
-                    },
-                    theme,
-                );
-                hits.motion_switch = Some(mot_r);
-                cy += 56;
-                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
-                cy += 12;
-
-                // Row 3: Reduced transparency (right-aligned switch)
-                let tr_r = Rect(ix, cy, iw, 46);
-                let tr_title = self.messages.get("settings-appearance-transparency");
-                let tr_desc = self.messages.get("settings-appearance-transparency-desc");
-                draw_switch_row(
-                    canvas,
-                    &mut a11y,
-                    tr_r,
-                    &tr_title,
-                    Some(&tr_desc),
-                    &ToggleSpec {
-                        id: WidgetId(203),
-                        label: &tr_title,
-                        checked: self.appearance.reduced_transparency,
-                        indeterminate: false,
-                        state: ControlState {
-                            hovered: hovered(tr_r),
-                            ..Default::default()
-                        },
-                        progress: Some(self.transp_anim.value()),
-                        lift: None,
-                    },
-                    theme,
-                );
-                hits.transp_switch = Some(tr_r);
-                cy += 56;
-                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
-                cy += 12;
-
-                // Row 4: Window control style (glass plates vs colored traffic lights)
-                let cc_r = Rect(ix, cy, iw, 46);
-                let cc_title = self.messages.get("settings-appearance-colored-controls");
-                let cc_desc = self
-                    .messages
-                    .get("settings-appearance-colored-controls-desc");
-                draw_switch_row(
-                    canvas,
-                    &mut a11y,
-                    cc_r,
-                    &cc_title,
-                    Some(&cc_desc),
-                    &ToggleSpec {
-                        id: WidgetId(205),
-                        label: &cc_title,
-                        checked: self.appearance.colored_window_controls,
-                        indeterminate: false,
-                        state: ControlState {
-                            hovered: hovered(cc_r),
-                            ..Default::default()
-                        },
-                        progress: Some(self.colored_controls_anim.value()),
-                        lift: None,
-                    },
-                    theme,
-                );
-                hits.colored_controls_switch = Some(cc_r);
+            }
+            Section::Appearance => {
+                self.draw_appearance(canvas, a11y, hits, Rect(main_x, y, main_w, 0));
             }
             Section::Dock => {
-                let card = Rect(main_x, y, main_w, 468);
-                draw_settings_card(canvas, card, theme, appearance);
+                let card = Rect(main_x, y, main_w, 276);
+                draw_preference_group(canvas, card, theme);
                 let ix = card.0 + 18;
                 let iw = card.2 - 36;
                 let mut cy = card.1 + 12;
@@ -1567,7 +1828,7 @@ impl App for SettingsApp {
                 let size_r = Rect(ix, cy, iw, 32);
                 draw_slider(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     size_r,
                     &SliderSpec {
                         id: WidgetId(260),
@@ -1624,7 +1885,7 @@ impl App for SettingsApp {
                 let mag_r = Rect(ix, cy, iw, 32);
                 draw_slider(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     mag_r,
                     &SliderSpec {
                         id: WidgetId(266),
@@ -1674,7 +1935,7 @@ impl App for SettingsApp {
                 let pos_opts = [pos_l.as_str(), pos_b.as_str(), pos_rt.as_str()];
                 draw_segmented_control(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     pos_r,
                     &SegmentedSpec {
                         id: WidgetId(261),
@@ -1705,7 +1966,7 @@ impl App for SettingsApp {
                 let style_opts = [st_float.as_str(), st_dock.as_str()];
                 draw_segmented_control(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     style_r,
                     &SegmentedSpec {
                         id: WidgetId(262),
@@ -1719,17 +1980,25 @@ impl App for SettingsApp {
                     appearance,
                 );
                 hits.dock_style_seg = Some(style_r);
-                cy += 44;
-                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
-                cy += 8;
+
+                let heading_y = y + 294;
+                draw_preference_heading(
+                    canvas,
+                    Rect(main_x + 2, heading_y, main_w - 4, 24),
+                    &self.messages.get("settings-group-dock-behavior"),
+                    theme,
+                );
+                let behavior = Rect(main_x, heading_y + 28, main_w, DOCK_HEIGHT - 322);
+                draw_preference_group(canvas, behavior, theme);
+                cy = behavior.1 + 10;
 
                 // Row 5: Auto-hide Dock
-                let ah_r = Rect(ix, cy, iw, 44);
+                let ah_r = Rect(ix, cy, iw, 58);
                 let ah_title = self.messages.get("settings-dock-autohide");
                 let ah_desc = self.messages.get("settings-dock-autohide-desc");
                 draw_switch_row(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     ah_r,
                     &ah_title,
                     Some(&ah_desc),
@@ -1748,17 +2017,17 @@ impl App for SettingsApp {
                     theme,
                 );
                 hits.dock_autohide_switch = Some(ah_r);
-                cy += 50;
+                cy += 62;
                 draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
-                cy += 8;
+                cy += 4;
 
                 // Row 6: Show Trash
-                let tr_r = Rect(ix, cy, iw, 44);
+                let tr_r = Rect(ix, cy, iw, 58);
                 let tr_title = self.messages.get("settings-dock-trash");
                 let tr_desc = self.messages.get("settings-dock-trash-desc");
                 draw_switch_row(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     tr_r,
                     &tr_title,
                     Some(&tr_desc),
@@ -1777,17 +2046,17 @@ impl App for SettingsApp {
                     theme,
                 );
                 hits.dock_trash_switch = Some(tr_r);
-                cy += 50;
+                cy += 62;
                 draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
-                cy += 8;
+                cy += 4;
 
                 // Row 7: Open app indicators
-                let ind_r = Rect(ix, cy, iw, 44);
+                let ind_r = Rect(ix, cy, iw, 58);
                 let ind_title = self.messages.get("settings-dock-indicators");
                 let ind_desc = self.messages.get("settings-dock-indicators-desc");
                 draw_switch_row(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     ind_r,
                     &ind_title,
                     Some(&ind_desc),
@@ -1808,8 +2077,8 @@ impl App for SettingsApp {
                 hits.dock_indicators_switch = Some(ind_r);
             }
             Section::Language => {
-                let card = Rect(main_x, y, main_w, 240);
-                draw_settings_card(canvas, card, theme, appearance);
+                let card = Rect(main_x, y, main_w, LANGUAGE_HEIGHT);
+                draw_preference_group(canvas, card, theme);
                 let ix = card.0 + 18;
                 let iw = card.2 - 36;
                 let mut cy = card.1 + 18;
@@ -1818,7 +2087,7 @@ impl App for SettingsApp {
                 let lang_title = self.messages.get("settings-lang-interface");
                 draw_select(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     lang_r,
                     &SelectSpec {
                         id: WidgetId(210),
@@ -1841,7 +2110,7 @@ impl App for SettingsApp {
                 let lay_title = self.messages.get("settings-lang-layout");
                 draw_select(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     lay_r,
                     &SelectSpec {
                         id: WidgetId(211),
@@ -1862,10 +2131,10 @@ impl App for SettingsApp {
 
                 let save_lbl = self.messages.get("settings-lang-apply");
                 let bw = (canvas.measure_text(&save_lbl, Face::Interface, 14) + 44).max(200);
-                let save_r = Rect(ix, cy, bw.min(iw), 38);
+                let save_r = Rect(ix + iw - bw.min(iw), cy, bw.min(iw), 38);
                 draw_button(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     save_r,
                     &ButtonSpec {
                         id: WidgetId(212),
@@ -1885,26 +2154,37 @@ impl App for SettingsApp {
                 hits.lang_save_btn = Some(save_r);
             }
             Section::Display => {
-                let card = Rect(main_x, y, main_w, 250);
-                draw_settings_card(canvas, card, theme, appearance);
+                let card = Rect(main_x, y, main_w, DISPLAY_HEIGHT);
+                draw_preference_group(canvas, card, theme);
                 let ix = card.0 + 18;
                 let iw = card.2 - 36;
                 let mut cy = card.1 + 18;
 
-                let out_lbl = format!(
-                    "{}: {} ({} @ {} Hz)",
-                    self.messages.get("settings-display-output"),
-                    self.output.name,
-                    self.output.resolution,
-                    self.output.refresh_hz
-                );
-                canvas.label(
-                    Rect(ix, cy, iw, 22),
-                    &out_lbl,
+                let name = self.messages.get("settings-display-output");
+                let name = if self.output.name.is_empty() {
+                    &name
+                } else {
+                    &self.output.name
+                };
+                let mode = format!("{} · {} Hz", self.output.resolution, self.output.refresh_hz);
+                canvas.alpha_rounded(Rect(ix, cy, 38, 38), 10, theme.accent, 32);
+                canvas.icon(Rect(ix + 9, cy + 9, 20, 20), UiIcon::Display, theme.accent);
+                canvas.text(
+                    Rect(ix + 50, cy, iw - 50, 20),
+                    name,
+                    Face::InterfaceSemibold,
                     Metrics::FONT_BODY,
                     theme.text,
                 );
-                cy += 38;
+                canvas.label(
+                    Rect(ix + 50, cy + 20, iw - 50, 18),
+                    &mode,
+                    Metrics::FONT_CAPTION,
+                    theme.secondary,
+                );
+                cy += 51;
+                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
+                cy += 12;
 
                 canvas.label(
                     Rect(ix, cy, iw, 20),
@@ -1917,7 +2197,7 @@ impl App for SettingsApp {
                 let scale_opts = ["100%", "200%"];
                 draw_segmented_control(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     scale_r,
                     &SegmentedSpec {
                         id: WidgetId(220),
@@ -1952,7 +2232,7 @@ impl App for SettingsApp {
                     .unwrap_or(0);
                 draw_segmented_control(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     rot_r,
                     &SegmentedSpec {
                         id: WidgetId(221),
@@ -1971,7 +2251,7 @@ impl App for SettingsApp {
                 if !self.network.available {
                     draw_alert(
                         canvas,
-                        &mut a11y,
+                        a11y,
                         Rect(main_x, y, main_w, 44),
                         WidgetId(230),
                         AlertKind::Warning,
@@ -1979,10 +2259,8 @@ impl App for SettingsApp {
                         theme,
                     );
                 } else {
-                    let card_h =
-                        (160 + self.network.devices.len() as i32 * 44).min(height - y - 24);
-                    let card = Rect(main_x, y, main_w, card_h);
-                    draw_settings_card(canvas, card, theme, appearance);
+                    let card = Rect(main_x, y, main_w, NETWORK_STATUS_HEIGHT);
+                    draw_preference_group(canvas, card, theme);
                     let ix = card.0 + 18;
                     let iw = card.2 - 36;
                     let mut cy = card.1 + 16;
@@ -2012,7 +2290,7 @@ impl App for SettingsApp {
                     let ref_r = Rect(ix + iw - rw, cy - 2, rw, 32);
                     draw_button(
                         canvas,
-                        &mut a11y,
+                        a11y,
                         ref_r,
                         &ButtonSpec {
                             id: WidgetId(231),
@@ -2036,7 +2314,7 @@ impl App for SettingsApp {
                     let wifi_lbl = self.messages.get("settings-net-wifi");
                     draw_switch_row(
                         canvas,
-                        &mut a11y,
+                        a11y,
                         wifi_r,
                         &wifi_lbl,
                         None,
@@ -2055,18 +2333,20 @@ impl App for SettingsApp {
                         theme,
                     );
                     hits.wifi_switch = Some(wifi_r);
-                    cy += 44;
-                    draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
-                    cy += 10;
-
-                    canvas.text(
-                        Rect(ix, cy, iw, 20),
-                        &self.messages.get("settings-net-devices"),
-                        Face::Interface,
-                        12,
-                        theme.secondary,
+                    let devices = Rect(
+                        main_x,
+                        y + DEVICES_TOP,
+                        main_w,
+                        self.network_devices_height(),
                     );
-                    cy += 24;
+                    draw_preference_heading(
+                        canvas,
+                        Rect(main_x + 2, devices.1 - 31, main_w - 4, 24),
+                        &self.messages.get("settings-net-devices"),
+                        theme,
+                    );
+                    draw_preference_group(canvas, devices, theme);
+                    cy = devices.1 + 8;
 
                     if self.network.devices.is_empty() {
                         canvas.text(
@@ -2078,9 +2358,6 @@ impl App for SettingsApp {
                         );
                     } else {
                         for (i, dev) in self.network.devices.iter().enumerate() {
-                            if cy + 36 > card.1 + card.3 - 10 {
-                                break;
-                            }
                             let is_conn = dev.state.starts_with("connected");
                             let state = state_label(&dev.state);
                             let info = if dev.connection.is_empty() {
@@ -2105,7 +2382,7 @@ impl App for SettingsApp {
                             let br = Rect(ix + iw - bw, cy, bw, 32);
                             draw_button(
                                 canvas,
-                                &mut a11y,
+                                a11y,
                                 br,
                                 &ButtonSpec {
                                     id: WidgetId(240 + i as u64),
@@ -2123,7 +2400,7 @@ impl App for SettingsApp {
                                 appearance,
                             );
                             hits.net_device_btns.push((dev.device.clone(), is_conn, br));
-                            cy += 42;
+                            cy += DEVICE_ROW;
                         }
                     }
                 }
@@ -2132,7 +2409,7 @@ impl App for SettingsApp {
                 if !self.audio.available {
                     draw_alert(
                         canvas,
-                        &mut a11y,
+                        a11y,
                         Rect(main_x, y, main_w, 44),
                         WidgetId(250),
                         AlertKind::Warning,
@@ -2141,8 +2418,8 @@ impl App for SettingsApp {
                     );
                     y += 56;
                 }
-                let card = Rect(main_x, y, main_w, 218);
-                draw_settings_card(canvas, card, theme, appearance);
+                let card = Rect(main_x, y, main_w, SOUND_HEIGHT);
+                draw_preference_group(canvas, card, theme);
                 let ix = card.0 + 18;
                 let iw = card.2 - 36;
                 let mut cy = card.1 + 18;
@@ -2172,7 +2449,7 @@ impl App for SettingsApp {
                 let slider_r = Rect(ix, cy, iw.min(420), 40);
                 draw_slider(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     slider_r,
                     &SliderSpec {
                         id: WidgetId(251),
@@ -2201,7 +2478,7 @@ impl App for SettingsApp {
                 let mute_lbl = self.messages.get("settings-sound-mute");
                 draw_switch_row(
                     canvas,
-                    &mut a11y,
+                    a11y,
                     mute_r,
                     &mute_lbl,
                     None,
@@ -2222,21 +2499,6 @@ impl App for SettingsApp {
                 hits.mute_switch = Some(mute_r);
             }
         }
-
-        if self.menu.is_visible() {
-            hits.menu_rows = draw_menu(
-                canvas,
-                &mut a11y,
-                WidgetId(300),
-                &self.menu,
-                theme,
-                appearance,
-            )
-            .map(|(_, rows)| rows)
-            .unwrap_or_default();
-        }
-
-        *self.hits.borrow_mut() = hits;
     }
 }
 
@@ -2263,6 +2525,44 @@ fn dock_size_from_norm(value: f32) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigation_preserves_history_until_a_different_section_is_selected() {
+        let mut app = SettingsApp::new_base(Appearance::default(), "en", None);
+        app.select_section(Section::Language);
+        app.select_section(Section::Language);
+        assert_eq!(app.back, [Section::Appearance]);
+        app.go_history(true);
+        assert_eq!(app.section, Section::Appearance);
+        assert_eq!(app.forward, [Section::Language]);
+        app.go_history(false);
+        app.go_history(true);
+        app.select_section(Section::Dock);
+        assert!(app.forward.is_empty());
+        assert_eq!(app.back, [Section::Appearance]);
+    }
+
+    #[test]
+    fn short_settings_window_can_reveal_the_last_dock_control() {
+        let mut app = SettingsApp::new_base(Appearance::default(), "uk", None);
+        app.section = Section::Dock;
+        app.size = (640, 460);
+        let draw = |app: &SettingsApp| {
+            render_offscreen(640, 460, 1, |canvas| app.draw(canvas)).unwrap();
+        };
+        draw(&app);
+        {
+            let hits = app.hits.borrow();
+            let last = hits.dock_indicators_switch.unwrap();
+            assert!(!hits.content_viewport.contains(last.0, last.1));
+            assert!(hits.scroll.max_offset() > 0);
+        }
+        app.scroll_content(2000);
+        draw(&app);
+        let hits = app.hits.borrow();
+        let last = hits.dock_indicators_switch.unwrap();
+        assert_eq!(last.intersection(hits.content_viewport), last);
+    }
 
     #[test]
     fn renders_all_settings_sections_across_locales_and_themes() {

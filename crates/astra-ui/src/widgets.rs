@@ -1,6 +1,6 @@
 use crate::{
     AnimatedValue, AppBadgeKind, AppIconImage, Appearance, Canvas, Color, Face, GlassStyle,
-    KeyEvent, Keysym, Metrics, Modifiers, Rect, ShadowLevel, Theme, UiIcon,
+    KeyEvent, Keysym, Metrics, Modifiers, Rect, ShadowLevel, Theme, ThemeMode, UiIcon,
     canvas::dock_glass::{
         BUBBLE_CORNER_CLEARANCE, DOCK_MENU_TIP_HEIGHT, DOCK_MENU_TIP_WIDTH, DockCalloutTip,
         DockGlassSurface, bubble_arrow_metrics, bubble_minimum_edge_length,
@@ -295,12 +295,19 @@ pub fn draw_button(
         mix_color(mix_color(base, hovered_col, hover), pressed_col, press)
     };
     let (tint, base_alpha, blur_px, ink) = match spec.variant {
-        ButtonVariant::Primary => (
-            mix_accent(theme.accent),
-            if effective_disabled { 115 } else { 220 },
-            3,
-            theme.on_accent,
-        ),
+        ButtonVariant::Primary => {
+            let accent = if theme.is_dark() {
+                theme.accent
+            } else {
+                theme.accent.mix(Color(0, 0, 0), 76)
+            };
+            (
+                mix_accent(accent),
+                if effective_disabled { 115 } else { 255 },
+                3,
+                theme.on_accent,
+            )
+        }
         ButtonVariant::Danger => (
             mix_accent(theme.danger),
             if effective_disabled { 115 } else { 220 },
@@ -1113,7 +1120,7 @@ pub fn draw_search_field(
     }
 
     let (tint, alpha) = if theme.is_dark() {
-        (Color(52, 52, 58), 160)
+        (theme.panel.mix(theme.highlight, 74), 160)
     } else {
         (Color(255, 255, 255), 185)
     };
@@ -2335,11 +2342,11 @@ pub fn draw_switch(
     }
 
     let off = if theme.is_dark() {
-        Color(120, 120, 132)
+        theme.border.mix(theme.secondary, 110)
     } else {
         Color(110, 110, 122)
     };
-    let track_color = mix_color(off, theme.success, t);
+    let track_color = mix_color(off, theme.accent, t);
     let track_alpha = lerp(92.0, 255.0, t).round() as u8;
     canvas.rounded_aa(track, 13, track_color, track_alpha);
 
@@ -3194,6 +3201,7 @@ pub struct SidebarGroup<'a> {
 pub enum SidebarStyle {
     Floating,
     Integrated { window_focused: bool },
+    Preferences { window_focused: bool },
 }
 
 pub struct SidebarSpec<'a> {
@@ -3220,9 +3228,12 @@ pub fn draw_sidebar(
     appearance: Appearance,
 ) -> SidebarLayout {
     let dark = theme.is_dark();
+    let preferences = matches!(spec.style, SidebarStyle::Preferences { .. });
     let accent_selection = matches!(
         spec.style,
         SidebarStyle::Integrated {
+            window_focused: true
+        } | SidebarStyle::Preferences {
             window_focused: true
         }
     );
@@ -3291,7 +3302,21 @@ pub fn draw_sidebar(
                 } else {
                     theme.text
                 };
-                canvas.alpha_rounded(row, radius, color, if dark { 40 } else { 26 });
+                canvas.alpha_rounded(
+                    row,
+                    radius,
+                    color,
+                    if preferences {
+                        42
+                    } else if dark {
+                        40
+                    } else {
+                        26
+                    },
+                );
+                if preferences && accent_selection {
+                    canvas.rounded(Rect(row.0 + 4, row.1 + 8, 2, row.3 - 16), 1, theme.accent);
+                }
             } else if is_hovered {
                 let hov = if dark {
                     Color(235, 235, 245)
@@ -3306,7 +3331,7 @@ pub fn draw_sidebar(
 
             let icon_color = if item.disabled {
                 theme.secondary.mix(theme.panel, 45)
-            } else if item.active && accent_selection {
+            } else if item.active && accent_selection && !preferences {
                 theme.accent
             } else {
                 item.icon_color.unwrap_or(theme.accent)
@@ -3316,23 +3341,35 @@ pub fn draw_sidebar(
             } else {
                 row.0 + 8
             };
-            canvas.icon(Rect(icon_x, row.1 + 6, 18, 18), item.icon, icon_color);
+            if preferences {
+                let tile_x = if spec.collapsed { row.0 + (row.2 - 22) / 2 } else { icon_x + 5 };
+                let tile = Rect(tile_x, row.1 + 4, 22, 22);
+                canvas.alpha_rounded(tile, 6, icon_color, if dark { 56 } else { 36 });
+                canvas.icon(Rect(tile.0 + 3, tile.1 + 3, 16, 16), item.icon, icon_color);
+            } else {
+                canvas.icon(Rect(icon_x, row.1 + 6, 18, 18), item.icon, icon_color);
+            }
 
             if !spec.collapsed {
                 let badge_w = item
                     .badge
                     .map(|b| canvas.measure_text(b, Face::Interface, 12) + 8)
                     .unwrap_or(0);
-                let label_w = (row.2 - 36 - badge_w).max(20);
+                let label_x = if preferences { 44 } else { 32 };
+                let label_w = (row.2 - label_x - 4 - badge_w).max(20);
                 let text_color = if item.disabled {
                     theme.secondary.mix(theme.panel, 45)
                 } else {
                     theme.text
                 };
                 canvas.text(
-                    Rect(row.0 + 32, row.1, label_w, row.3),
+                    Rect(row.0 + label_x, row.1, label_w, row.3),
                     item.label,
-                    Face::Interface,
+                    if preferences && item.active {
+                        Face::InterfaceSemibold
+                    } else {
+                        Face::Interface
+                    },
                     13,
                     text_color,
                 );
@@ -3746,7 +3783,7 @@ pub fn draw_toolbar_group(
         GlassStyle {
             radius,
             tint: if dark {
-                Color(72, 72, 78)
+                theme.border
             } else {
                 Color(252, 252, 254)
             },
@@ -4727,7 +4764,154 @@ pub fn draw_ssd_titlebar(
     controls
 }
 
-/// Grouped frosted-glass settings card container.
+/// An opaque group on the settings page.
+pub fn draw_preference_group(canvas: &mut Canvas<'_>, rect: Rect, theme: Theme) {
+    let fill = if theme.is_dark() {
+        theme.panel
+    } else {
+        theme.panel.mix(theme.sidebar, 52)
+    };
+    canvas.rounded_aa(rect, Metrics::RADIUS_CARD, fill, 255);
+    canvas.stroke_rounded(rect, Metrics::RADIUS_CARD, 1, fill.mix(theme.border, 78));
+}
+
+pub fn draw_preference_heading(canvas: &mut Canvas<'_>, rect: Rect, label: &str, theme: Theme) {
+    canvas.text(
+        rect,
+        label,
+        Face::InterfaceSemibold,
+        Metrics::FONT_BODY,
+        theme.text,
+    );
+}
+
+pub struct ThemeChoiceSpec<'a> {
+    pub id: WidgetId,
+    pub label: &'a str,
+    pub mode: ThemeMode,
+    pub selected: bool,
+    pub state: ControlState,
+}
+
+/// A selectable preview of the AstraOS theme using the same colors as app windows.
+pub fn draw_theme_choice(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    rect: Rect,
+    spec: &ThemeChoiceSpec<'_>,
+    theme: Theme,
+) {
+    let radius = Metrics::RADIUS_CARD;
+    let surface = if spec.selected {
+        theme.panel.mix(theme.accent, 25)
+    } else if spec.state.hovered {
+        theme.panel.mix(theme.highlight, 84).mix(theme.border, 38)
+    } else {
+        theme.panel
+    };
+    canvas.rounded_aa(rect, radius, surface, 255);
+    canvas.stroke_rounded(
+        rect,
+        radius,
+        if spec.selected { 2 } else { 1 },
+        if spec.selected {
+            theme.accent
+        } else {
+            theme.border
+        },
+    );
+    if spec.state.focused {
+        draw_focus_ring(canvas, rect, radius, theme);
+    }
+
+    let preview = Rect(rect.0 + 10, rect.1 + 10, rect.2 - 20, rect.3 - 43);
+    let example = Theme::for_settings(spec.mode);
+    canvas.gradient(
+        preview,
+        8,
+        example.sidebar.mix(example.accent, 46),
+        example.panel.mix(example.accent, 92),
+    );
+    let miniature_w = (preview.2 - 26).clamp(32, 134);
+    let miniature = Rect(
+        preview.0 + (preview.2 - miniature_w) / 2,
+        preview.1 + 12,
+        miniature_w,
+        preview.3 - 24,
+    );
+    canvas.rounded_aa(miniature, 6, example.background, 255);
+    canvas.stroke_rounded(miniature, 6, 1, example.border);
+    let rail = Rect(
+        miniature.0 + 3,
+        miniature.1 + 3,
+        miniature.2 / 3 - 3,
+        miniature.3 - 6,
+    );
+    canvas.rounded_aa(rail, 4, example.sidebar, 255);
+    canvas.rounded_aa(
+        Rect(rail.0 + 4, rail.1 + 9, rail.2 - 8, 6),
+        2,
+        example.accent,
+        180,
+    );
+    canvas.rounded_aa(
+        Rect(rail.0 + 4, rail.1 + 21, rail.2 - 11, 3),
+        1,
+        example.secondary,
+        110,
+    );
+    let content_x = rail.0 + rail.2 + 7;
+    let content_w = miniature.0 + miniature.2 - content_x - 7;
+    canvas.rounded_aa(
+        Rect(content_x, miniature.1 + 9, content_w * 3 / 4, 4),
+        2,
+        example.secondary,
+        160,
+    );
+    canvas.rounded_aa(
+        Rect(content_x, miniature.1 + 18, content_w, miniature.3 - 25),
+        4,
+        example.panel,
+        255,
+    );
+    canvas.rounded_aa(
+        Rect(content_x + 5, miniature.1 + 24, content_w - 10, 3),
+        1,
+        example.secondary,
+        90,
+    );
+
+    canvas.text(
+        Rect(rect.0 + 12, rect.1 + rect.3 - 32, rect.2 - 44, 26),
+        spec.label,
+        if spec.selected {
+            Face::InterfaceSemibold
+        } else {
+            Face::Interface
+        },
+        Metrics::FONT_SECONDARY,
+        theme.text,
+    );
+    if spec.selected {
+        canvas.icon(
+            Rect(rect.0 + rect.2 - 26, rect.1 + rect.3 - 27, 15, 15),
+            UiIcon::Check,
+            theme.accent,
+        );
+    }
+    a11y.push(A11yNode {
+        id: spec.id,
+        role: Role::Radio,
+        name: spec.label.to_owned(),
+        bounds: rect,
+        focused: spec.state.focused,
+        disabled: false,
+        checked: Some(spec.selected),
+        invalid: false,
+    });
+}
+
+/// Grouped frosted-glass settings card container for overlays.
 pub fn draw_settings_card(
     canvas: &mut Canvas<'_>,
     rect: Rect,
@@ -4796,12 +4980,22 @@ pub fn draw_switch_row(
             Metrics::FONT_BODY,
             ink,
         );
-        canvas.label(
-            Rect(rect.0, rect.1 + 24, text_w, 18),
-            sub,
-            Metrics::FONT_CAPTION,
-            theme.secondary,
-        );
+        if rect.3 >= 58 {
+            canvas.wrapped_text(
+                Rect(rect.0, rect.1 + 25, text_w, rect.3 - 25),
+                sub,
+                Metrics::FONT_CAPTION,
+                15,
+                theme.secondary,
+            );
+        } else {
+            canvas.label(
+                Rect(rect.0, rect.1 + 24, text_w, 18),
+                sub,
+                Metrics::FONT_CAPTION,
+                theme.secondary,
+            );
+        }
     } else {
         canvas.label(
             Rect(rect.0, rect.1, text_w, rect.3),
@@ -6917,7 +7111,10 @@ mod tests {
                 );
                 let pressed = body.mix(pressed_tint, pressed_alpha);
                 assert!(theme.text.contrast_ratio(pressed) >= 4.5);
-                assert!(theme.secondary.contrast_ratio(pressed) >= 4.5);
+                assert!(
+                    theme.secondary.contrast_ratio(pressed) >= 4.5,
+                    "{mode:?} text on {wallpaper:?}: pressed background {pressed:?}"
+                );
                 assert!(theme.accent.contrast_ratio(pressed) >= 3.0);
                 assert!(theme.on_accent.contrast_ratio(theme.accent) >= 3.0);
             }

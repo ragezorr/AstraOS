@@ -187,7 +187,8 @@ pub const DOCK_RIM_STRENGTH: (f32, f32) = (0.86, 0.24);
 /// Tint shared by the CPU and compositor paths for text-bearing overlay menus.
 pub fn menu_glass_tint(dark: bool) -> (Color, u8) {
     let tint = if dark {
-        Theme::dark().panel
+        // The glass also receives light from the wallpaper, especially on pressed rows.
+        Color(28, 28, 28)
     } else {
         Color(255, 255, 255)
     };

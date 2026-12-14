@@ -16,7 +16,6 @@ use smithay::{
             damage::OutputDamageTracker,
             element::{
                 Kind,
-                memory::MemoryRenderBufferRenderElement,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
             },
             gles::GlesRenderer,
@@ -32,7 +31,7 @@ use smithay::{
         input::{DeviceCapability, Libinput},
         rustix::fs::OFlags,
     },
-    utils::{DeviceFd, Point, Transform},
+    utils::{DeviceFd, Transform},
 };
 
 use crate::{
@@ -43,7 +42,8 @@ use crate::{
     panel_contrast::PanelContrast,
     rounded_window::build_scene_elements,
     screenshot::{ScreenshotRenderer, fulfill_pending_screenshot},
-    state::{BACKGROUND, build_wallpaper_buffer},
+    state::BACKGROUND,
+    wallpaper::WallpaperBuffer,
 };
 
 #[derive(Clone, Copy)]
@@ -221,7 +221,7 @@ where
     let mut panel_contrast = PanelContrast::default();
     let mut rounded_windows = R::RoundedCache::default();
     let mut cursor_cache = CursorCache::default();
-    let wallpaper = build_wallpaper_buffer(mode.size.to_logical(1));
+    let wallpaper = WallpaperBuffer::builtin(mode.size.to_logical(1));
     let mut active = true;
     let mut pending = false;
     let mut announced = false;
@@ -334,15 +334,9 @@ where
                 ));
                 data.state
                     .insert_ssd_titlebars(&mut renderer, &output, &mut elements);
-                if let Ok(bg) = MemoryRenderBufferRenderElement::from_buffer(
-                    &mut renderer,
-                    Point::from((0.0, 0.0)),
-                    &wallpaper,
-                    None,
-                    None,
-                    None,
-                    Kind::Unspecified,
-                ) {
+                if let Some(geometry) = data.state.space.output_geometry(&output)
+                    && let Ok(bg) = data.wallpaper.render(&mut renderer, &wallpaper, geometry.size)
+                {
                     elements.push(OutputElement::Memory(bg));
                 }
                 panel_contrast.update(&mut data.state, &mut renderer, &output, &elements);

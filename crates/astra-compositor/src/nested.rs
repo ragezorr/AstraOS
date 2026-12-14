@@ -7,7 +7,6 @@ use smithay::{
             damage::OutputDamageTracker,
             element::{
                 Kind,
-                memory::MemoryRenderBufferRenderElement,
                 surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
             },
             gles::GlesRenderer,
@@ -17,7 +16,7 @@ use smithay::{
     desktop::layer_map_for_output,
     output::Mode,
     reexports::{calloop::EventLoop, winit::window::WindowAttributes},
-    utils::{Rectangle, Transform},
+    utils::Transform,
 };
 
 use crate::{
@@ -27,7 +26,8 @@ use crate::{
     panel_contrast::PanelContrast,
     rounded_window::{RoundedWindowCache, build_scene_elements},
     screenshot::fulfill_pending_screenshot,
-    state::{BACKGROUND, build_wallpaper_buffer},
+    state::BACKGROUND,
+    wallpaper::WallpaperBuffer,
 };
 
 pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> AppResult {
@@ -56,7 +56,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
     let mut rounded_windows = RoundedWindowCache::default();
     let mut cursor_cache = CursorCache::default();
     let wallpaper_size = (640, 360).into();
-    let wallpaper = build_wallpaper_buffer(wallpaper_size);
+    let wallpaper = WallpaperBuffer::builtin(wallpaper_size);
     let resized_output = output.clone();
     event_loop
         .handle()
@@ -183,15 +183,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                     data.state
                         .insert_ssd_titlebars(renderer, &output, &mut elements);
                     if let Some(geometry) = data.state.space.output_geometry(&output)
-                        && let Ok(background) = MemoryRenderBufferRenderElement::from_buffer(
-                            renderer,
-                            (0.0, 0.0),
-                            &wallpaper,
-                            None,
-                            Some(Rectangle::from_size(wallpaper_size).to_f64()),
-                            Some(geometry.size),
-                            Kind::Unspecified,
-                        )
+                        && let Ok(background) = data.wallpaper.render(renderer, &wallpaper, geometry.size)
                     {
                         elements.push(OutputElement::Memory(background));
                     }

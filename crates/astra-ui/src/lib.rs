@@ -7,6 +7,7 @@ mod icon_loader;
 mod launcher;
 mod screenshot;
 mod session_screen;
+pub mod wallpaper;
 mod wayland;
 pub mod widgets;
 
@@ -60,9 +61,9 @@ pub use widgets::{
     PopoverSpec, ProgressSpec, Role, SSD_TITLEBAR_HEIGHT, ScrollState, SearchFieldSpec,
     SegmentedSpec, SelectSpec, SheetSpec, SidebarGroup, SidebarItem, SidebarLayout, SidebarSpec,
     SidebarStyle, SliderSpec, SsdTitlebarSpec, StepItem, StepState, TabBarLayout, TabBarSpec,
-    TabItem, TextFieldSpec, TextInputState, TextKeyResult, ToggleSpec, ToolbarItemSpec, WidgetId,
-    WindowControlsLayout, WindowControlsSpec, draw_alert, draw_button, draw_cc_card,
-    draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface, draw_cc_surface_glass,
+    TabItem, TextFieldSpec, TextInputState, TextKeyResult, ThemeChoiceSpec, ToggleSpec,
+    ToolbarItemSpec, WidgetId, WindowControlsLayout, WindowControlsSpec, draw_alert, draw_button,
+    draw_cc_card, draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface, draw_cc_surface_glass,
     draw_center_tile, draw_checkbox, draw_compact_steps, draw_dialog, draw_dock_menu,
     draw_dock_menu_with_glass, draw_lock_clock, draw_menu, draw_modal, draw_named_icon_button,
     draw_notification_card, draw_notification_group_header, draw_notification_header,
@@ -70,14 +71,14 @@ pub use widgets::{
     draw_notification_surface_glass, draw_notification_widgets, draw_panel_item, draw_panel_menu,
     draw_panel_menu_with_glass, draw_path_bar, draw_pill_slider, draw_popover,
     draw_popover_divider, draw_popover_glass, draw_popover_header, draw_popover_row,
-    draw_popover_section, draw_popover_switch, draw_progress, draw_radio, draw_scroll_edge,
-    draw_scrollbar, draw_search_field, draw_segmented_control, draw_select, draw_settings_card,
-    draw_settings_divider, draw_sheet, draw_sidebar, draw_slider, draw_ssd_titlebar,
-    draw_step_sidebar, draw_switch, draw_switch_row, draw_tab_bar, draw_text_field,
-    draw_toolbar_group, draw_toolbar_title, draw_tooltip, draw_window_controls, menu_bounds,
-    notification_action_bounds, notification_clear_bounds, notification_dismiss_bounds,
-    notification_widget_rects, panel_item_width, panel_item_width_ex, panel_item_width_full,
-    pill_slider_track,
+    draw_popover_section, draw_popover_switch, draw_preference_group, draw_preference_heading,
+    draw_progress, draw_radio, draw_scroll_edge, draw_scrollbar, draw_search_field,
+    draw_segmented_control, draw_select, draw_settings_card, draw_settings_divider, draw_sheet,
+    draw_sidebar, draw_slider, draw_ssd_titlebar, draw_step_sidebar, draw_switch, draw_switch_row,
+    draw_tab_bar, draw_text_field, draw_theme_choice, draw_toolbar_group, draw_toolbar_title,
+    draw_tooltip, draw_window_controls, menu_bounds, notification_action_bounds,
+    notification_clear_bounds, notification_dismiss_bounds, notification_widget_rects,
+    panel_item_width, panel_item_width_ex, panel_item_width_full, pill_slider_track,
     pill_slider_value_from_x, slider_key_step, slider_value_from_x, ssd_controls_layout,
 };
 

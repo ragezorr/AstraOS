@@ -14,9 +14,8 @@ use std::{
 
 use smithay::{
     backend::{
-        allocator::{Format, Fourcc},
+        allocator::Format,
         drm::{DrmNode, NodeType},
-        renderer::element::memory::MemoryRenderBuffer,
     },
     desktop::{
         PopupManager, Space, Window, WindowSurfaceType, layer_map_for_output,
@@ -1388,50 +1387,6 @@ fn read_xkb_layout_from_system_toml(path: &Path) -> Option<String> {
         }
     }
     None
-}
-
-/// Deep sculpted AstraOS glass-blade wallpaper cached per output size.
-/// Keeps RGB channels <= 96 so light windows (#FFFFFF) always exceed QMP threshold delta > 40.
-pub fn build_wallpaper_buffer(size: Size<i32, Logical>) -> MemoryRenderBuffer {
-    let w = size.w.max(1);
-    let h = size.h.max(1);
-    let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
-    let inv_w = 1.0 / w as f32;
-    let inv_h = 1.0 / h as f32;
-
-    for y in 0..h {
-        let ny = (y as f32 + 0.5) * inv_h;
-        for x in 0..w {
-            let nx = (x as f32 + 0.5) * inv_w;
-
-            let wave_a = ((nx * 3.1 + ny * 1.4).sin() * 0.5 + 0.5).powf(2.2);
-            let wave_b = ((nx * 1.9 - ny * 2.5 + 0.7).cos() * 0.5 + 0.5).powf(2.6);
-            let ridge = (1.0 - (ny - (0.58 - nx * 0.24 + (nx * 4.5).sin() * 0.08)).abs() * 3.4)
-                .clamp(0.0, 1.0)
-                .powf(1.8);
-            let vignette = (1.0 - ((nx - 0.5).hypot(ny - 0.5) * 0.78)).clamp(0.28, 1.0);
-
-            let r = (10.0 + wave_a * 16.0 + wave_b * 12.0 + ridge * 24.0) * vignette;
-            let g = (18.0 + wave_a * 30.0 + wave_b * 26.0 + ridge * 52.0) * vignette;
-            let b = (30.0 + wave_a * 42.0 + wave_b * 34.0 + ridge * 62.0) * vignette;
-
-            let idx = ((y * w + x) as usize) * 4;
-            // Little-endian Argb8888: [B, G, R, A]
-            pixels[idx] = b.clamp(0.0, 96.0) as u8;
-            pixels[idx + 1] = g.clamp(0.0, 92.0) as u8;
-            pixels[idx + 2] = r.clamp(0.0, 68.0) as u8;
-            pixels[idx + 3] = 255;
-        }
-    }
-
-    MemoryRenderBuffer::from_slice(
-        &pixels,
-        Fourcc::Argb8888,
-        (w, h),
-        1,
-        Transform::Normal,
-        None,
-    )
 }
 
 #[derive(Default)]

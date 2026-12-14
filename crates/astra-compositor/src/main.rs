@@ -11,6 +11,7 @@ mod panel_contrast;
 mod rounded_window;
 mod screenshot;
 mod state;
+mod wallpaper;
 
 use std::{
     error::Error,
@@ -49,6 +50,7 @@ impl PanelRestart {
 }
 
 struct CalloopData {
+    wallpaper: wallpaper::DesktopWallpaper,
     state: Astra,
     children: Vec<Child>,
     autostart_cmds: Vec<String>,
@@ -624,6 +626,7 @@ fn main() -> AppResult {
         None
     };
     let mut data = CalloopData {
+        wallpaper: wallpaper::DesktopWallpaper::default(),
         state: Astra::new(
             &mut event_loop,
             Display::new()?,
@@ -653,6 +656,7 @@ fn main() -> AppResult {
         reaping_children: Vec::new(),
         exit_with_client: opts.exit_with_client,
     };
+    wallpaper::DesktopWallpaper::start(event_loop.handle(), &mut data);
     if opts.use_drm {
         drm::run(&mut event_loop, &mut data)
     } else {
