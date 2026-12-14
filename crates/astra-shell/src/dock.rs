@@ -12,10 +12,10 @@ use std::{
 use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, Action, Anchor, App, AppBadgeKind, AppIconImage, Appearance, Canvas, ControlState,
-    DockConfig, DockIndicator, DockItem, DockLayout, DockMotion, DockPosition, DockStyle, Event,
-    FocusManager, KeyboardInteractivity, Keysym, Layer, LayerOptions, LayerPlacement, Pointer,
-    Rect, SpringValue, UiIcon, WidgetId, channel, draw_dock_with_motion, render_offscreen,
-    run_layer,
+    DOCK_BOUNCE_TOTAL_MS, DockConfig, DockIndicator, DockItem, DockLayout, DockMagnifier,
+    DockMotion, DockPosition, DockStyle, Event, FocusManager, KeyboardInteractivity, Keysym, Layer,
+    LayerOptions, LayerPlacement, Pointer, Rect, SpringValue, ThemeMode, UiIcon, WidgetId, channel,
+    dock_bounce_lift, draw_dock_with_motion, render_offscreen, run_layer,
 };
 
 use crate::sys::{
@@ -60,7 +60,7 @@ const PINNED_SLOTS: [Slot; 4] = [
 ];
 
 type PinnedIndicators = [DockIndicator; PINNED_SLOTS.len()];
-type GlassKey = (u8, i32, DockStyle, DockPosition);
+type GlassKey = (u8, i32, DockStyle, DockPosition, bool);
 
 fn builtin_slot(key: &str) -> Option<usize> {
     PINNED_SLOTS.iter().position(|slot| slot.app == Some(key))
@@ -203,13 +203,18 @@ fn sync_glass(appearance: Appearance, config: DockConfig, visible: bool, radius:
         let radius = if radius > 0 {
             radius
         } else {
-            config.metrics().radius
+            config.metrics().radius_for_style(config.style)
+        };
+        let tone = match appearance.mode {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
         };
         send_ctl(&format!(
-            "dock-glass {} {} {}",
+            "dock-glass {} {} {} {}",
             appearance.glass_intensity.min(100),
             radius,
-            edge
+            edge,
+            tone
         ));
     }
 }
@@ -254,12 +259,15 @@ struct DockApp {
     dynamic_icons: HashMap<String, Option<Arc<AppIconImage>>>,
     trash_full: bool,
     pointer: Option<usize>,
-    pointer_axis: Option<f32>,
-    mag_strength: SpringValue,
+    magnifier: DockMagnifier,
+    reveal_anim: SpringValue,
+    bounce_slot: Option<usize>,
+    bounce_elapsed: f32,
     pressed: Option<usize>,
     keyboard: bool,
     revealed: bool,
     hide_timer: f32,
+    compositor_glass: bool,
     surface_size: Cell<(i32, i32)>,
     focus: FocusManager,
     layout: RefCell<DockLayout>,
@@ -268,12 +276,16 @@ struct DockApp {
 }
 
 impl DockApp {
-    fn new(appearance: Appearance, config: DockConfig, locale: &str) -> Self {
+    fn new(appearance: Appearance, config: DockConfig, locale: &str, live: bool) -> Self {
         let messages = Messages::new(locale);
         let size = config.surface_size(
             PINNED_SLOTS.len() + usize::from(config.show_trash),
             usize::from(config.show_trash),
         );
+        let mut magnifier = DockMagnifier::default();
+        magnifier.set_enabled(config.magnification > 0);
+        let compositor_glass =
+            live && query_ctl("get-overlay-glass").is_some_and(|s| s.trim() == "true");
         let mut app = Self {
             appearance,
             config,
@@ -285,12 +297,15 @@ impl DockApp {
             dynamic_icons: HashMap::new(),
             trash_full: false,
             pointer: None,
-            pointer_axis: None,
-            mag_strength: SpringValue::snappy(0.0),
+            magnifier,
+            reveal_anim: SpringValue::gentle(if config.auto_hide { 0.0 } else { 1.0 }),
+            bounce_slot: None,
+            bounce_elapsed: 0.0,
             pressed: None,
             keyboard: false,
             revealed: !config.auto_hide,
             hide_timer: 0.0,
+            compositor_glass,
             surface_size: Cell::new((size.0 as i32, size.1 as i32)),
             focus: FocusManager::default(),
             layout: RefCell::new(DockLayout::default()),
@@ -383,24 +398,45 @@ impl DockApp {
     }
 
     fn is_visible(&self) -> bool {
-        !self.config.auto_hide || self.revealed || self.keyboard
+        !self.config.auto_hide || self.revealed || self.keyboard || self.reveal_anim.value() > 0.02
+    }
+
+    fn bounce_offset_px(&self) -> f32 {
+        if self.bounce_slot.is_none() || self.appearance.reduced_motion {
+            return 0.0;
+        }
+        let lift = dock_bounce_lift(f64::from(self.bounce_elapsed) * 1000.0).unwrap_or(0.0);
+        (lift * f64::from(self.config.metrics().bounce_height())) as f32
+    }
+
+    fn indicator_for_slot(&self, index: usize) -> Option<DockIndicator> {
+        if index < PINNED_SLOTS.len() {
+            PINNED_SLOTS[index].app.map(|_| self.watch.pinned[index])
+        } else {
+            self.app_slots()
+                .nth(index - PINNED_SLOTS.len())
+                .map(|app| app.indicator)
+        }
     }
 
     fn push_glass(&self, radius: i32) {
-        let visible = self.is_visible() && !self.appearance.reduced_transparency;
+        let slide_settled = !self.config.auto_hide || self.reveal_anim.value() >= 0.96;
+        let visible = self.is_visible() && slide_settled && !self.appearance.reduced_transparency;
+        let dark = matches!(self.appearance.mode, ThemeMode::Dark);
         let key = if visible {
             Some((
                 self.appearance.glass_intensity.min(100),
                 radius,
                 self.config.style,
                 self.config.position,
+                dark,
             ))
         } else {
             None
         };
         if self.last_glass.get() != key {
             self.last_glass.set(key);
-            sync_glass(self.appearance, self.config, self.is_visible(), radius);
+            sync_glass(self.appearance, self.config, visible, radius);
         }
     }
 
@@ -412,9 +448,15 @@ impl DockApp {
             .position(|item| item.contains(x, y))
     }
 
-    fn activate(&self, index: usize) {
+    fn activate(&mut self, index: usize) -> bool {
         if self.keyboard {
             send_ctl("unfocus-dock");
+        }
+        let should_bounce = !self.appearance.reduced_motion
+            && self.indicator_for_slot(index) == Some(DockIndicator::None);
+        if should_bounce {
+            self.bounce_slot = Some(index);
+            self.bounce_elapsed = 0.0;
         }
         if index < PINNED_SLOTS.len() {
             match PINNED_SLOTS[index].app {
@@ -425,16 +467,17 @@ impl DockApp {
                     send_ctl("launcher");
                 }
             }
-            return;
+            return should_bounce;
         }
         let dyn_idx = index - PINNED_SLOTS.len();
         if let Some(app) = self.app_slots().nth(dyn_idx) {
             activate_app(app.key, app.desktop_id, &self.locale);
-            return;
+            return should_bounce;
         }
         if self.config.show_trash && index == self.slot_count().saturating_sub(1) {
             spawn_app("astra-files", &["--trash"]);
         }
+        false
     }
 
     fn open_context(&mut self, index: usize) -> Action {
@@ -467,11 +510,26 @@ impl DockApp {
         let Some(slot) = layout.items.get(index) else {
             return Action::Ignore;
         };
+        let icon = layout.icon_rects.get(index).copied().unwrap_or(*slot);
         let dock = layout.bounds;
         let (side, anchor) = match self.config.position {
-            DockPosition::Bottom => ("above", Rect(x + slot.0, y + dock.1, slot.2, dock.3)),
-            DockPosition::Left => ("right", Rect(x + dock.0, y + slot.1, dock.2, slot.3)),
-            DockPosition::Right => ("left", Rect(x + dock.0, y + slot.1, dock.2, slot.3)),
+            DockPosition::Bottom => (
+                "above",
+                Rect(x + icon.0, y + dock.1.min(icon.1), icon.2, dock.3),
+            ),
+            DockPosition::Left => (
+                "right",
+                Rect(
+                    x + dock.0,
+                    y + icon.1,
+                    (dock.0 + dock.2).max(icon.0 + icon.2) - dock.0,
+                    icon.3,
+                ),
+            ),
+            DockPosition::Right => (
+                "left",
+                Rect(x + dock.0.min(icon.0), y + icon.1, dock.2, icon.3),
+            ),
         };
         if self.keyboard {
             send_ctl("unfocus-dock");
@@ -494,8 +552,7 @@ impl DockApp {
             ],
         );
         self.pointer = None;
-        self.pointer_axis = None;
-        self.mag_strength.snap(0.0);
+        self.magnifier.reset();
         self.pressed = None;
         Action::Redraw
     }
@@ -532,26 +589,24 @@ impl App for DockApp {
                 self.config = next;
                 if slots_changed {
                     self.pointer = None;
-                    self.pointer_axis = None;
-                    self.mag_strength.snap(0.0);
+                    self.magnifier.reset();
                     self.pressed = None;
                     self.rebuild_focus();
                 }
-                if next.magnification == 0 {
-                    self.mag_strength.snap(0.0);
-                }
+                self.magnifier.set_enabled(next.magnification > 0);
                 if !next.auto_hide {
                     self.revealed = true;
+                    self.reveal_anim.snap(1.0);
                     self.hide_timer = 0.0;
                 } else if auto_hide_changed {
                     self.revealed = false;
+                    self.reveal_anim.snap(0.0);
                     self.hide_timer = 0.0;
                     self.pointer = None;
-                    self.pointer_axis = None;
-                    self.mag_strength.snap(0.0);
+                    self.magnifier.reset();
                     self.pressed = None;
                 }
-                self.push_glass(next.metrics().radius);
+                self.push_glass(next.metrics().radius_for_style(next.style));
             }
             Event::Message(DockMessage::State(next)) if self.watch != next => {
                 let apps_changed = !self
@@ -566,6 +621,12 @@ impl App for DockApp {
                         .or_insert_with(|| load_app_icon_by_id(&app.key));
                 }
                 self.watch = next;
+                if let Some(slot) = self.bounce_slot
+                    && self.indicator_for_slot(slot) != Some(DockIndicator::None)
+                {
+                    self.bounce_slot = None;
+                    self.bounce_elapsed = 0.0;
+                }
                 if apps_changed {
                     self.pointer = None;
                     self.pressed = None;
@@ -579,9 +640,14 @@ impl App for DockApp {
                 self.keyboard = keyboard;
                 if keyboard {
                     self.revealed = true;
+                    self.reveal_anim
+                        .set_target(1.0, self.appearance.reduced_motion);
                     self.hide_timer = 0.0;
                     self.focus.focus(WidgetId(0));
                     self.push_glass(self.layout.borrow().radius);
+                    if self.reveal_anim.is_active() {
+                        return Action::Animate;
+                    }
                 } else if self.config.auto_hide && self.pointer.is_none() {
                     self.hide_timer = HIDE_GRACE_SECS;
                     return Action::Animate;
@@ -611,8 +677,10 @@ impl App for DockApp {
                     self.focus.tab_next();
                 }
                 Keysym::Return | Keysym::KP_Enter | Keysym::space => {
-                    if let Some(id) = self.focus.current() {
-                        self.activate(id.0 as usize);
+                    if let Some(id) = self.focus.current()
+                        && self.activate(id.0 as usize)
+                    {
+                        return Action::Animate;
                     }
                 }
                 _ => return Action::Ignore,
@@ -622,28 +690,35 @@ impl App for DockApp {
                     self.hide_timer = 0.0;
                     if !self.revealed {
                         self.revealed = true;
+                        self.reveal_anim
+                            .set_target(1.0, self.appearance.reduced_motion);
                         self.push_glass(self.config.metrics().radius);
-                        return Action::Redraw;
+                        return if self.reveal_anim.is_active() {
+                            Action::Animate
+                        } else {
+                            Action::Redraw
+                        };
                     }
                 }
                 let hovered = self.item_at(x, y);
                 let axis = if self.config.position.is_vertical() {
-                    y as f32
+                    f64::from(y)
                 } else {
-                    x as f32
+                    f64::from(x)
                 };
+                let in_dock = hovered.is_some() || self.layout.borrow().bounds.contains(x, y);
                 if self.config.magnification > 0 {
-                    let prev_axis = self.pointer_axis;
-                    self.pointer_axis = Some(axis);
-                    let in_dock = hovered.is_some() || self.layout.borrow().bounds.contains(x, y);
-                    self.mag_strength.set_target(
-                        if in_dock { 1.0 } else { 0.0 },
-                        self.appearance.reduced_motion,
-                    );
-                    let axis_changed = prev_axis.is_none_or(|p| (p - axis).abs() >= 0.5);
-                    if self.pointer != hovered || axis_changed || self.mag_strength.is_active() {
+                    let changed = if in_dock {
+                        self.magnifier.track(axis)
+                    } else {
+                        self.magnifier.leave()
+                    };
+                    if self.appearance.reduced_motion {
+                        self.magnifier.snap_to_target();
+                    }
+                    if self.pointer != hovered || changed || self.magnifier.is_moving() {
                         self.pointer = hovered;
-                        return if self.mag_strength.is_active() {
+                        return if self.magnifier.is_moving() {
                             Action::Animate
                         } else {
                             Action::Redraw
@@ -659,19 +734,16 @@ impl App for DockApp {
             Event::Pointer(Pointer::Leave, ..) => {
                 self.pointer = None;
                 if self.config.magnification > 0 {
-                    self.mag_strength
-                        .set_target(0.0, self.appearance.reduced_motion);
+                    self.magnifier.leave();
                     if self.appearance.reduced_motion {
-                        self.pointer_axis = None;
+                        self.magnifier.snap_to_target();
                     }
-                } else {
-                    self.pointer_axis = None;
                 }
                 if self.config.auto_hide && self.revealed && !self.keyboard {
                     self.hide_timer = HIDE_GRACE_SECS;
                     return Action::Animate;
                 }
-                if self.mag_strength.is_active() {
+                if self.magnifier.is_moving() {
                     return Action::Animate;
                 }
             }
@@ -684,9 +756,15 @@ impl App for DockApp {
             Event::Pointer(Pointer::Press, x, y) => {
                 if self.config.auto_hide && !self.revealed {
                     self.revealed = true;
+                    self.reveal_anim
+                        .set_target(1.0, self.appearance.reduced_motion);
                     self.hide_timer = 0.0;
                     self.push_glass(self.config.metrics().radius);
-                    return Action::Redraw;
+                    return if self.reveal_anim.is_active() {
+                        Action::Animate
+                    } else {
+                        Action::Redraw
+                    };
                 }
                 self.pressed = self.item_at(x, y);
                 self.pointer = self.pressed;
@@ -696,21 +774,45 @@ impl App for DockApp {
                 self.pointer = target;
                 if let Some(index) = self.pressed.take()
                     && target == Some(index)
+                    && self.activate(index)
                 {
-                    self.activate(index);
+                    return Action::Animate;
                 }
             }
             Event::Tick(dt) => {
                 let mut animating = false;
                 let mut redrawn = false;
-                if self.mag_strength.is_active() {
+                if self.magnifier.is_moving() {
                     if self.appearance.reduced_motion {
-                        self.mag_strength.snap(self.mag_strength.target());
-                    } else if self.mag_strength.advance(dt) {
+                        self.magnifier.snap_to_target();
+                    } else {
+                        self.magnifier.advance(dt);
+                        if self.magnifier.is_moving() {
+                            animating = true;
+                        }
+                    }
+                    redrawn = true;
+                }
+                if self.reveal_anim.is_active() {
+                    if self.appearance.reduced_motion {
+                        self.reveal_anim.snap(self.reveal_anim.target());
+                    } else if self.reveal_anim.advance(dt) {
                         animating = true;
                     }
-                    if !self.mag_strength.is_active() && self.mag_strength.value() <= 0.005 {
-                        self.pointer_axis = None;
+                    redrawn = true;
+                }
+                if self.bounce_slot.is_some() {
+                    if self.appearance.reduced_motion {
+                        self.bounce_slot = None;
+                        self.bounce_elapsed = 0.0;
+                    } else {
+                        self.bounce_elapsed += dt.clamp(0.0, 0.05);
+                        if f64::from(self.bounce_elapsed) * 1000.0 >= DOCK_BOUNCE_TOTAL_MS {
+                            self.bounce_slot = None;
+                            self.bounce_elapsed = 0.0;
+                        } else {
+                            animating = true;
+                        }
                     }
                     redrawn = true;
                 }
@@ -719,12 +821,17 @@ impl App for DockApp {
                     self.hide_timer = (self.hide_timer - dt).max(0.0);
                     if self.hide_timer <= 0.0 {
                         self.revealed = false;
+                        self.reveal_anim
+                            .set_target(0.0, self.appearance.reduced_motion);
                         self.pointer = None;
-                        self.pointer_axis = None;
-                        self.mag_strength.snap(0.0);
+                        self.magnifier.reset();
                         self.pressed = None;
                         self.push_glass(0);
-                        return Action::Redraw;
+                        return if self.reveal_anim.is_active() {
+                            Action::Animate
+                        } else {
+                            Action::Redraw
+                        };
                     }
                     animating = true;
                 }
@@ -819,6 +926,14 @@ impl App for DockApp {
         }
 
         let mut a11y = A11yTree::default();
+        let slide_offset = if self.config.auto_hide {
+            let hidden_frac = (1.0 - self.reveal_anim.value()).clamp(0.0, 1.0);
+            hidden_frac * (self.config.metrics().thickness + self.config.edge_margin() + 4) as f32
+        } else {
+            0.0
+        };
+        let mag_amount = self.magnifier.amount() as f32;
+        let pointer_axis = (mag_amount > 0.001).then_some(self.magnifier.focus() as f32);
         let layout = draw_dock_with_motion(
             canvas,
             &mut a11y,
@@ -827,12 +942,17 @@ impl App for DockApp {
             self.appearance,
             self.config,
             DockMotion {
-                pointer_axis: self.pointer_axis,
-                strength: self.mag_strength.value(),
+                pointer_axis,
+                strength: mag_amount,
+                bounce_slot: self.bounce_slot,
+                bounce_px: self.bounce_offset_px(),
+                slide_offset,
+                compositor_glass: self.compositor_glass && !self.appearance.reduced_transparency,
+                menu_open_slot: None,
             },
         );
-        self.push_glass(layout.radius);
         *self.layout.borrow_mut() = layout;
+        self.push_glass(self.layout.borrow().radius);
         if !self.announced.replace(true) {
             println!("AstraOS Dock ready");
         }
@@ -870,7 +990,8 @@ pub(super) fn run_dock(
     snapshot: Option<PathBuf>,
 ) -> ExitCode {
     let config = DockConfig::current();
-    let mut app = DockApp::new(appearance, config, locale);
+    let live = snapshot.is_none();
+    let mut app = DockApp::new(appearance, config, locale, live);
     if app.update_pins(pins::current()) {
         app.rebuild_focus();
     }
@@ -882,10 +1003,12 @@ pub(super) fn run_dock(
             parse_dock_state("files:1:0:0 terminal:0:1:0 settings:0:0:0 +studio:1:0:1:Studio");
         app.pointer = Some(4);
         app.revealed = true;
-        if app.config.magnification > 0 {
-            app.mag_strength.snap(1.0);
-        }
+        app.reveal_anim.snap(1.0);
         let (w, h) = app.desired_surface_size();
+        if app.config.magnification > 0 {
+            app.magnifier.track(f64::from(w) * 0.5);
+            app.magnifier.snap_to_target();
+        }
         let result = render_offscreen(w as i32, h as i32, 1, |canvas| {
             super::draw_astra_wallpaper(canvas, w as i32, h as i32);
             app.draw(canvas);
@@ -939,7 +1062,7 @@ pub(super) fn run_dock(
         });
     }
     let placement = placement_for(config, app.is_visible(), app.desired_surface_size());
-    app.push_glass(config.metrics().radius);
+    app.push_glass(config.metrics().radius_for_style(config.style));
     let result = run_layer(
         LayerOptions {
             namespace: "astra-dock",
@@ -993,7 +1116,7 @@ mod tests {
 
     #[test]
     fn a_user_pin_stays_in_the_favorites_group_with_or_without_a_window() {
-        let mut app = DockApp::new(Appearance::default(), DockConfig::default(), "en");
+        let mut app = DockApp::new(Appearance::default(), DockConfig::default(), "en", false);
         app.user_pins.push(PinnedApp {
             pin: pins::DockPin {
                 key: "studio".into(),
@@ -1029,5 +1152,20 @@ mod tests {
         let shown = placement_for(cfg, true, cfg.surface_size(5, 1));
         assert_eq!(shown.exclusive_zone, 0);
         assert_eq!(shown.margin, (0, 0, 5, 0));
+    }
+
+    #[test]
+    fn launch_bounce_arcs_and_respects_reduced_motion() {
+        let mut app = DockApp::new(Appearance::default(), DockConfig::default(), "en", false);
+        assert_eq!(app.bounce_offset_px(), 0.0);
+        let peak_px = app.config.metrics().bounce_height() as f32;
+        app.bounce_slot = Some(1);
+        app.bounce_elapsed = 0.300;
+        assert!((app.bounce_offset_px() - peak_px).abs() < 0.25);
+        app.bounce_elapsed = 0.485;
+        let mid_fall = app.bounce_offset_px();
+        assert!(mid_fall > 0.0 && mid_fall < peak_px);
+        app.appearance.reduced_motion = true;
+        assert_eq!(app.bounce_offset_px(), 0.0);
     }
 }

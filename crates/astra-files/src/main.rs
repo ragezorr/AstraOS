@@ -189,6 +189,14 @@ struct CliOptions {
     view: ViewMode,
     open_context_menu: bool,
     open_trash: bool,
+    snapshot_dialog: Option<SnapshotDialog>,
+}
+
+enum SnapshotDialog {
+    NewFolder,
+    Rename,
+    Conflict,
+    EmptyTrash,
 }
 
 fn parse_cli<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<CliOptions, String> {
@@ -201,6 +209,7 @@ fn parse_cli<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<CliO
         view: ViewMode::List,
         open_context_menu: false,
         open_trash: false,
+        snapshot_dialog: None,
     };
     while let Some(arg) = iter.next() {
         let Some(s) = arg.to_str() else {
@@ -246,9 +255,27 @@ fn parse_cli<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<CliO
             }
             "--open-context-menu" => opts.open_context_menu = true,
             "--trash" => opts.open_trash = true,
+            "--snapshot-dialog" => {
+                let value = iter.next().and_then(|arg| arg.into_string().ok());
+                opts.snapshot_dialog = Some(match value.as_deref() {
+                    Some("new-folder") => SnapshotDialog::NewFolder,
+                    Some("rename") => SnapshotDialog::Rename,
+                    Some("conflict") => SnapshotDialog::Conflict,
+                    Some("empty-trash") => SnapshotDialog::EmptyTrash,
+                    _ => {
+                        return Err(
+                            "expected --snapshot-dialog new-folder|rename|conflict|empty-trash"
+                                .to_owned(),
+                        );
+                    }
+                });
+            }
             path if !path.starts_with('-') => opts.start_dir = Some(PathBuf::from(path)),
             other => return Err(format!("unknown argument: {other}")),
         }
+    }
+    if opts.snapshot_dialog.is_some() && opts.snapshot.is_none() {
+        return Err("--snapshot-dialog requires --snapshot".to_owned());
     }
     Ok(opts)
 }
@@ -289,6 +316,9 @@ fn main() -> ExitCode {
     app.view = opts.view;
 
     if let Some(path) = opts.snapshot {
+        if let Some(dialog) = opts.snapshot_dialog {
+            app.prepare_snapshot_dialog(dialog);
+        }
         if opts.open_context_menu {
             app.open_context_menu(Rect(480, 210, 1, 1), !app.entries.is_empty());
             app.menu.set_anim_preview(1.0, 0.0);
@@ -361,6 +391,33 @@ struct FilesApp {
 }
 
 impl FilesApp {
+    fn prepare_snapshot_dialog(&mut self, dialog: SnapshotDialog) {
+        match dialog {
+            SnapshotDialog::NewFolder => self.open_new_folder_modal(),
+            SnapshotDialog::Rename => {
+                if let Some(index) = self
+                    .entries
+                    .iter()
+                    .position(|entry| entry.name == "README.md")
+                    .or_else(|| (!self.entries.is_empty()).then_some(0))
+                {
+                    self.selected.insert(index);
+                    self.open_rename_modal();
+                }
+            }
+            SnapshotDialog::Conflict => {
+                self.event(Event::Message(WorkerMsg::Conflict {
+                    name: "README.md".to_owned(),
+                    sources: Vec::new(),
+                    dest: self.cwd.clone(),
+                }));
+            }
+            SnapshotDialog::EmptyTrash => {
+                self.execute_menu_action(ACT_EMPTY_TRASH);
+            }
+        }
+    }
+
     fn new(
         start: PathBuf,
         appearance: Appearance,

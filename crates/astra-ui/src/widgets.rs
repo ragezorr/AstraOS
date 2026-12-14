@@ -1,6 +1,11 @@
 use crate::{
     AnimatedValue, Appearance, Canvas, Color, Face, GlassStyle, KeyEvent, Keysym, Metrics,
-    Modifiers, Rect, ShadowLevel, Theme, UiIcon, lerp, mix_color,
+    Modifiers, Rect, ShadowLevel, Theme, UiIcon,
+    canvas::dock_glass::{
+        BUBBLE_CORNER_CLEARANCE, DOCK_MENU_TIP_HEIGHT, DOCK_MENU_TIP_WIDTH, DockCalloutTip,
+        DockGlassSurface, bubble_arrow_metrics, bubble_minimum_edge_length,
+    },
+    lerp, mix_color,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1003,7 +1008,11 @@ pub fn draw_text_field(
         } else {
             Role::TextInput
         },
-        name: spec.label.to_owned(),
+        name: if spec.label.is_empty() {
+            spec.placeholder.to_owned()
+        } else {
+            spec.label.to_owned()
+        },
         bounds: field_rect,
         focused: spec.focused,
         disabled: spec.disabled,
@@ -1471,6 +1480,378 @@ pub fn draw_menu(
     theme: Theme,
     appearance: Appearance,
 ) -> Option<(Rect, Vec<Rect>)> {
+    let style = GlassStyle {
+        blur: appearance.effective_glass_blur(14),
+        refraction: true,
+        ..popover_style(Metrics::RADIUS_MENU, state.pointer, theme, appearance)
+    };
+    draw_menu_with_style(canvas, a11y, base_id, state, theme, style)
+}
+
+pub fn draw_panel_menu(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    base_id: WidgetId,
+    state: &MenuState,
+    theme: Theme,
+    appearance: Appearance,
+) -> Option<(Rect, Vec<Rect>)> {
+    let style = popover_style(POPOVER_RADIUS, state.pointer, theme, appearance);
+    draw_menu_with_style(canvas, a11y, base_id, state, theme, style)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DockMenuArrowEdge {
+    Bottom,
+    Left,
+    Right,
+}
+
+impl DockMenuArrowEdge {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DockMenuArrow {
+    pub edge: DockMenuArrowEdge,
+    /// Offset along the arrow edge relative to the menu body origin (logical px).
+    pub pos: i32,
+    pub width: u16,
+    pub length: u16,
+}
+
+#[derive(Clone, Debug)]
+pub struct DockMenuLayout {
+    pub bounds: Rect,
+    pub radius: i32,
+    pub arrow: Option<DockMenuArrow>,
+    pub rows: Vec<Rect>,
+}
+
+/// Renders a Dock context menu bubble pointing at the anchored Dock icon.
+pub fn draw_dock_menu(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    base_id: WidgetId,
+    state: &MenuState,
+    theme: Theme,
+    appearance: Appearance,
+) -> Option<(Rect, Vec<Rect>)> {
+    draw_dock_menu_with_glass(canvas, a11y, base_id, state, theme, appearance, false)
+        .map(|layout| (layout.bounds, layout.rows))
+}
+
+/// Renders a Dock context menu bubble and returns full bubble/arrow metadata
+/// for live compositor popup glass synchronization.
+pub fn draw_dock_menu_with_glass(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    base_id: WidgetId,
+    state: &MenuState,
+    theme: Theme,
+    appearance: Appearance,
+    compositor_glass: bool,
+) -> Option<DockMenuLayout> {
+    const ROW_HEIGHT: i32 = 26;
+    const SEPARATOR_HEIGHT: i32 = 12;
+    const MINIMUM_ROW_WIDTH: i32 = 158;
+    const CONTENT_MARGIN: i32 = 5;
+    const ROW_PADDING: i32 = 8;
+    const LABEL_PADDING: i32 = 4;
+    const CHECK_SIZE: i32 = 12;
+    const CHECK_SPACING: i32 = 7;
+    const SHORTCUT_SPACING: i32 = 26;
+    const SCREEN_MARGIN: i32 = 6;
+    const SMALL_SPACING: i32 = 6;
+    const LARGE_SPACING: i32 = 12;
+    const MENU_RADIUS: i32 = 12;
+    const ROW_RADIUS: i32 = MENU_RADIUS - CONTENT_MARGIN;
+    const MENU_HIGHLIGHT: Color = Color(26, 118, 255);
+
+    if !state.is_visible() || state.items.is_empty() {
+        return None;
+    }
+    let p = state.open_anim.value().clamp(0.0, 1.0);
+    if p <= 0.005 {
+        return None;
+    }
+    let (win_w, win_h) = canvas.logical_size();
+    let has_check = state.items.iter().any(|item| item.checked);
+    let has_icon = state.items.iter().any(|item| item.icon.is_some());
+    let lead_pad = if has_check {
+        CHECK_SIZE + CHECK_SPACING
+    } else {
+        LABEL_PADDING
+    };
+    let icon_pad = if has_icon { 16 + 10 } else { 0 };
+    let max_row_w = state
+        .items
+        .iter()
+        .map(|item| {
+            let label_w =
+                canvas.measure_text(&item.label, Face::Interface, Metrics::FONT_SECONDARY);
+            let shortcut_w = item.shortcut.as_deref().map_or(0, |s| {
+                canvas.measure_text(s, Face::Interface, Metrics::FONT_CAPTION) + SHORTCUT_SPACING
+            });
+            (lead_pad + icon_pad + label_w + shortcut_w + ROW_PADDING * 2).max(MINIMUM_ROW_WIDTH)
+        })
+        .max()
+        .unwrap_or(MINIMUM_ROW_WIDTH);
+    let min_edge = bubble_minimum_edge_length(
+        MENU_RADIUS as f32,
+        DOCK_MENU_TIP_WIDTH as f32,
+        DOCK_MENU_TIP_HEIGHT as f32,
+        true,
+    );
+    let width = (max_row_w + CONTENT_MARGIN * 2)
+        .max(min_edge.ceil() as i32)
+        .min((win_w - SCREEN_MARGIN * 2).max(120));
+    let sep_count = state.items.iter().filter(|i| i.separator_before).count() as i32;
+    let height =
+        CONTENT_MARGIN * 2 + (state.items.len() as i32) * ROW_HEIGHT + sep_count * SEPARATOR_HEIGHT;
+    let anchor = state.anchor;
+    let centre_x = anchor.0 + anchor.2 / 2;
+    let centre_y = anchor.1 + anchor.3 / 2;
+    let inset = (min_edge * 0.5).round() as i32;
+    let (raw_x, raw_y) = match state.placement {
+        MenuPlacement::Left => (
+            anchor.0 - width - SMALL_SPACING - DOCK_MENU_TIP_HEIGHT,
+            anchor.1.min(centre_y - inset),
+        ),
+        MenuPlacement::Right => (
+            anchor.0 + anchor.2 + SMALL_SPACING + DOCK_MENU_TIP_HEIGHT,
+            anchor.1.min(centre_y - inset),
+        ),
+        _ => (
+            anchor.0.min(centre_x - inset),
+            anchor.1 - height - SMALL_SPACING - DOCK_MENU_TIP_HEIGHT,
+        ),
+    };
+    let clamped_h = height.min((win_h - SCREEN_MARGIN * 2).max(40));
+    let bounds = Rect(
+        raw_x.clamp(
+            SCREEN_MARGIN,
+            (win_w - width - SCREEN_MARGIN).max(SCREEN_MARGIN),
+        ),
+        raw_y.clamp(
+            SCREEN_MARGIN,
+            (win_h - clamped_h - SCREEN_MARGIN).max(SCREEN_MARGIN),
+        ),
+        width,
+        clamped_h,
+    );
+
+    let arrow_m = bubble_arrow_metrics(DOCK_MENU_TIP_WIDTH as f32, DOCK_MENU_TIP_HEIGHT as f32);
+    let (tip, arrow) = match state.placement {
+        MenuPlacement::Left => {
+            let edge_len = bounds.3 as f32;
+            let reserved = ((MENU_RADIUS as f32 * 1.5).min(edge_len * 0.5)
+                + arrow_m.footprint
+                + BUBBLE_CORNER_CLEARANCE)
+                .ceil() as i32;
+            if bounds.3 >= reserved * 2 {
+                let pos = (centre_y - bounds.1).clamp(reserved, bounds.3 - reserved);
+                (
+                    Some(DockCalloutTip::Right(bounds.1 + pos)),
+                    Some(DockMenuArrow {
+                        edge: DockMenuArrowEdge::Right,
+                        pos,
+                        width: DOCK_MENU_TIP_WIDTH as u16,
+                        length: DOCK_MENU_TIP_HEIGHT as u16,
+                    }),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        MenuPlacement::Right => {
+            let edge_len = bounds.3 as f32;
+            let reserved = ((MENU_RADIUS as f32 * 1.5).min(edge_len * 0.5)
+                + arrow_m.footprint
+                + BUBBLE_CORNER_CLEARANCE)
+                .ceil() as i32;
+            if bounds.3 >= reserved * 2 {
+                let pos = (centre_y - bounds.1).clamp(reserved, bounds.3 - reserved);
+                (
+                    Some(DockCalloutTip::Left(bounds.1 + pos)),
+                    Some(DockMenuArrow {
+                        edge: DockMenuArrowEdge::Left,
+                        pos,
+                        width: DOCK_MENU_TIP_WIDTH as u16,
+                        length: DOCK_MENU_TIP_HEIGHT as u16,
+                    }),
+                )
+            } else {
+                (None, None)
+            }
+        }
+        _ => {
+            let edge_len = bounds.2 as f32;
+            let reserved = ((MENU_RADIUS as f32 * 1.5).min(edge_len * 0.5)
+                + arrow_m.footprint
+                + BUBBLE_CORNER_CLEARANCE)
+                .ceil() as i32;
+            if bounds.2 >= reserved * 2 {
+                let pos = (centre_x - bounds.0).clamp(reserved, bounds.2 - reserved);
+                (
+                    Some(DockCalloutTip::Bottom(bounds.0 + pos)),
+                    Some(DockMenuArrow {
+                        edge: DockMenuArrowEdge::Bottom,
+                        pos,
+                        width: DOCK_MENU_TIP_WIDTH as u16,
+                        length: DOCK_MENU_TIP_HEIGHT as u16,
+                    }),
+                )
+            } else {
+                (None, None)
+            }
+        }
+    };
+
+    canvas.dock_glass_surface(
+        bounds,
+        MENU_RADIUS,
+        tip,
+        DockGlassSurface::Menu,
+        None,
+        appearance,
+        compositor_glass,
+    );
+
+    let dark = theme.is_dark();
+    let content_p = p * p.sqrt();
+    let content_a = (content_p * 255.0).round() as u8;
+    let sep_col = if dark {
+        Color(255, 255, 255)
+    } else {
+        Color(0, 0, 0)
+    };
+    let mut row_rects = Vec::with_capacity(state.items.len());
+    canvas.with_clip(bounds.inset(0, 2), |canvas| {
+        let mut y = bounds.1 + CONTENT_MARGIN;
+        let row_w = (bounds.2 - CONTENT_MARGIN * 2).max(0);
+        for (idx, item) in state.items.iter().enumerate() {
+            if item.separator_before {
+                let sa = (if dark { 38.0 } else { 26.0 } * content_p).round() as u8;
+                if sa > 0 {
+                    canvas.alpha_fill(
+                        Rect(
+                            bounds.0 + CONTENT_MARGIN + LARGE_SPACING,
+                            y + SEPARATOR_HEIGHT / 2,
+                            (row_w - LARGE_SPACING * 2).max(0),
+                            1,
+                        ),
+                        sep_col,
+                        sa,
+                    );
+                }
+                y += SEPARATOR_HEIGHT;
+            }
+            let row = Rect(bounds.0 + CONTENT_MARGIN, y, row_w, ROW_HEIGHT);
+            let highlighted = state.highlighted == Some(idx) && !item.disabled;
+            if highlighted {
+                let ha = (255.0 * content_p).round() as u8;
+                if ha > 0 {
+                    canvas.rounded_aa(row, ROW_RADIUS, MENU_HIGHLIGHT, ha);
+                }
+            }
+            if content_a > 0 {
+                let ink = if item.disabled {
+                    theme.secondary
+                } else if highlighted {
+                    Color(255, 255, 255)
+                } else {
+                    theme.text
+                };
+                if item.checked {
+                    canvas.icon(
+                        Rect(
+                            row.0 + ROW_PADDING,
+                            row.1 + (ROW_HEIGHT - CHECK_SIZE) / 2,
+                            CHECK_SIZE,
+                            CHECK_SIZE,
+                        ),
+                        UiIcon::Check,
+                        ink,
+                    );
+                }
+                if let Some(icon) = item.icon {
+                    canvas.icon(
+                        Rect(
+                            row.0 + ROW_PADDING + lead_pad,
+                            row.1 + (ROW_HEIGHT - 16) / 2,
+                            16,
+                            16,
+                        ),
+                        icon,
+                        ink,
+                    );
+                }
+                let shortcut_w = item.shortcut.as_deref().map_or(0, |s| {
+                    canvas.measure_text(s, Face::Interface, Metrics::FONT_CAPTION)
+                        + SHORTCUT_SPACING
+                });
+                let text_x = row.0 + ROW_PADDING + lead_pad + icon_pad;
+                let text_right = row.0 + row.2 - ROW_PADDING - shortcut_w;
+                canvas.label_alpha(
+                    Rect(text_x, row.1, (text_right - text_x).max(0), row.3),
+                    &item.label,
+                    Metrics::FONT_SECONDARY,
+                    ink,
+                    content_a,
+                );
+                if let Some(shortcut) = &item.shortcut {
+                    let shortcut_ink = if highlighted {
+                        Color(255, 255, 255)
+                    } else {
+                        theme.secondary
+                    };
+                    let sw = canvas.measure_text(shortcut, Face::Interface, Metrics::FONT_CAPTION);
+                    canvas.label_alpha(
+                        Rect(row.0 + row.2 - ROW_PADDING - sw, row.1, sw + 2, row.3),
+                        shortcut,
+                        Metrics::FONT_CAPTION,
+                        shortcut_ink,
+                        content_a,
+                    );
+                }
+            }
+            a11y.push(A11yNode {
+                id: WidgetId(base_id.0 + idx as u64),
+                role: Role::MenuItem,
+                name: item.label.clone(),
+                bounds: row,
+                focused: highlighted,
+                disabled: item.disabled,
+                checked: item.checked.then_some(true),
+                invalid: false,
+            });
+            row_rects.push(row);
+            y += ROW_HEIGHT;
+        }
+    });
+    Some(DockMenuLayout {
+        bounds,
+        radius: MENU_RADIUS,
+        arrow,
+        rows: row_rects,
+    })
+}
+
+fn draw_menu_with_style(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    base_id: WidgetId,
+    state: &MenuState,
+    theme: Theme,
+    style: GlassStyle,
+) -> Option<(Rect, Vec<Rect>)> {
     if !state.is_visible() || state.items.is_empty() {
         return None;
     }
@@ -1501,29 +1882,8 @@ pub fn draw_menu(
     };
 
     let dark = theme.is_dark();
-    let tint = if dark {
-        Color(28, 29, 34)
-    } else {
-        Color(246, 247, 251)
-    };
-    let base_alpha = if dark { 222 } else { 236 };
-    canvas.glass_surface_alpha(
-        bounds,
-        GlassStyle {
-            radius: Metrics::RADIUS_MENU,
-            tint,
-            alpha: appearance.effective_glass_alpha(base_alpha),
-            blur: appearance.effective_glass_blur(14),
-            elevated: true,
-            reduced_transparency: appearance.reduced_transparency,
-            refraction: true,
-            pointer: state.pointer,
-            shadow: ShadowLevel::Overlay,
-            sheen_intensity: 78,
-        },
-        p,
-        theme,
-    );
+    let tint = style.tint;
+    canvas.glass_surface_alpha(bounds, style, p, theme);
 
     let has_gutter = state
         .items
@@ -3005,8 +3365,7 @@ pub fn draw_panel_item(
     } else {
         theme.text
     };
-    let content_width =
-        panel_item_content_width(canvas, spec.label, spec.icon, spec.badge_label);
+    let content_width = panel_item_content_width(canvas, spec.label, spec.icon, spec.badge_label);
     let mut x = bounds.0 + (bounds.2 - content_width) / 2;
 
     let draw_icon_part = |canvas: &mut Canvas<'_>, x: &mut i32, icon: UiIcon| {
@@ -4465,45 +4824,35 @@ pub fn draw_lock_clock(
     date_text: &str,
     _theme: Theme,
 ) {
-    let time_size = 58u16;
-    let date_size = 16u16;
-    let dw = canvas.measure_text(date_text, Face::Interface, date_size);
-    let tw = canvas.measure_text(time_text, Face::Interface, time_size);
-    let date_x = rect.0 + (rect.2 - dw) / 2;
-    let time_x = rect.0 + (rect.2 - tw) / 2;
-
-    // Soft readability shadow behind luminous white lock-screen typography
-    if !date_text.is_empty() {
-        canvas.text(
-            Rect(date_x, rect.1 + 2, dw + 4, 24),
-            date_text,
-            Face::Interface,
-            date_size,
-            Color(12, 16, 26),
+    let date_h = if date_text.is_empty() { 0 } else { 28 };
+    let time_size = (rect.3 - date_h - 6).clamp(34, 120) as u16;
+    let date_size = if rect.3 >= 128 { 19 } else { 16 };
+    let ink = Color(232, 245, 255);
+    for (text, face, size, y, height) in [
+        (date_text, Face::Interface, date_size, rect.1, date_h),
+        (
+            time_text,
+            Face::Mono,
+            time_size,
+            rect.1 + date_h,
+            rect.3 - date_h,
+        ),
+    ] {
+        if text.is_empty() {
+            continue;
+        }
+        let width = canvas.measure_text(text, face, size);
+        let x = rect.0 + (rect.2 - width) / 2;
+        canvas.text_alpha(
+            Rect(x, y + 2, width + 4, height),
+            text,
+            face,
+            size,
+            Color(6, 13, 24),
+            165,
         );
-        canvas.text(
-            Rect(date_x, rect.1, dw + 4, 24),
-            date_text,
-            Face::Interface,
-            date_size,
-            Color(235, 241, 250),
-        );
+        canvas.text_alpha(Rect(x, y, width + 4, height), text, face, size, ink, 244);
     }
-    let time_y = rect.1 + if date_text.is_empty() { 4 } else { 26 };
-    canvas.text(
-        Rect(time_x, time_y + 2, tw + 8, 68),
-        time_text,
-        Face::Interface,
-        time_size,
-        Color(10, 14, 22),
-    );
-    canvas.text(
-        Rect(time_x, time_y, tw + 8, 68),
-        time_text,
-        Face::Interface,
-        time_size,
-        Color(255, 255, 255),
-    );
 }
 
 pub struct CenterTileSpec<'a> {
@@ -4595,7 +4944,36 @@ pub fn draw_center_tile(
 }
 
 pub const POPOVER_RADIUS: i32 = 18;
-pub const CONTROL_CENTER_RADIUS: i32 = 28;
+pub const PANEL_POPOVER_TOP: i32 = PANEL_HEIGHT + 5;
+pub const PANEL_POPOVER_MARGIN: i32 = 12;
+pub const POPOVER_PADDING: i32 = 10;
+pub const POPOVER_HEADER_HEIGHT: i32 = 30;
+
+/// The compositor supplies the blurred scene for panel overlays.
+fn popover_style(
+    radius: i32,
+    pointer: Option<(i32, i32)>,
+    theme: Theme,
+    appearance: Appearance,
+) -> GlassStyle {
+    let dark = theme.is_dark();
+    GlassStyle {
+        radius,
+        tint: if dark {
+            Color(28, 29, 34)
+        } else {
+            Color(246, 247, 251)
+        },
+        alpha: appearance.effective_glass_alpha(if dark { 222 } else { 236 }),
+        blur: 0,
+        elevated: true,
+        reduced_transparency: appearance.reduced_transparency,
+        refraction: false,
+        pointer,
+        shadow: ShadowLevel::Overlay,
+        sheen_intensity: 78,
+    }
+}
 
 pub struct PopoverSpec<'a> {
     pub id: WidgetId,
@@ -4612,26 +4990,9 @@ pub fn draw_popover(
     theme: Theme,
     appearance: Appearance,
 ) -> Rect {
-    let dark = theme.is_dark();
     canvas.glass_surface(
         rect,
-        GlassStyle {
-            radius: POPOVER_RADIUS,
-            tint: if dark {
-                Color(28, 29, 34)
-            } else {
-                Color(246, 247, 251)
-            },
-            alpha: if dark { 222 } else { 236 },
-            blur: 14,
-            elevated: true,
-            reduced_transparency: appearance.reduced_transparency,
-            refraction: true,
-            pointer: spec.pointer,
-            shadow: ShadowLevel::Overlay,
-            sheen_intensity: 78,
-        }
-        .with_appearance(appearance),
+        popover_style(POPOVER_RADIUS, spec.pointer, theme, appearance),
         theme,
     );
     a11y.push(A11yNode {
@@ -4644,7 +5005,28 @@ pub fn draw_popover(
         checked: None,
         invalid: false,
     });
-    Rect(rect.0 + 10, rect.1 + 10, (rect.2 - 20).max(0), (rect.3 - 20).max(0))
+    rect.inset(POPOVER_PADDING, POPOVER_PADDING)
+}
+
+pub fn draw_popover_header(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    title: &str,
+    value: Option<&str>,
+    theme: Theme,
+) {
+    let inner = rect.inset(6, 0);
+    let title_rect = if let Some(value) = value {
+        let width = canvas
+            .measure_text(value, Face::Interface, Metrics::FONT_SECONDARY)
+            .min(inner.2 / 2);
+        let (title_rect, value_rect) = inner.split_right(width, 8);
+        canvas.label(value_rect, value, Metrics::FONT_SECONDARY, theme.secondary);
+        title_rect
+    } else {
+        inner
+    };
+    canvas.label(title_rect, title, Metrics::FONT_BODY, theme.text);
 }
 
 pub fn draw_popover_divider(canvas: &mut Canvas<'_>, x: i32, y: i32, width: i32, theme: Theme) {
@@ -4675,7 +5057,7 @@ pub fn draw_popover_switch(
     theme: Theme,
 ) {
     let track = Rect(
-        rect.0 + (rect.2 - 38).max(0),
+        rect.0 + (rect.2 - 38).max(0) / 2,
         rect.1 + (rect.3 - 22) / 2,
         38,
         22,
@@ -4686,7 +5068,7 @@ pub fn draw_popover_switch(
         .unwrap_or(if spec.checked { 1.0 } else { 0.0 })
         .clamp(0.0, 1.0);
     if state.focused && !state.disabled {
-        draw_focus_ring(canvas, track.inset(-2, -2), 13, theme);
+        draw_focus_ring(canvas, track, 11, theme);
     }
     let off = if theme.is_dark() {
         Color(118, 118, 128)
@@ -4769,7 +5151,7 @@ pub fn draw_popover_row(
             canvas.alpha_rounded(rect, radius, hover_col, alpha);
         }
         if state.focused {
-            draw_focus_ring(canvas, rect, radius, theme);
+            canvas.stroke_rounded(rect.inset(1, 1), radius - 1, 2, theme.accent);
         }
     }
 
@@ -4786,7 +5168,15 @@ pub fn draw_popover_row(
             (Color(0, 0, 0), 20, theme.text)
         };
         canvas.rounded_aa(badge, 13, fill, fill_a);
-        canvas.icon(badge, icon, if state.disabled { theme.secondary } else { icon_ink });
+        canvas.icon(
+            badge,
+            icon,
+            if state.disabled {
+                theme.secondary
+            } else {
+                icon_ink
+            },
+        );
         x += 34;
     } else if let Some(code) = spec.badge_text {
         let badge = Rect(x, rect.1 + (rect.3 - 20) / 2, 26, 20);
@@ -4899,7 +5289,11 @@ pub fn draw_pill_slider(
     };
 
     if let Some(left) = spec.left_icon {
-        canvas.icon(Rect(rect.0, rect.1 + (rect.3 - 16) / 2, 16, 16), left, icon_ink);
+        canvas.icon(
+            Rect(rect.0, rect.1 + (rect.3 - 16) / 2, 16, 16),
+            left,
+            icon_ink,
+        );
     }
     if let Some(right) = spec.right_icon {
         canvas.icon(
@@ -4959,26 +5353,9 @@ pub fn draw_cc_surface(
     theme: Theme,
     appearance: Appearance,
 ) -> Rect {
-    let dark = theme.is_dark();
     canvas.glass_surface(
         rect,
-        GlassStyle {
-            radius: CONTROL_CENTER_RADIUS,
-            tint: if dark {
-                Color(30, 32, 38)
-            } else {
-                Color(244, 246, 251)
-            },
-            alpha: if dark { 208 } else { 228 },
-            blur: 16,
-            elevated: true,
-            reduced_transparency: appearance.reduced_transparency,
-            refraction: true,
-            pointer: spec.pointer,
-            shadow: ShadowLevel::Overlay,
-            sheen_intensity: 82,
-        }
-        .with_appearance(appearance),
+        popover_style(POPOVER_RADIUS, spec.pointer, theme, appearance),
         theme,
     );
     a11y.push(A11yNode {
@@ -4991,7 +5368,12 @@ pub fn draw_cc_surface(
         checked: None,
         invalid: false,
     });
-    Rect(rect.0 + 14, rect.1 + 14, (rect.2 - 28).max(0), (rect.3 - 28).max(0))
+    Rect(
+        rect.0 + 14,
+        rect.1 + 14,
+        (rect.2 - 28).max(0),
+        (rect.3 - 28).max(0),
+    )
 }
 
 fn draw_cc_module_bg(
@@ -5044,7 +5426,7 @@ fn draw_cc_module_bg(
             canvas.alpha_rounded(rect, radius, tint, interaction as u8);
         }
         if state.focused {
-            draw_focus_ring(canvas, rect, radius, theme);
+            canvas.stroke_rounded(rect.inset(1, 1), radius - 1, 2, theme.accent);
         }
     }
 }
@@ -5087,7 +5469,11 @@ pub fn draw_cc_pill_tile(
     canvas.icon(
         icon_rect,
         spec.icon,
-        if state.disabled { theme.secondary } else { icon_ink },
+        if state.disabled {
+            theme.secondary
+        } else {
+            icon_ink
+        },
     );
 
     let text_x = icon_rect.0 + icon_rect.2 + 9;
@@ -5151,11 +5537,23 @@ pub fn draw_cc_circle_button(
 ) {
     let dark = theme.is_dark();
     let radius = rect.2.min(rect.3) / 2;
-    draw_cc_module_bg(canvas, rect, radius, spec.active, spec.state, theme, appearance);
+    draw_cc_module_bg(
+        canvas,
+        rect,
+        radius,
+        spec.active,
+        spec.state,
+        theme,
+        appearance,
+    );
     let icon_ink = if spec.state.disabled {
         theme.secondary
     } else if spec.active {
-        if dark { Color(18, 20, 24) } else { theme.on_accent }
+        if dark {
+            Color(18, 20, 24)
+        } else {
+            theme.on_accent
+        }
     } else {
         theme.text
     };
@@ -5199,28 +5597,9 @@ pub fn draw_notification_surface(
     theme: Theme,
     appearance: Appearance,
 ) {
-    let dark = theme.is_dark();
-    let alpha = appearance
-        .effective_glass_alpha(if dark { 178 } else { 190 })
-        .max(156);
     canvas.glass_surface(
         rect,
-        GlassStyle {
-            radius: POPOVER_RADIUS.min(rect.3 / 2),
-            tint: if dark {
-                Color(35, 37, 43)
-            } else {
-                Color(248, 249, 252)
-            },
-            alpha,
-            blur: 0,
-            elevated: true,
-            reduced_transparency: appearance.reduced_transparency,
-            refraction: false,
-            pointer: None,
-            shadow: ShadowLevel::Medium,
-            sheen_intensity: 80,
-        },
+        popover_style(POPOVER_RADIUS.min(rect.3 / 2), None, theme, appearance),
         theme,
     );
 }
@@ -5601,6 +5980,47 @@ pub fn draw_named_icon_button(
 mod tests {
     use super::*;
     use crate::render_offscreen;
+
+    #[test]
+    fn clipped_popover_rows_keep_both_sides_of_the_focus_outline() {
+        let row = Rect(6, 6, 140, 34);
+        for theme in [Theme::light(), Theme::dark()] {
+            let frame = render_offscreen(152, 46, 1, |canvas| {
+                canvas.fill(Rect(0, 0, 152, 46), theme.panel);
+                canvas.with_clip(row, |canvas| {
+                    draw_popover_row(
+                        canvas,
+                        &mut A11yTree::default(),
+                        row,
+                        &PopoverRowSpec {
+                            id: WidgetId(1),
+                            label: "Wi-Fi",
+                            icon: None,
+                            badge_text: None,
+                            badge_active: false,
+                            badge_warning: false,
+                            trailing_icon: None,
+                            trailing_text: None,
+                            muted: false,
+                            state: ControlState {
+                                focused: true,
+                                ..ControlState::default()
+                            },
+                        },
+                        theme,
+                    );
+                });
+            })
+            .unwrap();
+            for x in [row.0 + 1, row.0 + row.2 - 2] {
+                let i = ((row.1 + row.3 / 2) * frame.width + x) as usize * 4;
+                assert_eq!(
+                    &frame.pixels[i..i + 3],
+                    &[theme.accent.2, theme.accent.1, theme.accent.0]
+                );
+            }
+        }
+    }
 
     #[test]
     fn panel_background_is_transparent_by_default_in_both_themes() {

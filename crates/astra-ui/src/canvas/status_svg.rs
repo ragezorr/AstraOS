@@ -103,9 +103,10 @@ fn draw_mask(canvas: &mut Canvas<'_>, cx: i32, cy: i32, atlas: &[u8], color: Col
     let left = (cx - icon_w / 2) * canvas.scale;
     let top = (cy - icon_h / 2) * canvas.scale;
     let scale = canvas.scale;
-    let Rect(x, y, w, h) = canvas
-        .clip
-        .intersection(Rect(left, top, icon_w * scale, icon_h * scale));
+    let Rect(x, y, w, h) =
+        canvas
+            .clip
+            .intersection(Rect(left, top, icon_w * scale, icon_h * scale));
     if w == 0 || h == 0 {
         return;
     }
@@ -141,9 +142,10 @@ fn draw_battery(
     let scale = canvas.scale;
     let left = (cx - icon_w / 2) * scale;
     let top = (cy - icon_h / 2) * scale;
-    let Rect(x, y, w, h) = canvas
-        .clip
-        .intersection(Rect(left, top, icon_w * scale, icon_h * scale));
+    let Rect(x, y, w, h) =
+        canvas
+            .clip
+            .intersection(Rect(left, top, icon_w * scale, icon_h * scale));
     if w == 0 || h == 0 {
         return;
     }
@@ -252,12 +254,12 @@ mod tests {
                 .map(|x| pixel(&charging, x, 1)[3])
                 .max()
                 .unwrap_or(0);
-            let non_charging_top = (9..=13)
-                .map(|x| pixel(&middle, x, 1)[3])
-                .max()
-                .unwrap_or(0);
+            let non_charging_top = (9..=13).map(|x| pixel(&middle, x, 1)[3]).max().unwrap_or(0);
             assert!(bolt_tip > 120, "expected charging bolt tip above body");
-            assert!(non_charging_top < 40, "expected clean space above non-charging body");
+            assert!(
+                non_charging_top < 40,
+                "expected clean space above non-charging body"
+            );
         }
     }
 

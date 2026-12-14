@@ -1335,22 +1335,52 @@ mod tests {
     #[test]
     fn window_resize_edges_cover_borders_and_corners_without_overlapping_close_button() {
         let size = (900, 640);
-        assert_eq!(window_resize_edge(size, 2.0, 2.0), Some(ResizeEdge::TopLeft));
-        assert_eq!(window_resize_edge(size, 9.0, 2.0), Some(ResizeEdge::TopLeft));
-        assert_eq!(window_resize_edge(size, 898.0, 2.0), Some(ResizeEdge::TopRight));
-        assert_eq!(window_resize_edge(size, 2.0, 638.0), Some(ResizeEdge::BottomLeft));
-        assert_eq!(window_resize_edge(size, 898.0, 638.0), Some(ResizeEdge::BottomRight));
+        assert_eq!(
+            window_resize_edge(size, 2.0, 2.0),
+            Some(ResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            window_resize_edge(size, 9.0, 2.0),
+            Some(ResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            window_resize_edge(size, 898.0, 2.0),
+            Some(ResizeEdge::TopRight)
+        );
+        assert_eq!(
+            window_resize_edge(size, 2.0, 638.0),
+            Some(ResizeEdge::BottomLeft)
+        );
+        assert_eq!(
+            window_resize_edge(size, 898.0, 638.0),
+            Some(ResizeEdge::BottomRight)
+        );
         assert_eq!(window_resize_edge(size, 2.0, 300.0), Some(ResizeEdge::Left));
-        assert_eq!(window_resize_edge(size, 897.0, 300.0), Some(ResizeEdge::Right));
+        assert_eq!(
+            window_resize_edge(size, 897.0, 300.0),
+            Some(ResizeEdge::Right)
+        );
         assert_eq!(window_resize_edge(size, 400.0, 2.0), Some(ResizeEdge::Top));
-        assert_eq!(window_resize_edge(size, 400.0, 637.0), Some(ResizeEdge::Bottom));
+        assert_eq!(
+            window_resize_edge(size, 400.0, 637.0),
+            Some(ResizeEdge::Bottom)
+        );
         // Close button sits at (10..32, 12..34) and must never be stolen by resize border.
         assert_eq!(window_resize_edge(size, 14.0, 16.0), None);
         assert_eq!(window_resize_edge(size, 450.0, 320.0), None);
 
-        assert_eq!(resize_edge_cursor(ResizeEdge::TopLeft), CursorShape::NwseResize);
-        assert_eq!(resize_edge_cursor(ResizeEdge::BottomLeft), CursorShape::NeswResize);
+        assert_eq!(
+            resize_edge_cursor(ResizeEdge::TopLeft),
+            CursorShape::NwseResize
+        );
+        assert_eq!(
+            resize_edge_cursor(ResizeEdge::BottomLeft),
+            CursorShape::NeswResize
+        );
         assert_eq!(resize_edge_cursor(ResizeEdge::Right), CursorShape::EwResize);
-        assert_eq!(resize_edge_cursor(ResizeEdge::Bottom), CursorShape::NsResize);
+        assert_eq!(
+            resize_edge_cursor(ResizeEdge::Bottom),
+            CursorShape::NsResize
+        );
     }
 }

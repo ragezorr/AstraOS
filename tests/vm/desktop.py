@@ -17,9 +17,10 @@ from graphics import Monitor, wait_for, window_bounds
 from user_journey import (
     TEST_PASSWORD,
     WRONG_PASSWORD,
-    greeter_signin_visible,
     rgb_at,
     run_graphical_install,
+    session_error_visible,
+    session_submit_visible,
     stop_process,
 )
 
@@ -107,30 +108,6 @@ def mean_luma(frame, x0, y0, x1, y1):
     return total / max(1, count)
 
 
-def lock_unlock_visible(frame):
-    """Detect the centered astra-shell --lock Unlock button (#0088FF/#0091FF)."""
-    width, height, _ = frame
-    cx = width // 2
-    for y in range(height // 2 + 30, height // 2 + 160, 4):
-        for x in range(cx - 100, cx + 101, 10):
-            r, g, b = rgb_at(frame, x, y)
-            if r < 40 and g > 105 and b > 210:
-                return True
-    return False
-
-
-def lock_error_visible(frame):
-    """Detect the red AlertKind::Error icon inside the lock card."""
-    width, height, _ = frame
-    cx = width // 2
-    for y in range(height // 2 + 20, height // 2 + 125, 2):
-        for x in range(cx - 175, cx - 120, 2):
-            r, g, b = rgb_at(frame, x, y)
-            if r > 185 and g < 90 and b < 95:
-                return True
-    return False
-
-
 def desktop_qmp_cmd(args, variables, serial, qmp_sock, disk_img):
     cmd = [args.qemu]
     if args.qemu_data:
@@ -180,7 +157,7 @@ def run_installed_desktop_checks(args, disk_img, run_dir):
 
                     # 1. Cold boot to astra-greeter
                     wait_for(
-                        lambda: greeter_signin_visible(mon.pixels(sample)),
+                        lambda: session_submit_visible(mon.pixels(sample)),
                         "astra-greeter after cold boot",
                         120,
                     )
@@ -191,7 +168,7 @@ def run_installed_desktop_checks(args, disk_img, run_dir):
                     login_t0 = time.monotonic()
                     qmp_type_full(mon, TEST_PASSWORD)
                     wait_for(
-                        lambda: not greeter_signin_visible(mon.pixels(sample)),
+                        lambda: not session_submit_visible(mon.pixels(sample)),
                         "greeter to hand off to desktop",
                         30,
                     )
@@ -288,7 +265,7 @@ def run_installed_desktop_checks(args, disk_img, run_dir):
                     # 7. Session Lock (Super+L): wrong password stays locked, valid password unlocks back to desktop
                     mon.key("meta_l", "l")
                     wait_for(
-                        lambda: lock_unlock_visible(mon.pixels(sample)),
+                        lambda: session_submit_visible(mon.pixels(sample)),
                         "ext-session-lock-v1 lock screen card",
                         15,
                     )
@@ -297,7 +274,7 @@ def run_installed_desktop_checks(args, disk_img, run_dir):
                     # Wrong password rejected while locked
                     qmp_type_full(mon, WRONG_PASSWORD)
                     wait_for(
-                        lambda: lock_error_visible(mon.pixels(sample)),
+                        lambda: session_error_visible(mon.pixels(sample)),
                         "wrong-password alert on lock screen",
                         15,
                     )
@@ -306,7 +283,7 @@ def run_installed_desktop_checks(args, disk_img, run_dir):
                     # Valid password unlocks cleanly back to desktop
                     qmp_type_full(mon, TEST_PASSWORD)
                     wait_for(
-                        lambda: not lock_unlock_visible(mon.pixels(sample)),
+                        lambda: not session_submit_visible(mon.pixels(sample)),
                         "lock screen to unlock back to desktop",
                         20,
                     )
@@ -318,7 +295,7 @@ def run_installed_desktop_checks(args, disk_img, run_dir):
                     qmp_type_full(mon, 'printf "LANG=uk_UA.UTF-8\\nXKB_DEFAULT_LAYOUT=us,ua\\nXKB_DEFAULT_OPTIONS=grp:alt_shift_toggle\\n" > ~/.config/astraos/session.env')
                     qmp_type_full(mon, "astra-shell --ctl logout")
                     wait_for(
-                        lambda: greeter_signin_visible(mon.pixels(sample)),
+                        lambda: session_submit_visible(mon.pixels(sample)),
                         "greetd to return to astra-greeter after logout",
                         30,
                     )
@@ -327,7 +304,7 @@ def run_installed_desktop_checks(args, disk_img, run_dir):
                     # Log back in
                     qmp_type_full(mon, TEST_PASSWORD)
                     wait_for(
-                        lambda: not greeter_signin_visible(mon.pixels(sample)),
+                        lambda: not session_submit_visible(mon.pixels(sample)),
                         "relogin into UK desktop",
                         30,
                     )

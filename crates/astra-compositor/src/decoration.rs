@@ -378,7 +378,10 @@ impl Astra {
         self.needs_redraw = true;
     }
 
-    pub fn unmaximize_window(&mut self, surface: &ToplevelSurface) -> Option<Rectangle<i32, Logical>> {
+    pub fn unmaximize_window(
+        &mut self,
+        surface: &ToplevelSurface,
+    ) -> Option<Rectangle<i32, Logical>> {
         let restored = self
             .decorations
             .pre_maximize

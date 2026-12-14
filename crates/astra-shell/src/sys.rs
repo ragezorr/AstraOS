@@ -243,22 +243,6 @@ pub fn spawn_app(program: &str, args: &[&str]) {
     let _ = Command::new(program).args(args).spawn();
 }
 
-pub fn probe_clock() -> String {
-    Command::new("date")
-        .arg("+%H:%M")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "12:00".to_owned())
-}
-
-pub fn probe_date(locale: &str) -> String {
-    probe_local_clock(locale, false).1
-}
-
-
 pub fn probe_xkb_short() -> String {
     let raw = query_ctl("get-active-xkb")
         .filter(|s| !s.trim().is_empty())
@@ -556,9 +540,7 @@ pub fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
         if trimmed == "Video" || trimmed == "Settings" {
             break;
         }
-        let clean = trimmed
-            .trim_start_matches(['│', '├', '└', '─', ' '])
-            .trim();
+        let clean = trimmed.trim_start_matches(['│', '├', '└', '─', ' ']).trim();
         if clean == "Sinks:" {
             in_sinks = true;
             continue;
@@ -580,12 +562,7 @@ pub fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
         let Ok(id) = id_str.trim().parse::<u32>() else {
             continue;
         };
-        let name = tail
-            .split("[vol:")
-            .next()
-            .unwrap_or(tail)
-            .trim()
-            .to_owned();
+        let name = tail.split("[vol:").next().unwrap_or(tail).trim().to_owned();
         if !name.is_empty() {
             sinks.push(AudioSink { id, name, active });
         }

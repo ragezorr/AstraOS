@@ -180,7 +180,14 @@ fn resolve_icon_path_in_dirs(
 ) -> Option<PathBuf> {
     let stem = strip_known_ext(icon_name);
     let primary_cats = &["apps"];
-    let fallback_cats = &["categories", "devices", "places", "mimetypes", "actions", "status"];
+    let fallback_cats = &[
+        "categories",
+        "devices",
+        "places",
+        "mimetypes",
+        "actions",
+        "status",
+    ];
 
     // 1. Standard `hicolor` apps icons (where almost all third-party apps install official logos).
     for root in icon_roots {
@@ -391,12 +398,16 @@ mod tests {
         )
         .unwrap();
 
-        let found = resolve_icon_path_in_dirs("demo-app", &[icons_dir.clone()], &[pixmaps_dir.clone()]);
+        let found =
+            resolve_icon_path_in_dirs("demo-app", &[icons_dir.clone()], &[pixmaps_dir.clone()]);
         assert_eq!(found.as_deref(), Some(svg_path.as_path()));
 
         let decoded = load_icon_from_path(&svg_path).expect("svg icon decodes");
         assert!(decoded.width() > 0 && decoded.height() > 0);
-        assert!(!decoded.is_full_bleed(), "circle emblem must be framed onto AstraOS tile");
+        assert!(
+            !decoded.is_full_bleed(),
+            "circle emblem must be framed onto AstraOS tile"
+        );
 
         // Write a full-bleed square PNG into pixmaps and confirm priority + classification.
         let png_path = pixmaps_dir.join("square-app.png");
@@ -415,7 +426,10 @@ mod tests {
         let found_png = resolve_icon_path_in_dirs("square-app", &[icons_dir], &[pixmaps_dir]);
         assert_eq!(found_png.as_deref(), Some(png_path.as_path()));
         let decoded_png = load_icon_from_path(&png_path).expect("png icon decodes");
-        assert!(decoded_png.is_full_bleed(), "solid square icon must be clipped directly to AstraOS tile");
+        assert!(
+            decoded_png.is_full_bleed(),
+            "solid square icon must be clipped directly to AstraOS tile"
+        );
     }
 
     #[test]

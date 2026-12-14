@@ -137,14 +137,31 @@ def rgb_at(frame, x, y):
     return pixels[idx], pixels[idx + 1], pixels[idx + 2]
 
 
-def greeter_signin_visible(frame):
-    """Detect the centered astra-greeter Sign in button (#0088FF) inside the middle card."""
+def session_screen_card_bottom(height):
+    return height - max(height // 10, 68)
+
+
+def session_submit_visible(frame):
+    """Detect the accent button at the right of the bottom-center session card."""
     width, height, _ = frame
     cx = width // 2
-    for y in range(height // 2 + 80, height // 2 + 175, 4):
-        for x in range(cx - 100, cx + 101, 10):
+    bottom = session_screen_card_bottom(height)
+    for y in range(bottom - 130, bottom - 20, 4):
+        colors = (rgb_at(frame, x, y) for x in range(cx + 100, cx + 151, 5))
+        if sum(b >= 140 and b - g >= 53 and g - r >= 60 for r, g, b in colors) >= 6:
+            return True
+    return False
+
+
+def session_error_visible(frame):
+    """Detect the red icon in the alert at the bottom of the session card."""
+    width, height, _ = frame
+    cx = width // 2
+    bottom = session_screen_card_bottom(height)
+    for y in range(bottom - 84, bottom - 12, 2):
+        for x in range(cx - 150, cx - 125, 2):
             r, g, b = rgb_at(frame, x, y)
-            if r < 40 and g > 105 and b > 210:
+            if r > 185 and g < 90 and b < 95:
                 return True
     return False
 
@@ -374,18 +391,11 @@ def run_graphical_install(args, run_dir, profile, target_img, ovmf_vars, *, use_
 
 
 def wait_for_greeter_error(monitor, sample, timeout=15):
-    def red_alert_visible():
-        frame = monitor.pixels(sample)
-        width, height, _ = frame
-        cx = width // 2
-        for y in range(height // 2 + 130, height // 2 + 235, 2):
-            for x in range(cx - 170, cx + 170, 3):
-                r, g, b = rgb_at(frame, x, y)
-                if r > 190 and g < 85 and b < 85:
-                    return True
-        return False
-
-    wait_for(red_alert_visible, "greeter error alert after wrong password", timeout=timeout)
+    wait_for(
+        lambda: session_error_visible(monitor.pixels(sample)),
+        "greeter error alert after wrong password",
+        timeout=timeout,
+    )
 
 
 def run_installed_session(args, run_dir, profile, target_img, ovmf_vars):
@@ -418,7 +428,7 @@ def run_installed_session(args, run_dir, profile, target_img, ovmf_vars):
 
                     # Wait for greeter login card to appear over wallpaper
                     wait_for(
-                        lambda: greeter_signin_visible(monitor.pixels(sample)),
+                        lambda: session_submit_visible(monitor.pixels(sample)),
                         f"astra-greeter card ({lang})",
                         timeout=args.timeout,
                     )
@@ -438,7 +448,7 @@ def run_installed_session(args, run_dir, profile, target_img, ovmf_vars):
                         filename=str(run_dir / f"greeter-error-{lang}.png"),
                         format="png",
                     )
-                    assert greeter_signin_visible(monitor.pixels(sample)), (
+                    assert session_submit_visible(monitor.pixels(sample)), (
                         "greeter vanished on wrong password"
                     )
 
@@ -446,7 +456,7 @@ def run_installed_session(args, run_dir, profile, target_img, ovmf_vars):
                     qmp_type(monitor, TEST_PASSWORD, enter=True)
                     wait_for(
                         lambda: (
-                            not greeter_signin_visible(monitor.pixels(sample))
+                            not session_submit_visible(monitor.pixels(sample))
                             and desktop_center_dark(monitor.pixels(sample))
                         ),
                         f"greetd VT1 handoff to user session ({lang})",

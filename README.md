@@ -56,4 +56,23 @@ cargo build --locked -p astra-compositor -p astra-terminal
 ASTRA_TERMINAL="$PWD/target/debug/astra-terminal" target/debug/astra-compositor --nested
 ```
 
+## Astra Catalog
+
+Собери приложения и открой каталог в Wayland.
+
+```bash
+cargo build --workspace --locked
+target/debug/astra-ui-catalog --locale ru
+```
+
+В боковой панели находятся разделы. Выпадающий список и стрелки слева и справа переключают примеры и состояния. Тему и язык можно сменить в открытом каталоге. Кнопка масштаба переключает вписывание и 100%, при 100% кадр можно перетащить. В разделе элементов управления кнопка внизу открывает интерактивный стенд.
+
+```bash
+target/debug/astra-ui-catalog --list
+target/debug/astra-ui-catalog --entry dock-menu --locale uk --theme dark
+target/debug/astra-ui-catalog --entry wifi --locale ru --gallery-snapshot out/catalog-wifi.png
+```
+
+Общие виджеты рисуются через `astra-ui`. Кадры окон, попапов и меню приложений генерируются их штатными командами `--snapshot`. Каталог передаёт мастеру установки тестовые диски, а файловому менеджеру временную папку с примерами.
+
 Обработчики протоколов Wayland и перемещения окон адаптированы из примера [Smithay Smallvil](https://github.com/Smithay/smithay/tree/v0.7.0/smallvil). Лицензия находится в `crates/astra-compositor/LICENSE.smallvil`.

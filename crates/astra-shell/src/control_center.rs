@@ -2,11 +2,11 @@ use std::{cell::Cell, path::PathBuf, process::ExitCode};
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, App, Appearance, CONTROL_CENTER_RADIUS, Canvas, CcCircleSpec, CenterTileSpec,
-    Color, Event, Keysym, Metrics, PillSliderSpec, Pointer, PopoverSpec, Rect, Theme,
-    ThemeMode, UiIcon, WidgetId, channel, draw_cc_card, draw_cc_circle_button, draw_cc_pill_tile,
-    draw_cc_surface, draw_pill_slider, pill_slider_track, pill_slider_value_from_x,
-    render_offscreen, run_layer, slider_key_step,
+    A11yTree, Action, App, Appearance, Canvas, CcCircleSpec, CenterTileSpec, Color, Event, Keysym,
+    Metrics, PillSliderSpec, Pointer, PopoverSpec, Rect, Theme, ThemeMode, UiIcon, WidgetId,
+    channel, draw_cc_card, draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface,
+    draw_pill_slider, pill_slider_track, pill_slider_value_from_x, render_offscreen, run_layer,
+    slider_key_step,
 };
 
 use crate::{
@@ -295,8 +295,8 @@ impl App for ControlCenter {
         let panel_h = if self.error { 514 } else { 494 };
         let sheet = overlay_bounds(self.size, (panel_w, panel_h));
         self.sheet.set(sheet);
-        self.glass
-            .sync_radius(sheet, CONTROL_CENTER_RADIUS, appearance);
+        self.glass.sync_popover(sheet, appearance);
+        let appearance = self.glass.material(appearance);
         self.controls.begin_frame();
 
         let mut a11y = A11yTree::default();
@@ -435,9 +435,21 @@ impl App for ControlCenter {
             let media_y = np_rect.1 + np_rect.3 - 32;
             let mid_x = np_rect.0 + np_rect.2 / 2;
             let muted_media = theme.secondary;
-            canvas.icon(Rect(mid_x - 42, media_y, 20, 20), UiIcon::MediaPrev, muted_media);
-            canvas.icon(Rect(mid_x - 10, media_y, 20, 20), UiIcon::MediaPlay, muted_media);
-            canvas.icon(Rect(mid_x + 22, media_y, 20, 20), UiIcon::MediaNext, muted_media);
+            canvas.icon(
+                Rect(mid_x - 42, media_y, 20, 20),
+                UiIcon::MediaPrev,
+                muted_media,
+            );
+            canvas.icon(
+                Rect(mid_x - 10, media_y, 20, 20),
+                UiIcon::MediaPlay,
+                muted_media,
+            );
+            canvas.icon(
+                Rect(mid_x + 22, media_y, 20, 20),
+                UiIcon::MediaNext,
+                muted_media,
+            );
 
             // --- Right column row 3: 2 circular tiles (Window Overview, Screen Mirroring) ---
             let r3_y = inner.1 + 2 * (pill_h + gap);
@@ -574,7 +586,12 @@ impl App for ControlCenter {
             let mut d_state = self.controls.state(
                 Control::DisplaySlider,
                 Control::DisplaySlider.id(),
-                Rect(d_track.0 - 4, disp_slider_row.1, d_track.2 + 8, disp_slider_row.3),
+                Rect(
+                    d_track.0 - 4,
+                    disp_slider_row.1,
+                    d_track.2 + 8,
+                    disp_slider_row.3,
+                ),
                 self.brightness.is_some(),
             );
             d_state.pressed = self.brightness_preview.is_some();
@@ -604,8 +621,14 @@ impl App for ControlCenter {
                 Metrics::FONT_SECONDARY,
                 theme.text,
             );
-            let sound_slider_row = Rect(sound_rect.0 + 18, sound_rect.1 + 30, sound_rect.2 - 74, 24);
-            let mute_hit = Rect(sound_slider_row.0 - 2, sound_slider_row.1, 22, sound_slider_row.3);
+            let sound_slider_row =
+                Rect(sound_rect.0 + 18, sound_rect.1 + 30, sound_rect.2 - 74, 24);
+            let mute_hit = Rect(
+                sound_slider_row.0 - 2,
+                sound_slider_row.1,
+                22,
+                sound_slider_row.3,
+            );
             let _mute_state = self.controls.state(
                 Control::Mute,
                 Control::Mute.id(),
@@ -618,7 +641,12 @@ impl App for ControlCenter {
             let mut s_state = self.controls.state(
                 Control::VolumeSlider,
                 Control::VolumeSlider.id(),
-                Rect(s_track.0 - 4, sound_slider_row.1, s_track.2 + 8, sound_slider_row.3),
+                Rect(
+                    s_track.0 - 4,
+                    sound_slider_row.1,
+                    s_track.2 + 8,
+                    sound_slider_row.3,
+                ),
                 self.audio.available,
             );
             s_state.pressed = self.volume_preview.is_some();
@@ -681,12 +709,9 @@ impl App for ControlCenter {
             let settings_lbl = self.messages.get("shell-open-settings");
             let pill_w = 138;
             let footer_rect = Rect(inner.0 + (inner.2 - pill_w) / 2, footer_y, pill_w, 30);
-            let f_state = self.controls.state(
-                Control::Settings,
-                Control::Settings.id(),
-                footer_rect,
-                true,
-            );
+            let f_state =
+                self.controls
+                    .state(Control::Settings, Control::Settings.id(), footer_rect, true);
             draw_cc_card(canvas, footer_rect, 15, theme, appearance);
             if f_state.hovered || f_state.pressed {
                 canvas.alpha_rounded(

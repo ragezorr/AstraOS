@@ -181,10 +181,9 @@ impl Astra {
                                 let (_, maximized, _) =
                                     surface_title_and_states(toplevel.wl_surface());
                                 let initial_window_location = if maximized {
-                                    self.restore_window_for_drag(&toplevel, loc)
-                                        .unwrap_or_else(|| {
-                                            self.space.element_location(&window).unwrap_or_default()
-                                        })
+                                    self.restore_window_for_drag(&toplevel, loc).unwrap_or_else(
+                                        || self.space.element_location(&window).unwrap_or_default(),
+                                    )
                                 } else {
                                     self.space.element_location(&window).unwrap_or_default()
                                 };
@@ -344,9 +343,7 @@ impl Astra {
                 Some(Shortcut::Installer) => self.open_installer = true,
                 Some(Shortcut::Launcher) => self.open_launcher = true,
                 Some(Shortcut::Panel) => self.focus_shell_bar(crate::state::PANEL_NAMESPACE, true),
-                Some(Shortcut::Dock) => {
-                    self.focus_shell_bar(crate::dock::DOCK_NAMESPACE, true)
-                }
+                Some(Shortcut::Dock) => self.focus_shell_bar(crate::dock::DOCK_NAMESPACE, true),
                 Some(Shortcut::Lock) => self.open_lock = true,
                 Some(Shortcut::Hardware(action)) => self.handle_hardware_key(action),
                 Some(action @ (Shortcut::Close | Shortcut::Minimize)) => {

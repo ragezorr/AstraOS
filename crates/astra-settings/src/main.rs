@@ -113,7 +113,6 @@ struct SettingsHits {
     maximize_btn: Option<Rect>,
     // Appearance
     theme_seg: Option<Rect>,
-    glass_slider: Option<Rect>,
     motion_switch: Option<Rect>,
     transp_switch: Option<Rect>,
     colored_controls_switch: Option<Rect>,
@@ -274,7 +273,6 @@ struct SettingsApp {
     network: NetworkState,
     audio: AudioState,
     dragging_vol: bool,
-    dragging_glass: bool,
     dragging_dock_size: bool,
     dragging_dock_mag: bool,
 
@@ -362,7 +360,6 @@ impl SettingsApp {
             network,
             audio,
             dragging_vol: false,
-            dragging_glass: false,
             dragging_dock_size: false,
             dragging_dock_mag: false,
             banner: None,
@@ -602,21 +599,6 @@ impl SettingsApp {
             }
         }
 
-        if self.section == Section::Appearance
-            && matches!(
-                key.keysym,
-                Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End
-            )
-            && !self.appearance.reduced_transparency
-        {
-            let cur = f32::from(self.appearance.glass_intensity) / 100.0;
-            if let Some(next) = slider_key_step(cur, key.keysym, 0.05) {
-                self.appearance.glass_intensity = (next * 100.0).round() as u8;
-                self.save_appearance();
-                return self.action_for_state();
-            }
-        }
-
         if self.section == Section::Dock
             && matches!(
                 key.keysym,
@@ -692,15 +674,6 @@ impl SettingsApp {
                     self.menu.set_highlighted(hit, reduced);
                     return self.action_for_state();
                 }
-                if self.dragging_glass
-                    && let Some(sr) = h.glass_slider
-                {
-                    let val = (slider_value_from_x(sr, x) * 100.0).round() as u8;
-                    if val != self.appearance.glass_intensity {
-                        self.appearance.glass_intensity = val;
-                        let _ = self.appearance.save_user();
-                    }
-                }
                 if self.dragging_dock_size
                     && let Some(sr) = h.dock_size_slider
                 {
@@ -734,10 +707,6 @@ impl SettingsApp {
                 self.action_for_state()
             }
             Pointer::Release => {
-                if self.dragging_glass {
-                    self.dragging_glass = false;
-                    self.save_appearance();
-                }
                 if self.dragging_dock_size {
                     self.dragging_dock_size = false;
                     self.save_dock();
@@ -829,16 +798,6 @@ impl SettingsApp {
                     self.theme_seg_anim
                         .set_target(if dark { 1.0 } else { 0.0 }, reduced);
                     self.save_appearance();
-                    return self.action_for_state();
-                }
-                if let Some(sr) = h.glass_slider
-                    && sr.contains(x, y)
-                    && !self.appearance.reduced_transparency
-                {
-                    self.dragging_glass = true;
-                    self.appearance.glass_intensity =
-                        (slider_value_from_x(sr, x) * 100.0).round() as u8;
-                    let _ = self.appearance.save_user();
                     return self.action_for_state();
                 }
                 if h.motion_switch.is_some_and(|r| r.contains(x, y)) {
@@ -1320,7 +1279,7 @@ impl App for SettingsApp {
 
         match self.section {
             Section::Appearance => {
-                let card = Rect(main_x, y, main_w, 424);
+                let card = Rect(main_x, y, main_w, 278);
                 draw_settings_card(canvas, card, theme, appearance);
                 let ix = card.0 + 18;
                 let iw = card.2 - 36;
@@ -1357,72 +1316,9 @@ impl App for SettingsApp {
                 hits.theme_seg = Some(seg_r);
                 cy += 48;
                 draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
-                cy += 14;
-
-                // Row 2: Glass surface intensity slider
-                let glass_title = self.messages.get("settings-appearance-glass");
-                let glass_desc = self.messages.get("settings-appearance-glass-desc");
-                let glass_pct = format!("{}%", self.appearance.glass_intensity);
-                canvas.label(
-                    Rect(ix, cy, iw - 60, 20),
-                    &glass_title,
-                    Metrics::FONT_BODY,
-                    if appearance.reduced_transparency {
-                        theme.secondary
-                    } else {
-                        theme.text
-                    },
-                );
-                canvas.label(
-                    Rect(ix, cy + 20, iw - 60, 18),
-                    &glass_desc,
-                    Metrics::FONT_CAPTION,
-                    theme.secondary,
-                );
-                cy += 44;
-                let glass_r = Rect(ix, cy, iw, 34);
-                draw_slider(
-                    canvas,
-                    &mut a11y,
-                    glass_r,
-                    &SliderSpec {
-                        id: WidgetId(204),
-                        label: &glass_title,
-                        value: f32::from(self.appearance.glass_intensity) / 100.0,
-                        value_text: Some(&glass_pct),
-                        state: ControlState {
-                            pressed: self.dragging_glass,
-                            hovered: hovered(glass_r),
-                            disabled: appearance.reduced_transparency,
-                            ..Default::default()
-                        },
-                        pointer: self.pointer,
-                    },
-                    theme,
-                    appearance,
-                );
-                hits.glass_slider = Some(glass_r);
-                let clear_lbl = self.messages.get("settings-appearance-glass-clear");
-                let tinted_lbl = self.messages.get("settings-appearance-glass-tinted");
-                let tw =
-                    canvas.measure_text(&tinted_lbl, Face::Interface, Metrics::FONT_CAPTION) + 4;
-                canvas.label(
-                    Rect(ix, cy + 32, iw / 2, 16),
-                    &clear_lbl,
-                    Metrics::FONT_CAPTION,
-                    theme.secondary,
-                );
-                canvas.label(
-                    Rect(ix + iw - tw, cy + 32, tw, 16),
-                    &tinted_lbl,
-                    Metrics::FONT_CAPTION,
-                    theme.secondary,
-                );
-                cy += 58;
-                draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
                 cy += 12;
 
-                // Row 3: Reduced motion (right-aligned switch)
+                // Row 2: Reduced motion (right-aligned switch)
                 let mot_r = Rect(ix, cy, iw, 46);
                 let mot_title = self.messages.get("settings-appearance-motion");
                 let mot_desc = self.messages.get("settings-appearance-motion-desc");
@@ -1451,7 +1347,7 @@ impl App for SettingsApp {
                 draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
                 cy += 12;
 
-                // Row 4: Reduced transparency (right-aligned switch)
+                // Row 3: Reduced transparency (right-aligned switch)
                 let tr_r = Rect(ix, cy, iw, 46);
                 let tr_title = self.messages.get("settings-appearance-transparency");
                 let tr_desc = self.messages.get("settings-appearance-transparency-desc");
@@ -1480,7 +1376,7 @@ impl App for SettingsApp {
                 draw_settings_divider(canvas, Rect(ix, cy, iw, 1), theme);
                 cy += 12;
 
-                // Row 5: Window control style (glass plates vs colored traffic lights)
+                // Row 4: Window control style (glass plates vs colored traffic lights)
                 let cc_r = Rect(ix, cy, iw, 46);
                 let cc_title = self.messages.get("settings-appearance-colored-controls");
                 let cc_desc = self

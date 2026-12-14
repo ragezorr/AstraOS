@@ -326,14 +326,9 @@ impl App for LauncherApp {
                             Keysym::Up => LauncherDir::Up,
                             _ => LauncherDir::Down,
                         };
-                        if let Some(next) = move_launcher_selection(
-                            self.selected,
-                            self.page,
-                            total,
-                            cols,
-                            cap,
-                            dir,
-                        ) {
+                        if let Some(next) =
+                            move_launcher_selection(self.selected, self.page, total, cols, cap, dir)
+                        {
                             self.selected = Some(next);
                             self.keyboard_nav = true;
                             let target_page = next / cap;

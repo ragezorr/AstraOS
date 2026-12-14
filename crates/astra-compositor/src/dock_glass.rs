@@ -40,6 +40,17 @@ pub(crate) struct DockGlassSpec {
     pub(crate) corner_radius: u16,
     /// 0 = floating, 1 = bottom docked, 2 = left docked, 3 = right docked
     pub(crate) edge: u8,
+    pub(crate) dark: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BubbleArrowSpec {
+    /// 1 = bottom, 2 = left, 3 = right
+    pub(crate) edge: u8,
+    /// Position along the arrow edge relative to the body origin (logical px).
+    pub(crate) pos: i32,
+    pub(crate) width: u16,
+    pub(crate) length: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +59,129 @@ pub(crate) struct OverlayGlassSpec {
     masks: Vec<(Rectangle<i32, Logical>, u16)>,
     tone: i8,
     pub(crate) intensity: u8,
+    pub(crate) popup: bool,
+    pub(crate) dark: bool,
+    pub(crate) arrow: Option<BubbleArrowSpec>,
+}
+
+/// Perceptual tint ramp LUT matching smooth glass progression from clear to frosted.
+const GLASS_PACE: [f32; 21] = [
+    0.000, 0.048, 0.116, 0.174, 0.249, 0.314, 0.361, 0.398, 0.435, 0.469, 0.500, 0.587, 0.630,
+    0.666, 0.701, 0.739, 0.781, 0.827, 0.879, 0.931, 1.000,
+];
+
+fn glass_amount(intensity: u8) -> f32 {
+    let last = GLASS_PACE.len() - 1;
+    let x = (f32::from(intensity.min(100)) / 100.0) * last as f32;
+    let i = (x.floor() as usize).min(last - 1);
+    GLASS_PACE[i] + (x - i as f32) * (GLASS_PACE[i + 1] - GLASS_PACE[i])
+}
+
+fn glass_blend(amount: f32, clear: f32, middle: f32, tinted: f32) -> f32 {
+    let d0 = 2.0 * (middle - clear);
+    let d1 = 2.0 * (tinted - middle);
+    let mid = if d0 * d1 > 0.0 {
+        2.0 * d0 * d1 / (d0 + d1)
+    } else {
+        0.0
+    };
+    let upper = amount > 0.5;
+    let t = if upper {
+        2.0 * amount - 1.0
+    } else {
+        2.0 * amount
+    };
+    let y0 = if upper { middle } else { clear };
+    let y1 = if upper { tinted } else { middle };
+    let m0 = 0.5 * if upper { mid } else { d0 };
+    let m1 = 0.5 * if upper { d1 } else { mid };
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (2.0 * t3 - 3.0 * t2 + 1.0) * y0
+        + (t3 - 2.0 * t2 + t) * m0
+        + (3.0 * t2 - 2.0 * t3) * y1
+        + (t3 - t2) * m1
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GlassMaterial {
+    blur_sigma: f32,
+    bevel: f32,
+    depth: f32,
+    eta: f32,
+    profile: f32,
+    displacement: f32,
+    chroma: f32,
+    saturation: f32,
+    rim: f32,
+    tint: (f32, f32, f32, f32),
+}
+
+fn dock_material(spec: DockGlassSpec) -> GlassMaterial {
+    let amount = glass_amount(spec.intensity);
+    let blend = |c, m, t| glass_blend(amount, c, m, t);
+    let alpha = if spec.dark {
+        blend(0.12, 0.29, 0.50)
+    } else {
+        blend(0.16, 0.25, 0.53)
+    };
+    let val = if alpha > 0.0 {
+        if spec.dark {
+            blend(0.046, 0.110, 0.190) / alpha
+        } else {
+            blend(0.060, 0.150, 0.530) / alpha
+        }
+    } else {
+        0.0
+    };
+    GlassMaterial {
+        blur_sigma: blend(0.6, 1.0, 8.0),
+        bevel: 14.0,
+        depth: 16.0,
+        eta: 1.0 / 1.7,
+        profile: 2.5,
+        displacement: blend(36.0, 36.0, 0.0),
+        chroma: 0.0,
+        saturation: blend(1.4, 1.3, 1.0),
+        rim: 1.0,
+        tint: (val, val, val, alpha),
+    }
+}
+
+fn popup_material(dark: bool) -> GlassMaterial {
+    GlassMaterial {
+        blur_sigma: 6.0,
+        bevel: 14.0,
+        depth: 16.0,
+        eta: 1.0 / 1.7,
+        profile: 2.5,
+        displacement: 20.0,
+        chroma: 0.03,
+        saturation: 1.2,
+        rim: 1.0,
+        tint: if dark {
+            (0.17, 0.17, 0.19, 0.60)
+        } else {
+            (1.0, 1.0, 1.0, 0.60)
+        },
+    }
+}
+
+fn overlay_card_material(intensity: u8) -> GlassMaterial {
+    let amount = glass_amount(intensity);
+    let blend = |c, m, t| glass_blend(amount, c, m, t);
+    GlassMaterial {
+        blur_sigma: blend(0.8, 1.4, 8.0),
+        bevel: 14.0,
+        depth: 16.0,
+        eta: 1.0 / 1.7,
+        profile: 2.5,
+        displacement: blend(36.0, 36.0, 0.0),
+        chroma: 0.0,
+        saturation: blend(1.3, 1.22, 1.08),
+        rim: 0.0,
+        tint: (0.0, 0.0, 0.0, 0.0),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +206,64 @@ pub(crate) fn parse_overlay_glass_cmd(value: &str) -> Option<OverlayGlassCmd> {
     }
     let mut parts = value.split_whitespace().peekable();
     let namespace = parts.next()?;
+    if *parts.peek()? == "popup" {
+        parts.next();
+        let dark = match parts.next()? {
+            "dark" => true,
+            "light" => false,
+            _ => return None,
+        };
+        let x = parts.next()?.parse::<i32>().ok()?;
+        let y = parts.next()?.parse::<i32>().ok()?;
+        let w = parts.next()?.parse::<i32>().ok()?;
+        let h = parts.next()?.parse::<i32>().ok()?;
+        let radius = parts.next()?.parse::<u16>().ok()?;
+        if w < 24
+            || h < 24
+            || x < 0
+            || y < 0
+            || x.checked_add(w)? > 32768
+            || y.checked_add(h)? > 32768
+        {
+            return None;
+        }
+        let arrow = if let Some(edge_str) = parts.next() {
+            let edge = match edge_str {
+                "bottom" => 1,
+                "left" => 2,
+                "right" => 3,
+                "none" => 0,
+                _ => return None,
+            };
+            if edge > 0 {
+                let pos = parts.next()?.parse::<i32>().ok()?;
+                let width = parts.next()?.parse::<u16>().ok()?;
+                let length = parts.next()?.parse::<u16>().ok()?;
+                Some(BubbleArrowSpec {
+                    edge,
+                    pos,
+                    width,
+                    length,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if parts.next().is_some() {
+            return None;
+        }
+        return Some(OverlayGlassCmd::Set(OverlayGlassSpec {
+            namespace: namespace.to_owned(),
+            masks: vec![(Rectangle::new((x, y).into(), (w, h).into()), radius)],
+            tone: 0,
+            intensity: 50,
+            popup: true,
+            dark,
+            arrow,
+        }));
+    }
     let tone = match *parts.peek()? {
         "dark" => -1,
         "light" => 1,
@@ -121,6 +313,9 @@ pub(crate) fn parse_overlay_glass_cmd(value: &str) -> Option<OverlayGlassCmd> {
         masks,
         tone,
         intensity,
+        popup: false,
+        dark: tone < 0,
+        arrow: None,
     }))
 }
 
@@ -142,7 +337,10 @@ pub(crate) trait DockGlassRenderer: ImportAll + ImportMem + Sized {
 pub(crate) struct GlassRegion {
     masks: Vec<(Rectangle<i32, Physical>, u16)>,
     tone: i8,
+    popup: bool,
+    arrow: Option<BubbleArrowSpec>,
     body: Rectangle<i32, Physical>,
+    output_body: Rectangle<i32, Physical>,
     logical_size: Size<i32, Logical>,
     capture: Rectangle<i32, Physical>,
     scale: f64,
@@ -202,6 +400,7 @@ pub(crate) fn insert_overlay_backdrop<R: DockGlassRenderer>(
         intensity: spec.intensity,
         corner_radius: 0,
         edge: 0,
+        dark: spec.dark,
     };
     if let Some(element) = renderer.dock_backdrop(glass, region, &elements[behind..], dock_spec) {
         elements.insert(behind, OutputElement::DockGlass(element));
@@ -226,15 +425,38 @@ fn overlay_region(output: &Output, spec: &OverlayGlassSpec) -> Option<(Id, Glass
         masks.push((mask.to_physical_precise_round(scale), radius));
     }
     let body = masks.iter().map(|(r, _)| *r).reduce(Rectangle::merge)?;
+    let arrow_pad_l = spec
+        .arrow
+        .filter(|a| a.edge == 2)
+        .map_or(0, |a| i32::from(a.length));
+    let arrow_pad_r = spec
+        .arrow
+        .filter(|a| a.edge == 3)
+        .map_or(0, |a| i32::from(a.length));
+    let arrow_pad_b = spec
+        .arrow
+        .filter(|a| a.edge == 1)
+        .map_or(0, |a| i32::from(a.length));
+    let output_logical = Rectangle::new(
+        (rect.loc.x - arrow_pad_l, rect.loc.y).into(),
+        (
+            rect.size.w + arrow_pad_l + arrow_pad_r,
+            rect.size.h + arrow_pad_b,
+        )
+            .into(),
+    );
+    let mut output_abs = output_logical;
+    output_abs.loc += geometry.loc;
+    let output_body = output_abs.to_physical_precise_round(scale);
     let screen = Rectangle::from_size(
         output
             .current_transform()
             .transform_size(output.current_mode()?.size),
     );
-    let padding = (20.0 * scale).ceil() as i32;
+    let padding = (36.0 * scale).ceil() as i32;
     let capture = Rectangle::new(
-        body.loc - Point::from((padding, padding)),
-        body.size + Size::from((padding * 2, padding * 2)),
+        output_body.loc - Point::from((padding, padding)),
+        output_body.size + Size::from((padding * 2, padding * 2)),
     )
     .intersection(screen)?;
     Some((
@@ -242,8 +464,11 @@ fn overlay_region(output: &Output, spec: &OverlayGlassSpec) -> Option<(Id, Glass
         GlassRegion {
             masks,
             tone: spec.tone,
+            popup: spec.popup,
+            arrow: spec.arrow,
             body,
-            logical_size: rect.size,
+            output_body,
+            logical_size: output_logical.size,
             capture,
             scale,
         },
@@ -286,7 +511,7 @@ fn dock_region(output: &Output) -> Option<(Id, GlassRegion)> {
             .current_transform()
             .transform_size(output.current_mode()?.size),
     );
-    let padding = (20.0 * scale).ceil() as i32;
+    let padding = (36.0 * scale).ceil() as i32;
     let capture = Rectangle::new(
         body.loc - Point::from((padding, padding)),
         body.size + Size::from((padding * 2, padding * 2)),
@@ -297,7 +522,10 @@ fn dock_region(output: &Output) -> Option<(Id, GlassRegion)> {
         GlassRegion {
             masks: Vec::new(),
             tone: 0,
+            popup: false,
+            arrow: None,
             body,
+            output_body: body,
             logical_size: rect.size,
             capture,
             scale,
@@ -383,7 +611,7 @@ impl GlassCache {
                 &[
                     UniformName::new("capture_size", UniformType::_2f),
                     UniformName::new("output_scale", UniformType::_1f),
-                    UniformName::new("intensity", UniformType::_1f),
+                    UniformName::new("blur_sigma", UniformType::_1f),
                 ],
             )?),
         };
@@ -396,13 +624,25 @@ impl GlassCache {
                     UniformName::new("body_origin", UniformType::_2f),
                     UniformName::new("body_size", UniformType::_2f),
                     UniformName::new("output_scale", UniformType::_1f),
-                    UniformName::new("intensity", UniformType::_1f),
+                    UniformName::new("blur_sigma", UniformType::_1f),
                     UniformName::new("corner_radius", UniformType::_1f),
                     UniformName::new("dock_edge", UniformType::_1f),
                     UniformName::new("backdrop_tone", UniformType::_1f),
+                    UniformName::new("glass_bevel", UniformType::_1f),
+                    UniformName::new("glass_depth", UniformType::_1f),
+                    UniformName::new("glass_eta", UniformType::_1f),
+                    UniformName::new("glass_profile", UniformType::_1f),
+                    UniformName::new("glass_displacement", UniformType::_1f),
+                    UniformName::new("glass_chroma", UniformType::_1f),
+                    UniformName::new("glass_saturation", UniformType::_1f),
+                    UniformName::new("glass_rim", UniformType::_1f),
+                    UniformName::new("glass_tint", UniformType::_4f),
+                    UniformName::new("bubble_arrow", UniformType::_4f),
                 ],
             )?),
         };
+        let is_dock = region.masks.is_empty();
+        let output_phys = region.output_body;
         let patch = match patch {
             Some(patch) if patch.region == region => patch,
             other => {
@@ -417,8 +657,7 @@ impl GlassCache {
                     blur_h: renderer.create_buffer(Fourcc::Argb8888, capture_buf_size)?,
                     filtered: renderer.create_buffer(
                         Fourcc::Argb8888,
-                        region
-                            .body
+                        output_phys
                             .size
                             .to_logical(1)
                             .to_buffer(1, Transform::Normal),
@@ -459,6 +698,13 @@ impl GlassCache {
         }
         if changed || patch.spec != spec || patch.ready.is_none() {
             patch.spec = spec;
+            let material = if is_dock {
+                dock_material(spec)
+            } else if region.popup {
+                popup_material(spec.dark)
+            } else {
+                overlay_card_material(spec.intensity)
+            };
             let capture_rect = Rectangle::from_size(region.capture.size);
             let capture_source = capture_rect.to_f64().to_logical(1.0).to_buffer(
                 1.0,
@@ -485,26 +731,36 @@ impl GlassCache {
                             (region.capture.size.w as f32, region.capture.size.h as f32),
                         ),
                         Uniform::new("output_scale", region.scale as f32),
-                        Uniform::new("intensity", f32::from(spec.intensity) / 100.0),
+                        Uniform::new("blur_sigma", material.blur_sigma),
                     ],
                 )?;
                 let _ = frame.finish()?;
             }
             let mut target = renderer.bind(&mut patch.filtered)?;
-            let mut frame = renderer.render(&mut target, region.body.size, Transform::Normal)?;
-            frame.clear([0.0; 4].into(), &[Rectangle::from_size(region.body.size)])?;
-            // Share one horizontal pass and one cached texture. Draw the vertical
-            // pass only inside the masks, leaving the cleared gaps transparent.
+            let mut frame = renderer.render(&mut target, output_phys.size, Transform::Normal)?;
+            frame.clear([0.0; 4].into(), &[Rectangle::from_size(output_phys.size)])?;
             let dock = [(region.body, spec.corner_radius)];
-            let masks = if region.masks.is_empty() {
-                &dock[..]
+            let masks = if is_dock { &dock[..] } else { &region.masks };
+            let arrow_uniform = if let Some(arrow) = region.arrow {
+                (
+                    f32::from(arrow.edge),
+                    arrow.pos as f32 * region.scale as f32,
+                    f32::from(arrow.width) * region.scale as f32,
+                    f32::from(arrow.length) * region.scale as f32,
+                )
             } else {
-                &region.masks
+                (0.0, 0.0, 0.0, 0.0)
             };
             for &(body, radius) in masks {
                 let origin = body.loc - region.capture.loc;
-                let destination = Rectangle::new(body.loc - region.body.loc, body.size);
-                let source = Rectangle::new(origin, body.size)
+                let draw_phys = if region.arrow.is_some() {
+                    output_phys
+                } else {
+                    body
+                };
+                let draw_origin = draw_phys.loc - region.capture.loc;
+                let destination = Rectangle::new(draw_phys.loc - output_phys.loc, draw_phys.size);
+                let source = Rectangle::new(draw_origin, draw_phys.size)
                     .to_f64()
                     .to_logical(1.0)
                     .to_buffer(
@@ -516,7 +772,7 @@ impl GlassCache {
                     &patch.blur_h,
                     source,
                     destination,
-                    &[Rectangle::from_size(body.size)],
+                    &[Rectangle::from_size(draw_phys.size)],
                     &[],
                     Transform::Normal,
                     1.0,
@@ -529,10 +785,20 @@ impl GlassCache {
                         Uniform::new("body_origin", (origin.x as f32, origin.y as f32)),
                         Uniform::new("body_size", (body.size.w as f32, body.size.h as f32)),
                         Uniform::new("output_scale", region.scale as f32),
-                        Uniform::new("intensity", f32::from(spec.intensity) / 100.0),
+                        Uniform::new("blur_sigma", material.blur_sigma),
                         Uniform::new("corner_radius", f32::from(radius)),
                         Uniform::new("dock_edge", f32::from(spec.edge)),
                         Uniform::new("backdrop_tone", f32::from(region.tone)),
+                        Uniform::new("glass_bevel", material.bevel),
+                        Uniform::new("glass_depth", material.depth),
+                        Uniform::new("glass_eta", material.eta),
+                        Uniform::new("glass_profile", material.profile),
+                        Uniform::new("glass_displacement", material.displacement),
+                        Uniform::new("glass_chroma", material.chroma),
+                        Uniform::new("glass_saturation", material.saturation),
+                        Uniform::new("glass_rim", material.rim),
+                        Uniform::new("glass_tint", material.tint),
+                        Uniform::new("bubble_arrow", arrow_uniform),
                     ],
                 )?;
             }
@@ -547,7 +813,7 @@ impl GlassCache {
             ));
         }
         Ok(TextureRenderElement::from_texture_buffer(
-            region.body.loc.to_f64(),
+            output_phys.loc.to_f64(),
             patch.ready.as_ref().expect("filtered Dock backdrop"),
             None,
             None,
@@ -580,6 +846,26 @@ mod tests {
                 masks: vec![(Rectangle::new((8, 35).into(), (199, 258).into()), 14)],
                 tone: 0,
                 intensity: 100,
+                popup: false,
+                dark: false,
+                arrow: None,
+            }))
+        );
+        assert_eq!(
+            parse_overlay_glass_cmd("astra-dock-menu popup dark 100 500 160 120 12 bottom 80 14 8"),
+            Some(OverlayGlassCmd::Set(OverlayGlassSpec {
+                namespace: "astra-dock-menu".into(),
+                masks: vec![(Rectangle::new((100, 500).into(), (160, 120).into()), 12)],
+                tone: 0,
+                intensity: 50,
+                popup: true,
+                dark: true,
+                arrow: Some(BubbleArrowSpec {
+                    edge: 1,
+                    pos: 80,
+                    width: 14,
+                    length: 8,
+                }),
             }))
         );
         assert_eq!(
@@ -624,8 +910,10 @@ mod tests {
         for src in [horiz, vert] {
             assert!(src.contains("#version 100"));
             assert!(src.contains("for (int i = 1; i <= 12; i++)"));
-            assert!(src.contains("mix(mix(0.8, 1.4, min(2.0 * intensity, 1.0)), 8.0, frosted)"));
+            assert!(src.contains("uniform float blur_sigma;"));
         }
         assert!(vert.contains("blur_vertical("));
+        assert!(vert.contains("refracted_at("));
+        assert!(vert.contains("bubble_arrow"));
     }
 }

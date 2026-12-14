@@ -13,11 +13,10 @@ use std::{
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, AlertKind, App, Appearance, ButtonSpec, ButtonVariant, Canvas, Color,
-    ControlSize, ControlState, Event, Face, FocusManager, GlassStyle, Keysym, MenuItem, MenuState,
-    Metrics, Pointer, Rect, SelectSpec, ShadowLevel, TextFieldSpec, TextInputState, TextKeyResult,
-    Theme, ThemeMode, WidgetId, WindowOptions, channel, draw_alert, draw_button, draw_lock_clock,
-    draw_menu, draw_select, draw_text_field, render_offscreen,
+    A11yTree, Action, App, Appearance, Canvas, ControlState, Event, FocusManager, Keysym, MenuItem,
+    MenuState, Pointer, Rect, SessionAccount, SessionClock, SessionScreenHits, SessionScreenSpec,
+    TextInputState, TextKeyResult, Theme, ThemeMode, WidgetId, WindowOptions, channel, draw_menu,
+    draw_session_screen, render_offscreen, session_ids as ids,
 };
 use ipc::{AuthOutcome, UnixGreetdTransport, authenticate_and_start};
 
@@ -28,8 +27,8 @@ const LANGUAGES: &[(&str, &str)] = &[("en", "English"), ("uk", "Українсь
 
 const KEYMAPS: &[&str] = &["us", "us,ua", "us,ru", "ua", "ru"];
 
-#[derive(Clone, Debug)]
 enum GreeterMessage {
+    Clock(SessionClock),
     AuthFinished(AuthOutcome),
 }
 
@@ -42,30 +41,9 @@ enum OpenMenu {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct HitRegions {
-    language_select: Rect,
-    layout_select: Rect,
-    username_rect: Rect,
-    password_rect: Rect,
-    password_reveal: Option<Rect>,
-    signin_btn: Rect,
-    reboot_btn: Rect,
-    poweroff_btn: Rect,
+    screen: SessionScreenHits,
     menu_bounds: Option<Rect>,
     menu_rows: [Option<Rect>; 8],
-}
-
-mod ids {
-    use astra_ui::WidgetId;
-
-    pub const LANGUAGE: WidgetId = WidgetId(1);
-    pub const LAYOUT: WidgetId = WidgetId(2);
-    pub const USERNAME: WidgetId = WidgetId(3);
-    pub const PASSWORD: WidgetId = WidgetId(4);
-    pub const SIGNIN: WidgetId = WidgetId(5);
-    pub const REBOOT: WidgetId = WidgetId(6);
-    pub const POWEROFF: WidgetId = WidgetId(7);
-    pub const ALERT: WidgetId = WidgetId(8);
-    pub const MENU: WidgetId = WidgetId(9);
 }
 
 fn main() -> ExitCode {
@@ -158,7 +136,6 @@ fn main() -> ExitCode {
         session_cmd,
         sender,
     );
-    app.size = size;
     if show_error {
         app.username.set_text("danylo");
         app.error_message = Some(app.messages.get("greeter-err-auth-failed"));
@@ -184,6 +161,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    SessionClock::watch(app.sender.clone(), GreeterMessage::Clock);
     let title = app.messages.get("greeter-title");
     match astra_ui::run(
         WindowOptions {
@@ -249,7 +227,6 @@ impl SystemDefaults {
 }
 
 struct GreeterApp {
-    size: (i32, i32),
     appearance: Appearance,
     theme: Theme,
     language: String,
@@ -257,8 +234,7 @@ struct GreeterApp {
     keymap: String,
     keymap_changed: bool,
     messages: Messages,
-    clock: String,
-    date: String,
+    clock: SessionClock,
     session_cmd: String,
 
     username: TextInputState,
@@ -303,10 +279,8 @@ impl GreeterApp {
 
         notify_compositor_xkb(&defaults.keymap);
 
-        let date = probe_localized_date(&initial_lang);
         let focus = FocusManager::default();
         let app = Self {
-            size: DEFAULT_SIZE,
             appearance,
             theme,
             language: initial_lang,
@@ -314,8 +288,7 @@ impl GreeterApp {
             keymap: defaults.keymap,
             keymap_changed: false,
             messages,
-            clock: probe_clock_str("+%H:%M", "12:00"),
-            date,
+            clock: SessionClock::read(),
             session_cmd,
             username: TextInputState::new(&prefill, false),
             password: TextInputState::new("", true),
@@ -345,7 +318,6 @@ impl GreeterApp {
         self.language = lang.to_owned();
         self.language_changed = true;
         self.messages = Messages::new(lang);
-        self.date = probe_localized_date(lang);
     }
 
     fn set_keymap(&mut self, km: &str) {
@@ -368,7 +340,7 @@ impl GreeterApp {
     }
 
     fn open_language_menu(&mut self) {
-        let anchor = self.hits.borrow().language_select;
+        let anchor = self.hits.borrow().screen.language;
         let items = LANGUAGES
             .iter()
             .enumerate()
@@ -387,7 +359,7 @@ impl GreeterApp {
     }
 
     fn open_layout_menu(&mut self) {
-        let anchor = self.hits.borrow().layout_select;
+        let anchor = self.hits.borrow().screen.layout;
         let items = KEYMAPS
             .iter()
             .enumerate()
@@ -493,7 +465,7 @@ impl GreeterApp {
             pressed: self.pressed_widget == Some(id) && hovered && !disabled,
             focused: self.focus.borrow().is_focused(id) && self.window_focused,
             disabled,
-            loading: id == ids::SIGNIN && self.signing_in,
+            loading: false,
             hover_t: None,
             press_t: None,
             pointer: self.pointer,
@@ -505,31 +477,14 @@ impl GreeterApp {
         if self.menu.is_visible() && h.menu_bounds.is_some_and(|r| r.contains(x, y)) {
             return Some(ids::MENU);
         }
-        if h.language_select.contains(x, y) {
-            return Some(ids::LANGUAGE);
-        }
-        if h.layout_select.contains(x, y) {
-            return Some(ids::LAYOUT);
-        }
-        if h.username_rect.contains(x, y) {
-            return Some(ids::USERNAME);
-        }
-        if h.password_rect.contains(x, y) {
-            return Some(ids::PASSWORD);
-        }
-        if h.signin_btn.contains(x, y) {
-            return Some(ids::SIGNIN);
-        }
-        if h.reboot_btn.contains(x, y) {
-            return Some(ids::REBOOT);
-        }
-        if h.poweroff_btn.contains(x, y) {
-            return Some(ids::POWEROFF);
-        }
-        None
+        h.screen.widget_at(x, y)
     }
 
     fn activate_widget(&mut self, id: WidgetId, x: i32, y: i32) -> Action {
+        if self.signing_in {
+            return Action::Ignore;
+        }
+        self.blur_password(Some(id));
         if id == ids::LANGUAGE {
             self.focus.borrow_mut().focus(id);
             if self.open_menu == OpenMenu::Language {
@@ -551,7 +506,6 @@ impl GreeterApp {
             return Action::Animate;
         }
         if id == ids::USERNAME {
-            self.blur_password(Some(ids::USERNAME));
             self.focus.borrow_mut().focus(ids::USERNAME);
             return Action::Redraw;
         }
@@ -559,7 +513,8 @@ impl GreeterApp {
             if self
                 .hits
                 .borrow()
-                .password_reveal
+                .screen
+                .reveal
                 .is_some_and(|r| r.contains(x, y))
             {
                 self.password.toggle_reveal();
@@ -567,7 +522,7 @@ impl GreeterApp {
             self.focus.borrow_mut().focus(ids::PASSWORD);
             return Action::Redraw;
         }
-        if id == ids::SIGNIN {
+        if id == ids::SUBMIT {
             return self.submit_signin();
         }
         if id == ids::REBOOT {
@@ -600,10 +555,7 @@ impl App for GreeterApp {
             return Action::Close;
         }
         match event {
-            Event::Resize(w, h) => {
-                self.size = (w, h);
-                Action::Redraw
-            }
+            Event::Resize(..) => Action::Redraw,
             Event::Focus(focused) => {
                 self.window_focused = focused;
                 if !focused {
@@ -619,6 +571,10 @@ impl App for GreeterApp {
                 } else {
                     Action::Ignore
                 }
+            }
+            Event::Message(GreeterMessage::Clock(clock)) => {
+                self.clock = clock;
+                Action::Redraw
             }
             Event::Message(GreeterMessage::AuthFinished(outcome)) => {
                 self.signing_in = false;
@@ -687,8 +643,8 @@ impl App for GreeterApp {
                                 return Action::Redraw;
                             }
                             if h.menu_bounds.is_none_or(|b| !b.contains(x, y))
-                                && !h.language_select.contains(x, y)
-                                && !h.layout_select.contains(x, y)
+                                && !h.screen.language.contains(x, y)
+                                && !h.screen.layout.contains(x, y)
                             {
                                 self.open_menu = OpenMenu::None;
                                 self.menu.close();
@@ -767,10 +723,10 @@ impl App for GreeterApp {
                 }
 
                 match key.keysym {
-                    Keysym::Tab => {
+                    Keysym::Tab | Keysym::ISO_Left_Tab => {
                         let next = {
                             let mut focus = self.focus.borrow_mut();
-                            if mods.shift {
+                            if mods.shift || key.keysym == Keysym::ISO_Left_Tab {
                                 focus.tab_prev()
                             } else {
                                 focus.tab_next()
@@ -813,276 +769,55 @@ impl App for GreeterApp {
         if !self.ready_announced.replace(true) {
             println!("AstraOS Greeter ready");
         }
-        let (win_w, win_h) = canvas.logical_size();
         let theme = self.theme;
         let appearance = self.appearance;
         let mut a11y = self.a11y.borrow_mut();
         a11y.begin_frame();
-        self.focus.borrow_mut().begin_frame();
-
-        let mut hits = HitRegions::default();
-        canvas.showcase_wallpaper(Rect(0, 0, win_w, win_h), 0);
-        draw_lock_clock(
-            canvas,
-            Rect(0, 44, win_w, 108),
-            &self.clock,
-            &self.date,
-            theme,
-        );
-
-        let card_w = 388.min((win_w - 32).max(320));
-        let inner_w = (card_w - 48).max(200);
-        let err_lines = self.error_message.as_ref().map_or(0, |err| {
-            canvas
-                .wrap_text(
-                    err,
-                    (inner_w - 58).max(40),
-                    Face::Interface,
-                    Metrics::FONT_SECONDARY,
-                )
-                .len()
-        });
-        let err_box_h = if err_lines > 0 {
-            (err_lines as i32) * 18 + 24
-        } else {
-            0
-        };
-        let err_extra = if err_box_h > 0 { err_box_h + 12 } else { 0 };
-        let card_h = 378 + err_extra;
-        let card = Rect(0, 0, win_w, win_h).center_in(card_w, card_h);
-
-        let card_tint = if theme.is_dark() {
-            Color(28, 28, 32)
-        } else {
-            Color(250, 250, 252)
-        };
-        canvas.glass_surface(
-            card,
-            GlassStyle {
-                radius: Metrics::RADIUS_DIALOG,
-                tint: card_tint,
-                alpha: 224,
-                blur: 16,
-                elevated: true,
-                reduced_transparency: appearance.reduced_transparency,
-                refraction: true,
-                pointer: self.pointer,
-                shadow: ShadowLevel::Overlay,
-                sheen_intensity: 75,
+        {
+            let mut focus = self.focus.borrow_mut();
+            focus.begin_frame();
+            for id in [
+                ids::USERNAME,
+                ids::PASSWORD,
+                ids::SUBMIT,
+                ids::LANGUAGE,
+                ids::LAYOUT,
+                ids::REBOOT,
+                ids::POWEROFF,
+            ] {
+                focus.register(id, !self.signing_in);
             }
-            .with_appearance(appearance),
-            theme,
-        );
-
-        let inner = Rect(
-            card.0 + 24,
-            card.1 + 24,
-            (card.2 - 48).max(200),
-            (card.3 - 48).max(200),
-        );
-        canvas.label(
-            Rect(inner.0, inner.1, inner.2, 26),
-            &self.messages.get("greeter-title"),
-            Metrics::FONT_TITLE,
-            theme.text,
-        );
-        canvas.label(
-            Rect(inner.0, inner.1 + 28, inner.2, 20),
-            &self.messages.get("greeter-subtitle"),
-            Metrics::FONT_SECONDARY,
-            theme.secondary,
-        );
-
-        // Pre-password selectors: Language + XKB layout
-        let sel_w = (inner.2 - 12) / 2;
-        let lang_rect = Rect(inner.0, inner.1 + 58, sel_w, 60);
-        let lay_rect = Rect(inner.0 + sel_w + 12, inner.1 + 58, sel_w, 60);
-        self.focus
-            .borrow_mut()
-            .register(ids::LANGUAGE, !self.signing_in);
-        self.focus
-            .borrow_mut()
-            .register(ids::LAYOUT, !self.signing_in);
-
-        hits.language_select = draw_select(
-            canvas,
-            &mut a11y,
-            lang_rect,
-            &SelectSpec {
-                id: ids::LANGUAGE,
-                label: &self.messages.get("greeter-label-language"),
-                value: self.language_display(),
-                size: ControlSize::Default,
-                state: self.control_state(ids::LANGUAGE, lang_rect, self.signing_in),
-                open: self.open_menu == OpenMenu::Language,
-            },
-            theme,
-            appearance,
-        );
-        hits.layout_select = draw_select(
-            canvas,
-            &mut a11y,
-            lay_rect,
-            &SelectSpec {
-                id: ids::LAYOUT,
-                label: &self.messages.get("greeter-label-layout"),
-                value: &self.keymap,
-                size: ControlSize::Default,
-                state: self.control_state(ids::LAYOUT, lay_rect, self.signing_in),
-                open: self.open_menu == OpenMenu::Layout,
-            },
-            theme,
-            appearance,
-        );
-
-        // Fixed order: username -> password -> primary Sign In -> error
-        let user_rect = Rect(inner.0, inner.1 + 132, inner.2, 68);
-        let pass_rect = Rect(inner.0, inner.1 + 210, inner.2, 68);
-        let signin_rect = Rect(inner.0, inner.1 + 290, inner.2, Metrics::CONTROL_LARGE);
-
-        for id in [ids::USERNAME, ids::PASSWORD, ids::SIGNIN] {
-            self.focus.borrow_mut().register(id, !self.signing_in);
         }
-
-        draw_text_field(
+        let screen = draw_session_screen(
             canvas,
             &mut a11y,
-            user_rect,
-            &self.username,
-            &TextFieldSpec {
-                id: ids::USERNAME,
-                label: &self.messages.get("greeter-label-username"),
-                placeholder: &self.messages.get("greeter-placeholder-username"),
-                error: None,
-                size: ControlSize::Default,
-                focused: self.focus.borrow().is_focused(ids::USERNAME) && self.window_focused,
-                disabled: self.signing_in,
-                reveal_hovered: false,
+            &SessionScreenSpec {
+                time: &self.clock.time,
+                date: &self.clock.date(&self.language),
+                account: SessionAccount::SignIn {
+                    username: &self.username,
+                    placeholder: &self.messages.get("greeter-placeholder-username"),
+                },
+                password: &self.password,
+                password_placeholder: &self.messages.get("greeter-label-password"),
+                action: &self.messages.get("greeter-btn-signin"),
+                pending_action: &self.messages.get("greeter-btn-signing-in"),
+                error: self.error_message.as_deref(),
+                language: self.language_display(),
+                layout: &self.keymap,
+                reboot: &self.messages.get("greeter-btn-reboot"),
+                poweroff: &self.messages.get("greeter-btn-poweroff"),
+                busy: self.signing_in,
+                pointer: self.pointer,
             },
             theme,
             appearance,
+            |id, rect| self.control_state(id, rect, self.signing_in),
         );
-        let pass_rev = draw_text_field(
-            canvas,
-            &mut a11y,
-            pass_rect,
-            &self.password,
-            &TextFieldSpec {
-                id: ids::PASSWORD,
-                label: &self.messages.get("greeter-label-password"),
-                placeholder: &self.messages.get("greeter-placeholder-password"),
-                error: None,
-                size: ControlSize::Default,
-                focused: self.focus.borrow().is_focused(ids::PASSWORD) && self.window_focused,
-                disabled: self.signing_in,
-                reveal_hovered: self
-                    .hits
-                    .borrow()
-                    .password_reveal
-                    .is_some_and(|r| self.pointer.is_some_and(|(px, py)| r.contains(px, py))),
-            },
-            theme,
-            appearance,
-        );
-
-        let btn_label = if self.signing_in {
-            self.messages.get("greeter-btn-signing-in")
-        } else {
-            self.messages.get("greeter-btn-signin")
+        let mut hits = HitRegions {
+            screen,
+            ..HitRegions::default()
         };
-        draw_button(
-            canvas,
-            &mut a11y,
-            signin_rect,
-            &ButtonSpec {
-                id: ids::SIGNIN,
-                label: &btn_label,
-                variant: ButtonVariant::Primary,
-                size: ControlSize::Large,
-                icon: None,
-                state: self.control_state(ids::SIGNIN, signin_rect, self.signing_in),
-                spinner_tick: 0,
-            },
-            theme,
-            appearance,
-        );
-
-        if let Some(err) = &self.error_message {
-            draw_alert(
-                canvas,
-                &mut a11y,
-                Rect(
-                    inner.0,
-                    signin_rect.1 + signin_rect.3 + 12,
-                    inner.2,
-                    err_box_h.max(48),
-                ),
-                ids::ALERT,
-                AlertKind::Error,
-                err,
-                theme,
-            );
-        }
-
-        hits.username_rect = user_rect;
-        hits.password_rect = pass_rect;
-        hits.password_reveal = pass_rev;
-        hits.signin_btn = signin_rect;
-
-        // Corner power actions (bottom-right, over wallpaper)
-        let reboot_label = self.messages.get("greeter-btn-reboot");
-        let poweroff_label = self.messages.get("greeter-btn-poweroff");
-        let rb_w = (canvas.measure_text(&reboot_label, Face::Interface, Metrics::FONT_SECONDARY)
-            + 34)
-            .max(112);
-        let po_w = (canvas.measure_text(&poweroff_label, Face::Interface, Metrics::FONT_SECONDARY)
-            + 34)
-            .max(112);
-        let p_y = win_h - 20 - Metrics::CONTROL_DEFAULT;
-        let po_rect = Rect(win_w - 20 - po_w, p_y, po_w, Metrics::CONTROL_DEFAULT);
-        let rb_rect = Rect(po_rect.0 - 10 - rb_w, p_y, rb_w, Metrics::CONTROL_DEFAULT);
-
-        self.focus
-            .borrow_mut()
-            .register(ids::REBOOT, !self.signing_in);
-        self.focus
-            .borrow_mut()
-            .register(ids::POWEROFF, !self.signing_in);
-
-        draw_button(
-            canvas,
-            &mut a11y,
-            rb_rect,
-            &ButtonSpec {
-                id: ids::REBOOT,
-                label: &reboot_label,
-                variant: ButtonVariant::GlassOnDark,
-                size: ControlSize::Default,
-                icon: None,
-                state: self.control_state(ids::REBOOT, rb_rect, self.signing_in),
-                spinner_tick: 0,
-            },
-            theme,
-            appearance,
-        );
-        draw_button(
-            canvas,
-            &mut a11y,
-            po_rect,
-            &ButtonSpec {
-                id: ids::POWEROFF,
-                label: &poweroff_label,
-                variant: ButtonVariant::GlassOnDark,
-                size: ControlSize::Default,
-                icon: None,
-                state: self.control_state(ids::POWEROFF, po_rect, self.signing_in),
-                spinner_tick: 0,
-            },
-            theme,
-            appearance,
-        );
-        hits.reboot_btn = rb_rect;
-        hits.poweroff_btn = po_rect;
 
         if self.menu.is_visible()
             && let Some((bounds, rows)) =
@@ -1172,34 +907,6 @@ fn run_power_action(verb: &str) -> Result<(), String> {
         });
     }
     Ok(())
-}
-
-fn probe_clock_str(fmt: &str, fallback: &str) -> String {
-    Command::new("date")
-        .arg(fmt)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fallback.to_owned())
-}
-
-fn probe_localized_date(locale: &str) -> String {
-    Command::new("date")
-        .arg("+%w %d %m")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let text = String::from_utf8_lossy(&o.stdout);
-            let mut parts = text.split_whitespace();
-            let wd: usize = parts.next()?.parse().ok()?;
-            let day: u32 = parts.next()?.parse().ok()?;
-            let mo: usize = parts.next()?.parse().ok()?;
-            Some(astra_i18n::format_date_parts(locale, wd, day, mo))
-        })
-        .unwrap_or_else(|| "AstraOS".to_owned())
 }
 
 #[cfg(test)]

@@ -134,7 +134,14 @@ impl AppIconImage {
         ]
     }
 
-    fn sample_filtered(&self, sx: f32, sy: f32, step_x: f32, step_y: f32, clamp_trim: bool) -> [f32; 4] {
+    fn sample_filtered(
+        &self,
+        sx: f32,
+        sy: f32,
+        step_x: f32,
+        step_y: f32,
+        clamp_trim: bool,
+    ) -> [f32; 4] {
         if step_x.max(step_y) > 1.35 {
             let ox = step_x * 0.25;
             let oy = step_y * 0.25;
@@ -191,7 +198,12 @@ fn downsample_premul(src_w: u32, src_h: u32, src: &[u8], max_dim: u32) -> (u32, 
     (dst_w, dst_h, dst)
 }
 
-fn find_alpha_bbox(width: u32, height: u32, premul: &[u8], threshold: u8) -> Option<(u32, u32, u32, u32)> {
+fn find_alpha_bbox(
+    width: u32,
+    height: u32,
+    premul: &[u8],
+    threshold: u8,
+) -> Option<(u32, u32, u32, u32)> {
     let mut min_x = width;
     let mut min_y = height;
     let mut max_x = 0u32;
@@ -356,9 +368,7 @@ impl AppBadgeKind {
             || has_cat("2dgraphics")
         {
             Self::Graphics
-        } else if exec_l.contains("browser")
-            || icon_l.contains("browser")
-            || has_cat("webbrowser")
+        } else if exec_l.contains("browser") || icon_l.contains("browser") || has_cat("webbrowser")
         {
             Self::Browser
         } else if exec_l.contains("chat")
@@ -381,10 +391,7 @@ impl AppBadgeKind {
             Self::Clock
         } else if icon_l.contains("disk") || exec_l.contains("disk") {
             Self::Disk
-        } else if icon_l.contains("monitor")
-            || exec_l.contains("monitor")
-            || has_cat("monitor")
-        {
+        } else if icon_l.contains("monitor") || exec_l.contains("monitor") || has_cat("monitor") {
             Self::Monitor
         } else if icon_l.contains("store") || exec_l.contains("store") {
             Self::Store
@@ -522,13 +529,7 @@ impl Canvas<'_> {
 
     /// Paints a real application icon (`AppIconImage`) normalized into AstraOS's unified
     /// `38×38`-in-`44×44` rounded-square tile format with shared drop shadow and specular rim.
-    pub fn framed_app_icon(
-        &mut self,
-        rect: Rect,
-        icon: &AppIconImage,
-        opacity: f32,
-        theme: Theme,
-    ) {
+    pub fn framed_app_icon(&mut self, rect: Rect, icon: &AppIconImage, opacity: f32, theme: Theme) {
         let opacity = opacity.clamp(0.0, 1.0);
         if opacity <= 0.005 {
             return;
@@ -624,7 +625,12 @@ impl Canvas<'_> {
                         }
                     }
 
-                    blend_premul_rgba(self.pixels, (row_off + px as usize) * 4, sample, cov * opacity);
+                    blend_premul_rgba(
+                        self.pixels,
+                        (row_off + px as usize) * 4,
+                        sample,
+                        cov * opacity,
+                    );
                 }
             }
             return;
@@ -662,10 +668,10 @@ impl Canvas<'_> {
 
         let x0 = (left + (draw_x0 * scale).floor() as i32 - 1).max(self.clip.0);
         let y0 = (top + (draw_y0 * scale).floor() as i32 - 1).max(self.clip.1);
-        let x1 = (left + ((draw_x0 + draw_w) * scale).ceil() as i32 + 1)
-            .min(self.clip.0 + self.clip.2);
-        let y1 = (top + ((draw_y0 + draw_h) * scale).ceil() as i32 + 1)
-            .min(self.clip.1 + self.clip.3);
+        let x1 =
+            (left + ((draw_x0 + draw_w) * scale).ceil() as i32 + 1).min(self.clip.0 + self.clip.2);
+        let y1 =
+            (top + ((draw_y0 + draw_h) * scale).ceil() as i32 + 1).min(self.clip.1 + self.clip.3);
 
         let inner = TILE.inset(1, 1);
         let inner_hw = inner.2 as f32 * 0.5;
@@ -683,7 +689,8 @@ impl Canvas<'_> {
             for px in x0..x1 {
                 let art_x = ((px - left) as f32 + 0.5) / scale;
                 let dx = (art_x - inner_cx).abs();
-                let clip_cov = (0.5 - sdf_box(dx, dy, inner_hw, inner_hh, TILE_RADIUS - 1.0) * scale)
+                let clip_cov = (0.5
+                    - sdf_box(dx, dy, inner_hw, inner_hh, TILE_RADIUS - 1.0) * scale)
                     .clamp(0.0, 1.0);
                 if clip_cov <= 0.0 {
                     continue;
@@ -693,7 +700,12 @@ impl Canvas<'_> {
                 if sample[3] <= 0.01 {
                     continue;
                 }
-                blend_premul_rgba(self.pixels, (row_off + px as usize) * 4, sample, clip_cov * opacity);
+                blend_premul_rgba(
+                    self.pixels,
+                    (row_off + px as usize) * 4,
+                    sample,
+                    clip_cov * opacity,
+                );
             }
         }
     }
@@ -709,10 +721,18 @@ fn blend_premul_rgba(pixels: &mut [u8], idx: usize, src: [f32; 4], mul: f32) {
     let sg = (src[1] * mul).clamp(0.0, 255.0);
     let sb = (src[2] * mul).clamp(0.0, 255.0);
     let inv = (255.0 - sa) / 255.0;
-    pixels[idx] = (f32::from(pixels[idx]) * inv + sb).round().clamp(0.0, 255.0) as u8;
-    pixels[idx + 1] = (f32::from(pixels[idx + 1]) * inv + sg).round().clamp(0.0, 255.0) as u8;
-    pixels[idx + 2] = (f32::from(pixels[idx + 2]) * inv + sr).round().clamp(0.0, 255.0) as u8;
-    pixels[idx + 3] = (f32::from(pixels[idx + 3]) * inv + sa).round().clamp(0.0, 255.0) as u8;
+    pixels[idx] = (f32::from(pixels[idx]) * inv + sb)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    pixels[idx + 1] = (f32::from(pixels[idx + 1]) * inv + sg)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    pixels[idx + 2] = (f32::from(pixels[idx + 2]) * inv + sr)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    pixels[idx + 3] = (f32::from(pixels[idx + 3]) * inv + sa)
+        .round()
+        .clamp(0.0, 255.0) as u8;
 }
 
 struct IconArt<'a, 'b> {

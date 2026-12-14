@@ -14,16 +14,12 @@ use std::{cell::RefCell, path::PathBuf, process::ExitCode};
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, AlertKind, App, Appearance, ButtonSpec, ButtonVariant, Canvas, Color,
-    ControlSize, ControlState, Event, Face, GlassStyle, Keysym, MenuItem, MenuState, Pointer, Rect,
-    SelectSpec, ShadowLevel, TextFieldSpec, TextInputState, TextKeyResult, Theme, ThemeMode,
-    UiIcon, WidgetId, channel, draw_alert, draw_button, draw_lock_clock, draw_menu, draw_select,
-    draw_text_field, render_offscreen, run_lock,
+    A11yTree, Action, App, Appearance, Canvas, Color, ControlState, Event, FocusManager, Keysym,
+    MenuItem, MenuState, Pointer, Rect, SessionAccount, SessionClock, SessionScreenHits,
+    SessionScreenSpec, TextInputState, TextKeyResult, Theme, ThemeMode, WidgetId, channel,
+    draw_menu, draw_session_screen, render_offscreen, run_lock, session_ids as ids,
 };
-use sys::{
-    current_username, is_live_session, power_action, probe_clock, probe_date, send_ctl,
-    verify_user_password,
-};
+use sys::{current_username, is_live_session, power_action, send_ctl, verify_user_password};
 
 use launcher::run_launcher;
 use panel::run_panel;
@@ -240,6 +236,7 @@ fn main() -> ExitCode {
 // ---------------------------------------------------------------------------
 
 enum LockMsg {
+    Clock(SessionClock),
     AuthResult(bool),
 }
 
@@ -250,27 +247,19 @@ enum LockMenu {
     Layout,
 }
 
-#[derive(Default, Clone)]
+#[derive(Default)]
 struct LockHits {
-    password_field: Rect,
-    reveal_btn: Rect,
-    unlock_btn: Rect,
-    lang_btn: Rect,
-    layout_btn: Rect,
-    reboot_btn: Rect,
-    power_btn: Rect,
+    screen: SessionScreenHits,
     menu_rows: Vec<Rect>,
 }
 
 struct LockApp {
-    size: (i32, i32),
     appearance: Appearance,
     theme: Theme,
     locale: String,
     layout_idx: usize,
     messages: Messages,
-    clock: String,
-    date: String,
+    clock: SessionClock,
     username: String,
     password: TextInputState,
     checking: bool,
@@ -280,6 +269,9 @@ struct LockApp {
     open_menu: LockMenu,
     menu: MenuState,
     pointer: Option<(i32, i32)>,
+    pressed_widget: Option<WidgetId>,
+    window_focused: bool,
+    focus: RefCell<FocusManager>,
     hits: RefCell<LockHits>,
     announced: RefCell<bool>,
 }
@@ -296,20 +288,24 @@ impl LockApp {
             .next()
             .unwrap_or("en")
             .to_owned();
-        let layout_idx = match lang_code.as_str() {
+        let default_layout = match lang_code.as_str() {
             "uk" => 1,
             "ru" => 2,
             _ => 0,
         };
+        let layout_idx = sys::query_ctl("get-xkb")
+            .or_else(|| std::env::var("XKB_DEFAULT_LAYOUT").ok())
+            .and_then(|active| LAYOUTS.iter().position(|(code, _)| *code == active.trim()))
+            .unwrap_or(default_layout);
+        let mut focus = FocusManager::default();
+        focus.focus(ids::PASSWORD);
         Self {
-            size: (1280, 800),
             theme: Theme::for_mode(appearance.mode),
             appearance,
             locale: lang_code.clone(),
             layout_idx,
             messages: Messages::new(&lang_code),
-            clock: probe_clock(),
-            date: probe_date(&lang_code),
+            clock: SessionClock::read(),
             username: current_username(),
             password: TextInputState::new("", true),
             checking: false,
@@ -319,6 +315,9 @@ impl LockApp {
             open_menu: LockMenu::None,
             menu: MenuState::default(),
             pointer: None,
+            pressed_widget: None,
+            window_focused: true,
+            focus: RefCell::new(focus),
             hits: RefCell::new(LockHits::default()),
             announced: RefCell::new(false),
         }
@@ -328,6 +327,7 @@ impl LockApp {
         if self.checking {
             return Action::Ignore;
         }
+        self.password.on_blur();
         let pass = self.password.text().to_owned();
         let user = self.username.clone();
         let mock = self.mock_password.clone();
@@ -381,7 +381,6 @@ impl LockApp {
                 if let Some((code, _)) = LANGUAGES.get(idx) {
                     self.locale = (*code).to_owned();
                     self.messages = Messages::new(code);
-                    self.date = probe_date(code);
                 }
             }
             LockMenu::Layout => {
@@ -395,6 +394,34 @@ impl LockApp {
         self.open_menu = LockMenu::None;
         self.menu.close();
     }
+
+    fn activate_widget(&mut self, id: WidgetId) -> Action {
+        let screen = self.hits.borrow().screen;
+        match id {
+            ids::LANGUAGE => {
+                self.open_selector(LockMenu::Language, screen.language);
+                return Action::Animate;
+            }
+            ids::LAYOUT => {
+                self.open_selector(LockMenu::Layout, screen.layout);
+                return Action::Animate;
+            }
+            ids::PASSWORD | ids::SUBMIT => return self.submit_unlock(),
+            ids::REBOOT => power_action("reboot"),
+            ids::POWEROFF => power_action("poweroff"),
+            _ => return Action::Ignore,
+        }
+        Action::Redraw
+    }
+
+    fn set_focus(&mut self, id: Option<WidgetId>) {
+        if let Some(id) = id {
+            self.focus.borrow_mut().focus(id);
+        }
+        if id != Some(ids::PASSWORD) {
+            self.password.on_blur();
+        }
+    }
 }
 
 impl App for LockApp {
@@ -402,13 +429,22 @@ impl App for LockApp {
 
     fn event(&mut self, event: Event<Self::Message>) -> Action {
         match event {
-            Event::Resize(w, h) => {
-                self.size = (w, h);
+            Event::Resize(..) => Action::Redraw,
+            Event::Focus(focused) => {
+                self.window_focused = focused;
+                if !focused {
+                    self.password.on_blur();
+                    self.pressed_widget = None;
+                }
                 Action::Redraw
             }
             Event::AppearanceChanged(a) => {
                 self.appearance = a;
                 self.theme = Theme::for_mode(a.mode);
+                Action::Redraw
+            }
+            Event::Message(LockMsg::Clock(clock)) => {
+                self.clock = clock;
                 Action::Redraw
             }
             Event::Message(LockMsg::AuthResult(ok)) => {
@@ -420,6 +456,7 @@ impl App for LockApp {
                     self.password.set_text("");
                     self.password.on_blur();
                     self.error = Some(self.messages.get("shell-lock-invalid"));
+                    self.set_focus(Some(ids::PASSWORD));
                     Action::Redraw
                 }
             }
@@ -432,15 +469,26 @@ impl App for LockApp {
                         .menu_rows
                         .iter()
                         .position(|r| r.contains(x, y));
-                    self.menu.set_highlighted(hit, true);
-                    return Action::Redraw;
+                    self.menu
+                        .set_highlighted(hit, self.appearance.reduced_motion);
+                    return Action::Animate;
                 }
                 Action::Redraw
             }
-            Event::Pointer(Pointer::Press | Pointer::SecondaryPress, x, y) => {
-                let h = self.hits.borrow().clone();
+            Event::Pointer(Pointer::Leave, ..) => {
+                self.pointer = None;
+                self.pressed_widget = None;
+                Action::Redraw
+            }
+            Event::Pointer(Pointer::Press, x, y) if !self.checking => {
                 if self.menu.is_visible() {
-                    if let Some(idx) = h.menu_rows.iter().position(|r| r.contains(x, y)) {
+                    let row = self
+                        .hits
+                        .borrow()
+                        .menu_rows
+                        .iter()
+                        .position(|r| r.contains(x, y));
+                    if let Some(idx) = row {
                         self.apply_menu_choice(idx);
                     } else {
                         self.open_menu = LockMenu::None;
@@ -448,35 +496,27 @@ impl App for LockApp {
                     }
                     return Action::Redraw;
                 }
-                if h.reveal_btn.contains(x, y) {
-                    self.password.toggle_reveal();
-                    return Action::Redraw;
-                }
-                if h.unlock_btn.contains(x, y) {
-                    return self.submit_unlock();
-                }
-                if h.lang_btn.contains(x, y) {
-                    self.open_selector(LockMenu::Language, h.lang_btn);
-                    return Action::Redraw;
-                }
-                if h.layout_btn.contains(x, y) {
-                    self.open_selector(LockMenu::Layout, h.layout_btn);
-                    return Action::Redraw;
-                }
-                if h.reboot_btn.contains(x, y) {
-                    power_action("reboot");
-                    return Action::Redraw;
-                }
-                if h.power_btn.contains(x, y) {
-                    power_action("poweroff");
-                    return Action::Redraw;
-                }
-                if !h.password_field.contains(x, y) {
-                    self.password.on_blur();
+                let id = self.hits.borrow().screen.widget_at(x, y);
+                self.pressed_widget = id;
+                self.set_focus(id);
+                Action::Redraw
+            }
+            Event::Pointer(Pointer::Release, x, y) if !self.checking => {
+                let screen = self.hits.borrow().screen;
+                let pressed = self.pressed_widget.take();
+                if let Some(id) = pressed
+                    && screen.widget_at(x, y) == Some(id)
+                {
+                    if id != ids::PASSWORD {
+                        return self.activate_widget(id);
+                    }
+                    if screen.reveal.is_some_and(|r| r.contains(x, y)) {
+                        self.password.toggle_reveal();
+                    }
                 }
                 Action::Redraw
             }
-            Event::Key(key, mods) => {
+            Event::Key(key, mods) if !self.checking => {
                 if self.menu.is_visible() {
                     return match key.keysym {
                         Keysym::Escape => {
@@ -486,11 +526,15 @@ impl App for LockApp {
                         }
                         Keysym::Up | Keysym::ISO_Left_Tab => {
                             self.menu.move_up();
-                            Action::Redraw
+                            Action::Animate
                         }
                         Keysym::Down | Keysym::Tab => {
-                            self.menu.move_down();
-                            Action::Redraw
+                            if mods.shift && key.keysym == Keysym::Tab {
+                                self.menu.move_up();
+                            } else {
+                                self.menu.move_down();
+                            }
+                            Action::Animate
                         }
                         Keysym::Return | Keysym::KP_Enter | Keysym::space => {
                             if let Some(idx) = self.menu.highlighted {
@@ -501,8 +545,24 @@ impl App for LockApp {
                         _ => Action::Ignore,
                     };
                 }
-                if matches!(key.keysym, Keysym::Return | Keysym::KP_Enter) {
-                    return self.submit_unlock();
+                if matches!(key.keysym, Keysym::Tab | Keysym::ISO_Left_Tab) {
+                    let next = if mods.shift || key.keysym == Keysym::ISO_Left_Tab {
+                        self.focus.borrow_mut().tab_prev()
+                    } else {
+                        self.focus.borrow_mut().tab_next()
+                    };
+                    self.set_focus(next);
+                    return Action::Redraw;
+                }
+                let focused = self.focus.borrow().current();
+                if let Some(id) = focused
+                    && (matches!(key.keysym, Keysym::Return | Keysym::KP_Enter)
+                        || (key.keysym == Keysym::space && id != ids::PASSWORD))
+                {
+                    return self.activate_widget(id);
+                }
+                if focused != Some(ids::PASSWORD) {
+                    return Action::Ignore;
                 }
                 match self.password.handle_key(&key, mods) {
                     TextKeyResult::Changed => {
@@ -514,8 +574,10 @@ impl App for LockApp {
                     _ => Action::Ignore,
                 }
             }
-            Event::Paste(text) => {
-                self.password.insert_str(&text);
+            Event::Paste(text)
+                if !self.checking && self.focus.borrow().is_focused(ids::PASSWORD) =>
+            {
+                self.password.paste(&text);
                 self.error = None;
                 Action::Redraw
             }
@@ -534,259 +596,70 @@ impl App for LockApp {
         if !self.announced.replace(true) {
             println!("AstraOS Lock ready");
         }
-        let (w, h) = self.size;
         let theme = self.theme;
         let appearance = self.appearance;
-        let dark = theme.is_dark();
         let mut a11y = A11yTree::default();
-        let hovered = |r: Rect| self.pointer.is_some_and(|(x, y)| r.contains(x, y));
-
-        canvas.showcase_wallpaper(Rect(0, 0, w, h), 0);
-        // Lock Screen large clock & date in upper third
-        draw_lock_clock(canvas, Rect(0, 52, w, 108), &self.clock, &self.date, theme);
-
-        let card_w = 400.min(w - 32);
-        let err_h = if self.error.is_some() { 50 } else { 0 };
-        let card_h = 360 + err_h;
-        let card = Rect((w - card_w) / 2, (h - card_h) / 2, card_w, card_h);
-        canvas.glass_surface(
-            card,
-            GlassStyle {
-                radius: 26,
-                tint: if dark {
-                    Color(28, 30, 38)
-                } else {
-                    Color(250, 251, 255)
-                },
-                alpha: if dark { 218 } else { 224 },
-                blur: 14,
-                elevated: true,
-                reduced_transparency: appearance.reduced_transparency,
-                refraction: true,
-                pointer: self.pointer,
-                shadow: ShadowLevel::Overlay,
-                sheen_intensity: 85,
+        {
+            let mut focus = self.focus.borrow_mut();
+            focus.begin_frame();
+            for id in [
+                ids::PASSWORD,
+                ids::SUBMIT,
+                ids::LANGUAGE,
+                ids::LAYOUT,
+                ids::REBOOT,
+                ids::POWEROFF,
+            ] {
+                focus.register(id, !self.checking);
             }
-            .with_appearance(appearance),
-            theme,
-        );
-
-        let ix = card.0 + 24;
-        let iw = card.2 - 48;
-        let mut y = card.1 + 24;
-
-        // Top lock emblem + title + user
-        canvas.icon(
-            Rect(card.0 + (card.2 - 20) / 2, y, 20, 20),
-            UiIcon::Lock,
-            theme.accent,
-        );
-        y += 28;
-        let title = self.messages.get("shell-lock-title");
-        let tw = canvas.measure_text(&title, Face::Interface, 18);
-        canvas.text(
-            Rect(card.0 + (card.2 - tw) / 2, y, tw + 4, 24),
-            &title,
-            Face::Interface,
-            18,
-            theme.text,
-        );
-        y += 26;
-        let uw = canvas.measure_text(&self.username, Face::Interface, 14);
-        canvas.text(
-            Rect(card.0 + (card.2 - uw) / 2, y, uw + 4, 20),
-            &self.username,
-            Face::Interface,
-            14,
-            theme.secondary,
-        );
-        y += 30;
-
-        // Language + Layout row above password (54px height includes top label + 32px pill)
-        let half = (iw - 8) / 2;
-        let lang_r = Rect(ix, y, half, 54);
-        let layout_r = Rect(ix + half + 8, y, half, 54);
-        let lang_title = self.messages.get("shell-lock-language");
-        let layout_title = self.messages.get("shell-lock-layout");
-        let lang_lbl = LANGUAGES
-            .iter()
-            .find(|(c, _)| *c == self.locale)
-            .map(|(_, l)| *l)
-            .unwrap_or("English");
-        let layout_lbl = LAYOUTS[self.layout_idx].1;
-        draw_select(
-            canvas,
-            &mut a11y,
-            lang_r,
-            &SelectSpec {
-                id: WidgetId(60),
-                label: &lang_title,
-                value: lang_lbl,
-                size: ControlSize::Default,
-                open: self.open_menu == LockMenu::Language,
-                state: ControlState {
-                    hovered: hovered(lang_r),
-                    ..Default::default()
-                },
-            },
-            theme,
-            appearance,
-        );
-        draw_select(
-            canvas,
-            &mut a11y,
-            layout_r,
-            &SelectSpec {
-                id: WidgetId(61),
-                label: &layout_title,
-                value: layout_lbl,
-                size: ControlSize::Default,
-                open: self.open_menu == LockMenu::Layout,
-                state: ControlState {
-                    hovered: hovered(layout_r),
-                    ..Default::default()
-                },
-            },
-            theme,
-            appearance,
-        );
-        y += 66;
-
-        // Password field
-        let pass_r = Rect(ix, y, iw, 40);
-        let reveal_r = Rect(pass_r.0 + pass_r.2 - 36, pass_r.1 + 4, 32, 32);
-        let pass_ph = self.messages.get("shell-lock-password");
-        draw_text_field(
-            canvas,
-            &mut a11y,
-            pass_r,
-            &self.password,
-            &TextFieldSpec {
-                id: WidgetId(62),
-                label: "",
-                placeholder: &pass_ph,
-                error: None,
-                size: ControlSize::Large,
-                focused: !self.menu.is_visible(),
-                disabled: self.checking,
-                reveal_hovered: hovered(reveal_r),
-            },
-            theme,
-            appearance,
-        );
-        y += 52;
-
-        if let Some(err) = &self.error {
-            draw_alert(
-                canvas,
-                &mut a11y,
-                Rect(ix, y, iw, 40),
-                WidgetId(63),
-                AlertKind::Error,
-                err,
-                theme,
-            );
-            y += 50;
         }
-
-        let unlock_r = Rect(ix, y, iw, 40);
-        let btn_lbl = if self.checking {
-            self.messages.get("shell-lock-checking")
-        } else {
-            self.messages.get("shell-lock-unlock")
-        };
-        draw_button(
+        let lang = LANGUAGES
+            .iter()
+            .find(|(code, _)| *code == self.locale)
+            .map_or("English", |(_, label)| *label);
+        let screen = draw_session_screen(
             canvas,
             &mut a11y,
-            unlock_r,
-            &ButtonSpec {
-                id: WidgetId(64),
-                label: &btn_lbl,
-                variant: ButtonVariant::Primary,
-                size: ControlSize::Large,
-                icon: None,
-                state: ControlState {
-                    hovered: hovered(unlock_r),
-                    loading: self.checking,
-                    ..Default::default()
+            &SessionScreenSpec {
+                time: &self.clock.time,
+                date: &self.clock.date(&self.locale),
+                account: SessionAccount::Locked {
+                    username: &self.username,
+                    status: &self.messages.get("shell-lock-title"),
                 },
-                spinner_tick: 0,
+                password: &self.password,
+                password_placeholder: &self.messages.get("shell-lock-password"),
+                action: &self.messages.get("shell-lock-unlock"),
+                pending_action: &self.messages.get("shell-lock-checking"),
+                error: self.error.as_deref(),
+                language: lang,
+                layout: LAYOUTS[self.layout_idx].1,
+                reboot: &self.messages.get("shell-reboot"),
+                poweroff: &self.messages.get("shell-poweroff"),
+                busy: self.checking,
+                pointer: self.pointer,
             },
             theme,
             appearance,
-        );
-
-        // Corner power controls (bottom-right)
-        let reboot_lbl = self.messages.get("shell-reboot");
-        let power_lbl = self.messages.get("shell-poweroff");
-        let rw = (canvas.measure_text(&reboot_lbl, Face::Interface, 14) + 60).max(124);
-        let pw = (canvas.measure_text(&power_lbl, Face::Interface, 14) + 60).max(124);
-        let power_r = Rect(w - pw - 20, h - 52, pw, 36);
-        let reboot_r = Rect(power_r.0 - rw - 10, h - 52, rw, 36);
-        draw_button(
-            canvas,
-            &mut a11y,
-            reboot_r,
-            &ButtonSpec {
-                id: WidgetId(65),
-                label: &reboot_lbl,
-                variant: ButtonVariant::GlassOnDark,
-                size: ControlSize::Default,
-                icon: Some(UiIcon::Reboot),
-                state: ControlState {
-                    hovered: hovered(reboot_r),
+            |id, rect| {
+                let hovered = self.pointer.is_some_and(|(x, y)| rect.contains(x, y));
+                ControlState {
+                    hovered,
+                    pressed: hovered && self.pressed_widget == Some(id),
+                    focused: self.window_focused && self.focus.borrow().is_focused(id),
+                    disabled: self.checking,
+                    pointer: self.pointer,
                     ..Default::default()
-                },
-                spinner_tick: 0,
+                }
             },
-            theme,
-            appearance,
         );
-        draw_button(
-            canvas,
-            &mut a11y,
-            power_r,
-            &ButtonSpec {
-                id: WidgetId(66),
-                label: &power_lbl,
-                variant: ButtonVariant::GlassOnDark,
-                size: ControlSize::Default,
-                icon: Some(UiIcon::Power),
-                state: ControlState {
-                    hovered: hovered(power_r),
-                    ..Default::default()
-                },
-                spinner_tick: 0,
-            },
-            theme,
-            appearance,
-        );
-
         let menu_rows = if self.menu.is_visible() {
-            draw_menu(
-                canvas,
-                &mut a11y,
-                WidgetId(70),
-                &self.menu,
-                theme,
-                appearance,
-            )
-            .map(|(_, rows)| rows)
-            .unwrap_or_default()
+            draw_menu(canvas, &mut a11y, ids::MENU, &self.menu, theme, appearance)
+                .map_or_else(Vec::new, |(_, rows)| rows)
         } else {
             Vec::new()
         };
-
-        *self.hits.borrow_mut() = LockHits {
-            password_field: pass_r,
-            reveal_btn: reveal_r,
-            unlock_btn: unlock_r,
-            lang_btn: lang_r,
-            layout_btn: layout_r,
-            reboot_btn: reboot_r,
-            power_btn: power_r,
-            menu_rows,
-        };
+        *self.hits.borrow_mut() = LockHits { screen, menu_rows };
     }
 }
 
@@ -809,6 +682,7 @@ fn run_lock_screen(
         let _ = surface.save_png(&path);
         return ExitCode::SUCCESS;
     }
+    SessionClock::watch(app.tx.clone(), LockMsg::Clock);
     match run_lock(app, rx) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -825,6 +699,55 @@ fn draw_astra_wallpaper(canvas: &mut Canvas<'_>, w: i32, h: i32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use astra_ui::{KeyEvent, Modifiers};
+
+    #[test]
+    fn lock_keyboard_focus_remasks_password_and_reaches_language_menu() {
+        let (tx, _rx) = channel::channel();
+        let mut lock = LockApp::new(Appearance::default(), "en", None, tx);
+        render_offscreen(640, 480, 1, |canvas| lock.draw(canvas)).unwrap();
+
+        let key = |keysym| {
+            Event::Key(
+                KeyEvent {
+                    raw_code: 0,
+                    keysym,
+                    utf8: None,
+                    time: 0,
+                },
+                Modifiers::default(),
+            )
+        };
+        assert_eq!(lock.focus.borrow().current(), Some(ids::PASSWORD));
+        lock.password.set_text("sample");
+        lock.password.toggle_reveal();
+        lock.event(key(Keysym::Tab));
+        assert_eq!(lock.focus.borrow().current(), Some(ids::SUBMIT));
+        assert!(!lock.password.revealed);
+        lock.event(Event::Paste("ignored".to_owned()));
+        assert_eq!(lock.password.text(), "sample");
+
+        lock.event(key(Keysym::Tab));
+        assert_eq!(lock.focus.borrow().current(), Some(ids::LANGUAGE));
+        lock.event(key(Keysym::Return));
+        assert!(lock.menu.is_visible());
+        lock.event(key(Keysym::Down));
+        lock.event(key(Keysym::Down));
+        lock.event(key(Keysym::Return));
+        assert_eq!(lock.locale, "uk");
+        assert!(!lock.menu.is_visible());
+
+        lock.event(key(Keysym::ISO_Left_Tab));
+        lock.event(key(Keysym::ISO_Left_Tab));
+        assert_eq!(lock.focus.borrow().current(), Some(ids::PASSWORD));
+        lock.event(Event::Message(LockMsg::AuthResult(false)));
+        assert!(lock.error.is_some());
+        assert!(lock.password.text().is_empty());
+        assert!(matches!(
+            lock.event(Event::Message(LockMsg::AuthResult(true))),
+            Action::Close
+        ));
+    }
 
     #[test]
     fn renders_all_shell_modes_across_locales_and_themes() {

@@ -548,7 +548,74 @@ impl<'a> Canvas<'a> {
         (self.width / self.scale, self.height / self.scale)
     }
 
-    /// Clears the entire frame before drawing.
+    /// Draws premultiplied BGRA pixels into a logical rectangle, clipped to the canvas.
+    pub fn draw_pixels(&mut self, rect: Rect, size: (i32, i32), pixels: &[u8]) {
+        let (w, h) = size;
+        if rect.2 <= 0
+            || rect.3 <= 0
+            || w <= 0
+            || h <= 0
+            || (w as usize)
+                .checked_mul(h as usize)
+                .and_then(|n| n.checked_mul(4))
+                != Some(pixels.len())
+        {
+            return;
+        }
+        let s = self.scale;
+        let target = Rect(rect.0 * s, rect.1 * s, rect.2 * s, rect.3 * s);
+        let clip = target.intersection(self.clip);
+        let same_size = (target.2, target.3) == size;
+        let x_step = w as f32 / target.2 as f32;
+        let y_step = h as f32 / target.3 as f32;
+        let pixel = |x, y| {
+            let offset = (y as usize * w as usize + x as usize) * 4;
+            &pixels[offset..offset + 4]
+        };
+        for y in clip.1..clip.1 + clip.3 {
+            let py = ((y - target.1) as f32 + 0.5) * y_step - 0.5;
+            let py = py.clamp(0.0, (h - 1) as f32);
+            let y0 = py as i32;
+            let y1 = (y0 + 1).min(h - 1);
+            let wy = (py.fract() * 256.0).round() as u32;
+
+            for x in clip.0..clip.0 + clip.2 {
+                let to = ((y * self.width + x) * 4) as usize;
+                let dst = &mut self.pixels[to..to + 4];
+                let sample;
+                let src = if same_size {
+                    pixel(x - target.0, y - target.1)
+                } else {
+                    let px = ((x - target.0) as f32 + 0.5) * x_step - 0.5;
+                    let px = px.clamp(0.0, (w - 1) as f32);
+                    let x0 = px as i32;
+                    let x1 = (x0 + 1).min(w - 1);
+                    let wx = (px.fract() * 256.0).round() as u32;
+                    let p00 = pixel(x0, y0);
+                    let p10 = pixel(x1, y0);
+                    let p01 = pixel(x0, y1);
+                    let p11 = pixel(x1, y1);
+                    sample = std::array::from_fn::<_, 4, _>(|channel| {
+                        let top =
+                            u32::from(p00[channel]) * (256 - wx) + u32::from(p10[channel]) * wx;
+                        let bottom =
+                            u32::from(p01[channel]) * (256 - wx) + u32::from(p11[channel]) * wx;
+                        ((top * (256 - wy) + bottom * wy + 32768) / 65536) as u8
+                    });
+                    &sample
+                };
+                let inv = 255 - u16::from(src[3]);
+                if inv == 0 {
+                    dst.copy_from_slice(src);
+                } else if src[3] != 0 {
+                    for (out, src) in dst.iter_mut().zip(src.iter()) {
+                        *out = (u16::from(*src) + (u16::from(*out) * inv + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn clear_transparent(&mut self) {
         self.pixels.fill(0);
     }
@@ -3598,6 +3665,19 @@ fn adler32(data: &[u8]) -> u32 {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn preview_pixels_preserve_thin_details_when_scaled_down() {
+        let preview = render_offscreen(1, 1, 1, |canvas| {
+            canvas.draw_pixels(
+                Rect(0, 0, 1, 1),
+                (2, 1),
+                &[0, 0, 0, 255, 255, 255, 255, 255],
+            );
+        })
+        .unwrap();
+        assert_eq!(preview.pixels, [128, 128, 128, 255]);
+    }
 
     #[test]
     fn themes_meet_wcag_contrast_targets() {

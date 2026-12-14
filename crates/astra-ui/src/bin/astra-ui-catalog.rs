@@ -1,3 +1,5 @@
+mod catalog;
+
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -21,7 +23,8 @@ use astra_ui::{
 };
 use astra_ui::{
     AppBadgeKind, DOCK_SURFACE_HEIGHT, DockConfig, DockIndicator, DockItem, DockMotion,
-    LauncherItem, LauncherSpec, draw_dock, draw_dock_with_motion, draw_launcher,
+    LauncherItem, LauncherSpec, SessionAccount, SessionScreenSpec, draw_dock,
+    draw_dock_with_motion, draw_launcher, draw_session_screen, session_ids,
 };
 
 const ID_BTN_DIALOG: WidgetId = WidgetId(10);
@@ -1566,9 +1569,13 @@ fn main() -> ExitCode {
     let mut mid_anim = false;
     let mut press_hero = false;
     let mut bench = false;
+    let mut playground = false;
+    let mut entry = None;
+    let mut gallery_snapshot = None;
     let mut pointer: Option<(i32, i32)> = None;
     let mut snapshot: Option<PathBuf> = None;
     let mut password_snapshot = None;
+    let mut session_screen_snapshot = None;
     let mut centers_snapshot: Option<PathBuf> = None;
     let mut stage4_snapshot: Option<PathBuf> = None;
     let mut panel_snapshot: Option<PathBuf> = None;
@@ -1631,6 +1638,30 @@ fn main() -> ExitCode {
                 }
                 i += 2;
             }
+            "--entry" => {
+                let Some(id) = args.get(i + 1) else {
+                    eprintln!("missing --entry ID");
+                    return ExitCode::FAILURE;
+                };
+                entry = Some(id.as_str());
+                i += 2;
+            }
+            "--gallery-snapshot" => {
+                let Some(path) = args.get(i + 1) else {
+                    eprintln!("missing --gallery-snapshot path");
+                    return ExitCode::FAILURE;
+                };
+                gallery_snapshot = Some(PathBuf::from(path));
+                i += 2;
+            }
+            "--list" => {
+                catalog::list();
+                return ExitCode::SUCCESS;
+            }
+            "--playground" => {
+                playground = true;
+                i += 1;
+            }
             "--dialog" => {
                 dialog_open = true;
                 i += 1;
@@ -1692,6 +1723,25 @@ fn main() -> ExitCode {
                 centers_snapshot = Some(PathBuf::from(val));
                 i += 2;
             }
+            "--session-screen-snapshot" => {
+                let (Some(kind), Some(state), Some(path)) =
+                    (args.get(i + 1), args.get(i + 2), args.get(i + 3))
+                else {
+                    eprintln!(
+                        "expected --session-screen-snapshot sign-in|locked ready|revealed|error|busy PATH"
+                    );
+                    return ExitCode::FAILURE;
+                };
+                if !matches!(kind.as_str(), "sign-in" | "locked")
+                    || !matches!(state.as_str(), "ready" | "revealed" | "error" | "busy")
+                {
+                    eprintln!("unknown session screen preview: {kind} {state}");
+                    return ExitCode::FAILURE;
+                }
+                session_screen_snapshot =
+                    Some((kind == "locked", state.as_str(), PathBuf::from(path)));
+                i += 4;
+            }
             "--stage4-snapshot" => {
                 let Some(val) = args.get(i + 1) else {
                     eprintln!("missing --stage4-snapshot path");
@@ -1734,7 +1784,13 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!(
+                    "astra-ui-catalog [--entry ID] [--gallery-snapshot PATH.png] [--list] [--playground]"
+                );
+                println!(
                     "astra-ui-catalog [--theme light|dark] [--locale en|uk|ru] [--scale 1|2|3|4] [--size WxH] [--dialog] [--mid-anim] [--press-hero] [--bench] [--pointer X,Y] [--snapshot PATH.png] [--stage4-snapshot PATH.png] [--centers-snapshot PATH.png] [--password-snapshot STATE PATH.png] [--panel-snapshot PATH.png] [--status-icons-snapshot PATH.png] [--dock-snapshot PATH.png] [--launcher-snapshot PATH.png]"
+                );
+                println!(
+                    "    --session-screen-snapshot sign-in|locked ready|revealed|error|busy PATH.png"
                 );
                 return ExitCode::SUCCESS;
             }
@@ -1743,6 +1799,24 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    if let Some(path) = gallery_snapshot {
+        if let Err(err) = catalog::snapshot(&path, entry, mode, &locale, size, scale) {
+            eprintln!("astra-ui-catalog: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Some((locked, state, path)) = session_screen_snapshot {
+        let result = render_session_screen_catalog(size, scale, mode, &locale, locked, state)
+            .and_then(|surface| surface.save_png(&path));
+        if let Err(err) = result {
+            eprintln!("session screen catalog snapshot failed: {err}");
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
     }
 
     if let Some(path) = launcher_snapshot {
@@ -1786,69 +1860,8 @@ fn main() -> ExitCode {
     }
 
     if let Some((state, path)) = password_snapshot {
-        let m = Messages::new(&locale);
-        let theme = Theme::for_mode(mode);
-        let appearance = Appearance {
-            mode,
-            ..Default::default()
-        };
-        let mut input = TextInputState::new(
-            if state == "empty" {
-                ""
-            } else {
-                "Test Wi-Fi 42"
-            },
-            true,
-        );
-        input.revealed = state == "revealed";
-        let busy = state == "busy";
-        let error = (state == "error").then(|| m.get("shell-wifi-retry"));
-        let result = render_offscreen(size.0, size.1, scale, |canvas| {
-            canvas.fill(Rect(0, 0, size.0, size.1), theme.background);
-            astra_ui::widgets::draw_input_dialog(
-                canvas,
-                &mut A11yTree::default(),
-                &DialogSpec {
-                    id: WidgetId(1),
-                    cancel_id: WidgetId(2),
-                    confirm_id: WidgetId(3),
-                    title: &m.get("shell-wifi-join"),
-                    body: "Astra Lab",
-                    cancel_label: &m.get(if busy {
-                        "shell-wifi-hide"
-                    } else {
-                        "shell-wifi-cancel"
-                    }),
-                    confirm_label: &m.get(if busy {
-                        "shell-wifi-connecting"
-                    } else {
-                        "settings-net-connect"
-                    }),
-                    dangerous: false,
-                    open_progress: 1.0,
-                    pointer,
-                    cancel_state: ControlState::default(),
-                    confirm_state: ControlState {
-                        disabled: busy || input.text().is_empty(),
-                        ..Default::default()
-                    },
-                },
-                &input,
-                &TextFieldSpec {
-                    id: WidgetId(4),
-                    label: &m.get("settings-net-password"),
-                    placeholder: &m.get("greeter-placeholder-password"),
-                    error: error.as_deref(),
-                    size: ControlSize::Large,
-                    focused: !busy,
-                    disabled: busy,
-                    reveal_hovered: input.revealed,
-                },
-                theme,
-                appearance,
-            );
-        })
-        .and_then(|surface| surface.save_png(&path));
+        let result = render_password_catalog(size, scale, mode, &locale, state, pointer)
+            .and_then(|surface| surface.save_png(&path));
         if let Err(err) = result {
             eprintln!("password dialog snapshot failed: {err}");
             return ExitCode::FAILURE;
@@ -1884,6 +1897,21 @@ fn main() -> ExitCode {
             surface.width,
             surface.height
         );
+        return ExitCode::SUCCESS;
+    }
+
+    if !(playground
+        || dialog_open
+        || mid_anim
+        || press_hero
+        || bench
+        || pointer.is_some()
+        || snapshot.is_some())
+    {
+        if let Err(err) = catalog::open(entry, mode, &locale, size) {
+            eprintln!("astra-ui-catalog: {err}");
+            return ExitCode::FAILURE;
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -1994,6 +2022,166 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn render_password_catalog(
+    size: (i32, i32),
+    scale: i32,
+    mode: ThemeMode,
+    locale: &str,
+    state: &str,
+    pointer: Option<(i32, i32)>,
+) -> Result<OffscreenSurface, Box<dyn std::error::Error>> {
+    let m = Messages::new(locale);
+    let theme = Theme::for_mode(mode);
+    let appearance = Appearance {
+        mode,
+        ..Default::default()
+    };
+    let mut input = TextInputState::new(
+        if state == "empty" {
+            ""
+        } else {
+            "Test Wi-Fi 42"
+        },
+        true,
+    );
+    input.revealed = state == "revealed";
+    let busy = state == "busy";
+    let error = (state == "error").then(|| m.get("shell-wifi-retry"));
+    render_offscreen(size.0, size.1, scale, |canvas| {
+        canvas.fill(Rect(0, 0, size.0, size.1), theme.background);
+        astra_ui::widgets::draw_input_dialog(
+            canvas,
+            &mut A11yTree::default(),
+            &DialogSpec {
+                id: WidgetId(1),
+                cancel_id: WidgetId(2),
+                confirm_id: WidgetId(3),
+                title: &m.get("shell-wifi-join"),
+                body: "Astra Lab",
+                cancel_label: &m.get(if busy {
+                    "shell-wifi-hide"
+                } else {
+                    "shell-wifi-cancel"
+                }),
+                confirm_label: &m.get(if busy {
+                    "shell-wifi-connecting"
+                } else {
+                    "settings-net-connect"
+                }),
+                dangerous: false,
+                open_progress: 1.0,
+                pointer,
+                cancel_state: ControlState::default(),
+                confirm_state: ControlState {
+                    disabled: busy || input.text().is_empty(),
+                    ..Default::default()
+                },
+            },
+            &input,
+            &TextFieldSpec {
+                id: WidgetId(4),
+                label: &m.get("settings-net-password"),
+                placeholder: &m.get("greeter-placeholder-password"),
+                error: error.as_deref(),
+                size: ControlSize::Large,
+                focused: !busy,
+                disabled: busy,
+                reveal_hovered: input.revealed,
+            },
+            theme,
+            appearance,
+        );
+    })
+}
+
+fn render_session_screen_catalog(
+    size: (i32, i32),
+    scale: i32,
+    mode: ThemeMode,
+    locale: &str,
+    locked: bool,
+    state: &str,
+) -> Result<OffscreenSurface, Box<dyn std::error::Error>> {
+    let appearance = Appearance {
+        mode,
+        ..Appearance::default()
+    };
+    let theme = Theme::for_mode(mode);
+    let messages = Messages::new(locale);
+    let date = astra_i18n::format_date_parts(locale, 5, 11, 12);
+    let username = TextInputState::new("danylo", false);
+    let sample = if matches!(state, "revealed" | "busy") {
+        "AstraDemo"
+    } else {
+        ""
+    };
+    let mut password = TextInputState::new(sample, true);
+    if state == "revealed" {
+        password.toggle_reveal();
+    }
+    let (language, layout) = match locale {
+        "uk" => ("Українська", "us,ua"),
+        "ru" => ("Русский", "us,ru"),
+        _ => ("English", "us"),
+    };
+    let (action, pending, invalid) = if locked {
+        (
+            "shell-lock-unlock",
+            "shell-lock-checking",
+            "shell-lock-invalid",
+        )
+    } else {
+        (
+            "greeter-btn-signin",
+            "greeter-btn-signing-in",
+            "greeter-err-auth-failed",
+        )
+    };
+    let error = (state == "error").then(|| messages.get(invalid));
+    let busy = state == "busy";
+    let status = messages.get("shell-lock-title");
+    let username_placeholder = messages.get("greeter-placeholder-username");
+    render_offscreen(size.0, size.1, scale, |canvas| {
+        draw_session_screen(
+            canvas,
+            &mut A11yTree::default(),
+            &SessionScreenSpec {
+                time: "08:32",
+                date: &date,
+                account: if locked {
+                    SessionAccount::Locked {
+                        username: "danylo",
+                        status: &status,
+                    }
+                } else {
+                    SessionAccount::SignIn {
+                        username: &username,
+                        placeholder: &username_placeholder,
+                    }
+                },
+                password: &password,
+                password_placeholder: &messages.get("greeter-label-password"),
+                action: &messages.get(action),
+                pending_action: &messages.get(pending),
+                error: error.as_deref(),
+                language,
+                layout,
+                reboot: &messages.get("greeter-btn-reboot"),
+                poweroff: &messages.get("greeter-btn-poweroff"),
+                busy,
+                pointer: None,
+            },
+            theme,
+            appearance,
+            |id, _| ControlState {
+                focused: !busy && id == session_ids::PASSWORD,
+                disabled: busy,
+                ..Default::default()
+            },
+        );
+    })
+}
+
 fn render_dock_catalog(
     scale: i32,
     mode: ThemeMode,
@@ -2040,19 +2228,25 @@ fn render_dock_catalog(
             ..ControlState::default()
         },
     });
+    let clear_appearance = Appearance {
+        glass_intensity: 0,
+        ..appearance
+    };
     let mag_cfg = DockConfig {
         magnification: 75,
         ..DockConfig::default()
     };
     let (mw, mh) = mag_cfg.surface_size(items.len(), 1);
     let total_w = (mw as i32).max(560);
-    let total_h = DOCK_SURFACE_HEIGHT + mh as i32 + 16;
+    let total_h = DOCK_SURFACE_HEIGHT * 2 + mh as i32 + 32;
     render_offscreen(total_w, total_h, scale, |canvas| {
         let mut a11y = A11yTree::default();
         canvas.showcase_wallpaper(Rect(0, 0, total_w, total_h), 0);
         let top = Rect(0, 0, total_w, DOCK_SURFACE_HEIGHT);
         draw_dock(canvas, &mut a11y, top, &items, appearance);
-        let bottom = Rect(0, DOCK_SURFACE_HEIGHT + 16, total_w, mh as i32);
+        let mid = Rect(0, DOCK_SURFACE_HEIGHT + 16, total_w, DOCK_SURFACE_HEIGHT);
+        draw_dock(canvas, &mut a11y, mid, &items, clear_appearance);
+        let bottom = Rect(0, DOCK_SURFACE_HEIGHT * 2 + 32, total_w, mh as i32);
         draw_dock_with_motion(
             canvas,
             &mut a11y,
@@ -2061,8 +2255,9 @@ fn render_dock_catalog(
             appearance,
             mag_cfg,
             DockMotion {
-                pointer_axis: None,
+                pointer_axis: Some((total_w / 2) as f32),
                 strength: 1.0,
+                ..DockMotion::default()
             },
         );
     })
@@ -3099,9 +3294,10 @@ fn render_centers_catalog(
 ) -> Result<OffscreenSurface, Box<dyn std::error::Error>> {
     use astra_ui::{
         CenterTileSpec, NOTIFICATION_ACTION_HEIGHT, NotificationCardSpec, NotificationHeaderSpec,
-        NotificationWidgetsSpec, draw_center_tile, draw_notification_card,
-        draw_notification_header, draw_notification_stack, draw_notification_widgets,
-        notification_action_bounds,
+        NotificationWidgetsSpec, POPOVER_HEADER_HEIGHT, PopoverRowSpec, PopoverSpec,
+        draw_center_tile, draw_notification_card, draw_notification_header,
+        draw_notification_stack, draw_notification_widgets, draw_popover, draw_popover_header,
+        draw_popover_row, notification_action_bounds,
     };
 
     let theme = Theme::for_mode(mode);
@@ -3205,6 +3401,48 @@ fn render_centers_catalog(
             );
         }
         if size.0 >= 1000 && size.1 >= 672 {
+            for (i, reduced_transparency) in [false, true].into_iter().enumerate() {
+                let title = messages.get("shell-sound");
+                let inner = draw_popover(
+                    canvas,
+                    &mut a11y,
+                    Rect(620, 16 + 116 * i as i32, 296, 100),
+                    &PopoverSpec {
+                        id: WidgetId(60 + i as u64),
+                        name: &title,
+                        pointer: None,
+                    },
+                    theme,
+                    Appearance {
+                        reduced_transparency,
+                        ..appearance
+                    },
+                );
+                let (header, rows) = inner.split_top(POPOVER_HEADER_HEIGHT, 6);
+                draw_popover_header(canvas, header, &title, Some("72%"), theme);
+                draw_popover_row(
+                    canvas,
+                    &mut a11y,
+                    Rect(rows.0, rows.1, rows.2, 34),
+                    &PopoverRowSpec {
+                        id: WidgetId(62 + i as u64),
+                        label: &messages.get("shell-sound-settings"),
+                        icon: Some(UiIcon::Settings),
+                        badge_text: None,
+                        badge_active: false,
+                        badge_warning: false,
+                        trailing_icon: None,
+                        trailing_text: None,
+                        muted: false,
+                        state: ControlState {
+                            focused: i == 0,
+                            hovered: i == 1,
+                            ..ControlState::default()
+                        },
+                    },
+                    theme,
+                );
+            }
             let card = Rect(620, 512, 356, 88 + NOTIFICATION_ACTION_HEIGHT);
             draw_notification_stack(canvas, card, theme);
             draw_notification_card(

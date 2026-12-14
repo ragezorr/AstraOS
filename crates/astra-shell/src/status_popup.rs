@@ -2,11 +2,12 @@ use std::{cell::Cell, path::PathBuf, process::ExitCode, time::Duration};
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, App, Appearance, Canvas, Event, Face, Keysym, Metrics, POPOVER_RADIUS,
-    PillSliderSpec, Pointer, PopoverRowSpec, PopoverSpec, Rect, ScrollState, Theme, ToggleSpec,
-    UiIcon, WidgetId, channel, draw_pill_slider, draw_popover, draw_popover_divider,
-    draw_popover_row, draw_popover_section, draw_popover_switch, draw_scrollbar, pill_slider_track,
-    pill_slider_value_from_x, render_offscreen, run_layer, slider_key_step,
+    A11yTree, Action, App, Appearance, Canvas, Event, Keysym, Metrics, POPOVER_HEADER_HEIGHT,
+    POPOVER_PADDING, PillSliderSpec, Pointer, PopoverRowSpec, PopoverSpec, Rect, ScrollState,
+    Theme, ToggleSpec, UiIcon, WidgetId, channel, draw_pill_slider, draw_popover,
+    draw_popover_divider, draw_popover_header, draw_popover_row, draw_popover_section,
+    draw_popover_switch, draw_scrollbar, pill_slider_track, pill_slider_value_from_x,
+    render_offscreen, run_layer, slider_key_step,
 };
 
 use crate::{
@@ -29,6 +30,7 @@ enum PopupMessage {
 }
 
 const NAMESPACE: &str = "astra-status-popup";
+const POPOVER_WIDTH: i32 = 296;
 const WIFI_ROW_HEIGHT: i32 = 34;
 const WIFI_VISIBLE_ROWS: usize = 4;
 const MAX_AUDIO_SINKS: usize = 4;
@@ -369,34 +371,32 @@ impl StatusPopup {
         let sec_h = 20;
         let footer_h = 32;
         let err_h = if self.error { 22 } else { 0 };
-        match self.kind {
+        let body_h = match self.kind {
             StatusKind::Wifi => {
-                let mut h = 20 + 30 + div_h + footer_h + err_h;
+                let mut h = div_h + footer_h + err_h;
                 if self.net.wifi_enabled {
                     let rows = self.wifi_rows();
                     h += sec_h + (rows[0] + rows[1]) as i32 * row_h + div_h + 30 + div_h;
                 }
-                (296, h)
+                h
             }
             StatusKind::Battery => {
-                let h = if self.battery.is_some() {
-                    20 + 26 + 38 + div_h + sec_h + row_h + div_h + footer_h + err_h
+                if self.battery.is_some() {
+                    38 + div_h + sec_h + row_h + div_h + footer_h + err_h
                 } else {
-                    20 + 26 + 32 + div_h + footer_h
-                };
-                (276, h)
+                    32 + div_h + footer_h
+                }
             }
             StatusKind::Sound => {
                 let sink_rows = self.sinks.len().clamp(1, MAX_AUDIO_SINKS) as i32;
-                let h = 20 + 26 + 30 + div_h + sec_h + sink_rows * row_h + div_h + footer_h + err_h;
-                (296, h)
+                30 + div_h + sec_h + sink_rows * row_h + div_h + footer_h + err_h
             }
-            StatusKind::Input => {
-                let count = self.layouts.len().max(1) as i32;
-                let h = 20 + sec_h + count * 32 + div_h + footer_h;
-                (248, h)
-            }
-        }
+            StatusKind::Input => self.layouts.len().max(1) as i32 * row_h + div_h + footer_h,
+        };
+        (
+            POPOVER_WIDTH,
+            2 * POPOVER_PADDING + POPOVER_HEADER_HEIGHT + body_h,
+        )
     }
 
     fn draw_network_rows(
@@ -482,14 +482,10 @@ impl StatusPopup {
             "shell-wifi"
         });
 
-        // Header: "Wi-Fi" left + accent toggle switch right.
-        canvas.label(
-            Rect(inner.0 + 6, y, inner.2 - 54, 30),
-            &title,
-            Metrics::FONT_BODY,
-            theme.text,
-        );
-        let sw_rect = Rect(inner.0 + inner.2 - 44, y, 42, 30);
+        let header = Rect(inner.0, y, inner.2, POPOVER_HEADER_HEIGHT);
+        let (heading, switch) = header.split_right(44, 4);
+        draw_popover_header(canvas, heading, &title, None, theme);
+        let sw_rect = switch.inset(1, 0);
         draw_popover_switch(
             canvas,
             a11y,
@@ -510,7 +506,7 @@ impl StatusPopup {
             },
             theme,
         );
-        y += 30;
+        y += POPOVER_HEADER_HEIGHT;
 
         draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
         y += 11;
@@ -613,24 +609,15 @@ impl StatusPopup {
         let mut y = inner.1;
         let title = self.messages.get("shell-battery");
 
-        // Header: "Battery" left + "80%" right-aligned muted.
-        canvas.label(
-            Rect(inner.0 + 6, y, inner.2 - 58, 26),
+        let percent = self.battery.map(|battery| format!("{}%", battery.percent));
+        draw_popover_header(
+            canvas,
+            Rect(inner.0, y, inner.2, POPOVER_HEADER_HEIGHT),
             &title,
-            Metrics::FONT_BODY,
-            theme.text,
+            percent.as_deref(),
+            theme,
         );
-        if let Some(battery) = self.battery {
-            let pct = format!("{}%", battery.percent);
-            let pw = canvas.measure_text(&pct, Face::Interface, Metrics::FONT_SECONDARY);
-            canvas.label(
-                Rect(inner.0 + inner.2 - pw - 6, y, pw, 26),
-                &pct,
-                Metrics::FONT_SECONDARY,
-                theme.secondary,
-            );
-        }
-        y += 26;
+        y += POPOVER_HEADER_HEIGHT;
 
         if let Some(battery) = self.battery {
             // Power source + status block (no bulky progress bar).
@@ -734,20 +721,14 @@ impl StatusPopup {
             format!("{pct}%")
         };
 
-        canvas.label(
-            Rect(inner.0 + 6, y, inner.2 - 80, 26),
+        draw_popover_header(
+            canvas,
+            Rect(inner.0, y, inner.2, POPOVER_HEADER_HEIGHT),
             &title,
-            Metrics::FONT_BODY,
-            theme.text,
+            Some(&right_text),
+            theme,
         );
-        let rw = canvas.measure_text(&right_text, Face::Interface, Metrics::FONT_SECONDARY);
-        canvas.label(
-            Rect(inner.0 + inner.2 - rw - 6, y, rw, 26),
-            &right_text,
-            Metrics::FONT_SECONDARY,
-            theme.secondary,
-        );
-        y += 26;
+        y += POPOVER_HEADER_HEIGHT;
 
         // Sleek pill volume slider (left speaker acts as quick mute toggle).
         let slider_row = Rect(inner.0 + 6, y, inner.2 - 12, 30);
@@ -879,16 +860,17 @@ impl StatusPopup {
 
     fn draw_input(&self, canvas: &mut Canvas<'_>, a11y: &mut A11yTree, inner: Rect, theme: Theme) {
         let mut y = inner.1;
-        draw_popover_section(
+        draw_popover_header(
             canvas,
-            Rect(inner.0, y, inner.2, 20),
+            Rect(inner.0, y, inner.2, POPOVER_HEADER_HEIGHT),
             &self.messages.get("shell-input-sources"),
+            None,
             theme,
         );
-        y += 20;
+        y += POPOVER_HEADER_HEIGHT;
 
         for (i, opt) in self.layouts.iter().enumerate() {
-            let row = Rect(inner.0, y, inner.2, 32);
+            let row = Rect(inner.0, y, inner.2, 34);
             let ctrl = Control::KeyboardLayout(i);
             draw_popover_row(
                 canvas,
@@ -908,7 +890,7 @@ impl StatusPopup {
                 },
                 theme,
             );
-            y += 32;
+            y += 34;
         }
 
         draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
@@ -1078,8 +1060,7 @@ impl App for StatusPopup {
         };
         let rect = popover_bounds(self.size, anchor, preferred);
         self.bounds.set(rect);
-        self.glass
-            .sync_radius(rect, POPOVER_RADIUS, self.appearance);
+        self.glass.sync_popover(rect, self.appearance);
         self.controls.begin_frame();
         let theme = Theme::for_mode(self.appearance.mode);
         let mut a11y = A11yTree::default();
@@ -1094,7 +1075,7 @@ impl App for StatusPopup {
                 pointer: self.controls.pointer,
             },
             theme,
-            self.appearance,
+            self.glass.material(self.appearance),
         );
 
         canvas.with_clip(inner, |canvas| match self.kind {
@@ -1217,6 +1198,26 @@ pub fn run_status_popup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_popups_share_panel_geometry_and_register_the_footer() {
+        for kind in [
+            StatusKind::Wifi,
+            StatusKind::Battery,
+            StatusKind::Sound,
+            StatusKind::Input,
+        ] {
+            let mut popup = StatusPopup::new(kind, 600, Appearance::default(), "uk", false);
+            popup.size = (640, 480);
+            render_offscreen(640, 480, 1, |canvas| popup.draw(canvas)).unwrap();
+            let bounds = popup.bounds.get();
+            assert_eq!(bounds.0 + bounds.2, 640 - astra_ui::PANEL_POPOVER_MARGIN);
+            assert_eq!(bounds.1, astra_ui::PANEL_POPOVER_TOP);
+            assert_eq!(bounds.2, POPOVER_WIDTH);
+            popup.controls.focus(Control::Settings.id());
+            assert_eq!(popup.controls.focused(), Some(Control::Settings));
+        }
+    }
 
     #[test]
     fn mouse_open_focus_event_does_not_enable_keyboard_focus_ring() {

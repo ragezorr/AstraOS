@@ -5,11 +5,11 @@ use astra_ui::{
     A11yTree, Action, Anchor, App, Appearance, ButtonSpec, ButtonVariant, Canvas, ControlSize,
     Event, KeyboardInteractivity, Keysym, Layer, LayerOptions, Metrics,
     NOTIFICATION_ACTION_HEIGHT as ACTION_ROW, NotificationCardSpec, NotificationHeaderSpec,
-    NotificationWidgetsSpec, PANEL_HEIGHT, POPOVER_RADIUS, Pointer, Rect, Theme, UiIcon, WidgetId,
-    channel, draw_button, draw_notification_card, draw_notification_header,
-    draw_notification_stack, draw_notification_surface, draw_notification_widgets,
-    notification_action_bounds, notification_clear_bounds, notification_dismiss_bounds,
-    render_offscreen, run_layer,
+    NotificationWidgetsSpec, PANEL_HEIGHT, PANEL_POPOVER_MARGIN, PANEL_POPOVER_TOP, POPOVER_RADIUS,
+    Pointer, Rect, Theme, UiIcon, WidgetId, channel, draw_button, draw_notification_card,
+    draw_notification_header, draw_notification_stack, draw_notification_surface,
+    draw_notification_widgets, notification_action_bounds, notification_clear_bounds,
+    notification_dismiss_bounds, render_offscreen, run_layer,
 };
 use zbus::blocking::Proxy;
 
@@ -155,6 +155,8 @@ struct NotificationCenter {
 
 impl NotificationCenter {
     fn new(appearance: Appearance, locale: &str, banner: bool, snapshot: bool) -> Self {
+        let glass = OverlayGlass::new(if banner { BANNER } else { CENTER }, !snapshot);
+        let supports_blur = glass.supports_blur();
         Self {
             size: if banner { BANNER_SIZE } else { (1280, 800) },
             appearance,
@@ -165,9 +167,8 @@ impl NotificationCenter {
             page_size: Cell::new(1),
             bounds: Cell::default(),
             controls: Controls::default(),
-            glass: OverlayGlass::new(if banner { BANNER } else { CENTER }, !snapshot),
-            supports_blur: !snapshot
-                && crate::sys::query_ctl("get-overlay-glass").is_some_and(|s| s.trim() == "true"),
+            glass,
+            supports_blur,
             expanded: Cell::new(None),
             opened_group: None,
             recent_since: now_seconds().saturating_sub(RECENT_SECONDS),
@@ -434,9 +435,9 @@ impl NotificationCenter {
         }
 
         let (w, h) = self.size;
-        let width = STACK_WIDTH.min((w - 24).max(0));
-        let x = w - width - 12;
-        let top = PANEL_HEIGHT + 10;
+        let width = STACK_WIDTH.min((w - 2 * PANEL_POPOVER_MARGIN).max(0));
+        let x = w - width - PANEL_POPOVER_MARGIN;
+        let top = PANEL_POPOVER_TOP;
         let mut y = top;
         let rows = self.rows();
         let reserve = if rows.iter().any(|r| has_actions(r.notice)) {
@@ -682,7 +683,7 @@ pub fn run_notifications(
     if !banner {
         app.clock = probe_local_clock(locale, false);
     }
-    if snapshot.is_some() && !banner {
+    if snapshot.is_some() {
         app.state = Some((
             false,
             vec![

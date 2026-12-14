@@ -444,7 +444,10 @@ mod tests {
             format_date_parts("ru_RU.UTF-8", 2, 8, 12),
             "Вторник, 8 декабря"
         );
-        assert_eq!(format_panel_date_parts("en_US.UTF-8", 3, 9, 12), "Wed 9 Dec");
+        assert_eq!(
+            format_panel_date_parts("en_US.UTF-8", 3, 9, 12),
+            "Wed 9 Dec"
+        );
         assert_eq!(format_panel_date_parts("uk_UA.UTF-8", 3, 9, 12), "Ср 9 гру");
         assert_eq!(format_panel_date_parts("ru_RU.UTF-8", 3, 9, 12), "Ср 9 дек");
     }

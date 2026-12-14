@@ -31,7 +31,12 @@ fn compile_status_icons(out: &Path) {
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         let width_f = tree.size().width();
         let height_f = tree.size().height();
-        assert_eq!(width_f.fract(), 0.0, "{}: non-integer width", path.display());
+        assert_eq!(
+            width_f.fract(),
+            0.0,
+            "{}: non-integer width",
+            path.display()
+        );
         assert_eq!(
             height_f.fract(),
             0.0,
@@ -77,7 +82,13 @@ fn compile_status_icons(out: &Path) {
                 }
             }
             _ => {
-                compile_mask(&tree, width, height, None, &out.join(format!("{name}.mask")));
+                compile_mask(
+                    &tree,
+                    width,
+                    height,
+                    None,
+                    &out.join(format!("{name}.mask")),
+                );
             }
         }
     }

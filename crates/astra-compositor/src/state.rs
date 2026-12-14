@@ -860,10 +860,12 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
                         Some("right") => 3,
                         _ => 0,
                     };
+                    let dark = matches!(parts.next(), Some("dark"));
                     let next = Some(DockGlassSpec {
                         intensity,
                         corner_radius,
                         edge,
+                        dark,
                     });
                     if state.dock_glass != next {
                         state.dock_glass = next;
@@ -916,7 +918,9 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
         } else if let Some(rest) = trimmed.strip_prefix("status-popup ") {
             let mut parts = rest.split_whitespace();
             if let (Some(kind), Some(anchor)) = (
-                parts.next().filter(|k| matches!(*k, "wifi" | "battery" | "sound" | "input")),
+                parts
+                    .next()
+                    .filter(|k| matches!(*k, "wifi" | "battery" | "sound" | "input")),
                 parts.next().and_then(|s| s.parse::<i32>().ok()),
             ) && !state.greeter_mode
                 && !state.lock_active

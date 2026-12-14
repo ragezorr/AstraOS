@@ -4,11 +4,12 @@ use std::{
 };
 
 use astra_ui::{
-    Anchor, Appearance, ControlState, FocusManager, KeyboardInteractivity, Keysym, Layer,
-    LayerOptions, Modifiers, PANEL_HEIGHT, Rect, ThemeMode, WidgetId,
+    Anchor, Appearance, ControlState, DockMenuArrow, FocusManager, KeyboardInteractivity, Keysym,
+    Layer, LayerOptions, Modifiers, PANEL_HEIGHT, PANEL_POPOVER_MARGIN, PANEL_POPOVER_TOP,
+    POPOVER_RADIUS, Rect, ThemeMode, WidgetId,
 };
 
-use crate::sys::send_ctl;
+use crate::sys::{query_ctl, send_ctl};
 
 pub fn overlay_options(namespace: &'static str) -> LayerOptions<'static> {
     LayerOptions {
@@ -23,23 +24,21 @@ pub fn overlay_options(namespace: &'static str) -> LayerOptions<'static> {
     }
 }
 
-pub fn overlay_bounds((width, height): (i32, i32), preferred: (i32, i32)) -> Rect {
-    let top = PANEL_HEIGHT + 5;
-    let w = preferred.0.min((width - 24).max(0));
-    let h = preferred.1.min((height - top - 12).max(0));
-    Rect(width - w - 12, top, w, h)
+pub fn overlay_bounds(size: (i32, i32), preferred: (i32, i32)) -> Rect {
+    popover_bounds(size, size.0, preferred)
 }
 
-/// Centers a menu-bar popover horizontally under `anchor_center_x`, clamped cleanly to screen edges.
+/// Centers the popover under its menu-bar button and keeps an inset from the display edges.
 pub fn popover_bounds(
     (width, height): (i32, i32),
     anchor_center_x: i32,
     preferred: (i32, i32),
 ) -> Rect {
-    let top = PANEL_HEIGHT + 5;
-    let w = preferred.0.min((width - 24).max(0));
-    let h = preferred.1.min((height - top - 12).max(0));
-    let x = (anchor_center_x - w / 2).clamp(12, (width - w - 12).max(12));
+    let margin = PANEL_POPOVER_MARGIN;
+    let top = PANEL_POPOVER_TOP;
+    let w = preferred.0.min((width - 2 * margin).max(0));
+    let h = preferred.1.min((height - top - margin).max(0));
+    let x = (anchor_center_x - w / 2).clamp(margin, (width - w - margin).max(margin));
     Rect(x, top, w, h)
 }
 
@@ -55,23 +54,76 @@ pub fn overlay_input_region((width, height): (i32, i32)) -> Option<Rect> {
 
 pub struct OverlayGlass {
     namespace: &'static str,
+    live: bool,
     enabled: bool,
     masks: RefCell<Vec<(Rect, i32)>>,
     tone: Cell<Option<ThemeMode>>,
+    popup_cmd: RefCell<Option<String>>,
 }
 
 impl OverlayGlass {
-    pub fn new(namespace: &'static str, enabled: bool) -> Self {
+    pub fn new(namespace: &'static str, live: bool) -> Self {
         Self {
             namespace,
-            enabled,
+            live,
+            enabled: live && query_ctl("get-overlay-glass").is_some_and(|s| s.trim() == "true"),
             masks: RefCell::default(),
             tone: Cell::default(),
+            popup_cmd: RefCell::default(),
         }
     }
 
-    pub fn sync_radius(&self, rect: Rect, radius: i32, appearance: Appearance) {
-        self.sync(&[(rect, radius)], None, appearance);
+    pub fn supports_blur(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn material(&self, appearance: Appearance) -> Appearance {
+        Appearance {
+            reduced_transparency: appearance.reduced_transparency || (self.live && !self.enabled),
+            ..appearance
+        }
+    }
+
+    pub fn sync_popover(&self, rect: Rect, appearance: Appearance) {
+        self.sync_group(&[(rect, POPOVER_RADIUS)], appearance);
+    }
+
+    pub fn sync_dock_popup(
+        &self,
+        rect: Rect,
+        radius: i32,
+        arrow: Option<DockMenuArrow>,
+        appearance: Appearance,
+    ) {
+        if !self.enabled || appearance.reduced_transparency {
+            self.clear();
+            return;
+        }
+        let tone = match appearance.mode {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        let mut command = format!(
+            "overlay-glass {} popup {} {} {} {} {} {}",
+            self.namespace, tone, rect.0, rect.1, rect.2, rect.3, radius
+        );
+        if let Some(arrow) = arrow {
+            let _ = write!(
+                command,
+                " {} {} {} {}",
+                arrow.edge.as_str(),
+                arrow.pos,
+                arrow.width,
+                arrow.length
+            );
+        }
+        if self.popup_cmd.borrow().as_deref() == Some(command.as_str()) {
+            return;
+        }
+        if send_ctl(&command) {
+            self.masks.borrow_mut().clear();
+            *self.popup_cmd.borrow_mut() = Some(command);
+        }
     }
 
     pub fn sync_group(&self, masks: &[(Rect, i32)], appearance: Appearance) {
@@ -83,7 +135,10 @@ impl OverlayGlass {
             self.clear();
             return;
         }
-        if self.tone.get() == tone && self.masks.borrow().as_slice() == masks {
+        if self.popup_cmd.borrow().is_none()
+            && self.tone.get() == tone
+            && self.masks.borrow().as_slice() == masks
+        {
             return;
         }
         let mut command = format!("overlay-glass {}", self.namespace);
@@ -99,6 +154,7 @@ impl OverlayGlass {
             command.push_str(" 100");
         }
         if send_ctl(&command) {
+            *self.popup_cmd.borrow_mut() = None;
             self.tone.set(tone);
             let mut previous = self.masks.borrow_mut();
             previous.clear();
@@ -107,7 +163,9 @@ impl OverlayGlass {
     }
 
     pub fn clear(&self) {
-        if !self.masks.borrow().is_empty() {
+        let had_masks = !self.masks.borrow().is_empty();
+        let had_popup = self.popup_cmd.borrow_mut().take().is_some();
+        if had_masks || had_popup {
             self.masks.borrow_mut().clear();
             send_ctl(&format!("overlay-glass off {}", self.namespace));
         }

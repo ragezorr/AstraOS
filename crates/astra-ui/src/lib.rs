@@ -5,6 +5,7 @@ mod dock;
 #[cfg(feature = "icon-loader")]
 mod icon_loader;
 mod launcher;
+mod session_screen;
 mod wayland;
 pub mod widgets;
 
@@ -16,9 +17,10 @@ pub use canvas::{
 };
 pub use cursor::{CursorShape, CursorSprite};
 pub use dock::{
-    DOCK_HEIGHT, DOCK_ICON_DEFAULT, DOCK_ICON_MAX, DOCK_ICON_MIN, DOCK_MARGIN, DOCK_SURFACE_HEIGHT,
-    DockConfig, DockIndicator, DockItem, DockLayout, DockMetrics, DockMotion, DockPosition,
-    DockStyle, draw_dock, draw_dock_with_config, draw_dock_with_motion,
+    DOCK_BOUNCE_FALL_MS, DOCK_BOUNCE_RISE_MS, DOCK_BOUNCE_TOTAL_MS, DOCK_HEIGHT, DOCK_ICON_DEFAULT,
+    DOCK_ICON_MAX, DOCK_ICON_MIN, DOCK_MARGIN, DOCK_SURFACE_HEIGHT, DockConfig, DockIndicator,
+    DockItem, DockLayout, DockMagnification, DockMagnifier, DockMetrics, DockMotion, DockPosition,
+    DockStyle, dock_bounce_lift, draw_dock, draw_dock_with_config, draw_dock_with_motion,
 };
 #[cfg(feature = "icon-loader")]
 pub use icon_loader::{
@@ -29,27 +31,33 @@ pub use launcher::{
     LauncherDir, LauncherItem, LauncherLayout, LauncherMetrics, LauncherSpec, draw_launcher,
     move_launcher_selection,
 };
+pub use session_screen::{
+    SessionAccount, SessionClock, SessionScreenHits, SessionScreenSpec, draw_session_screen,
+    session_ids,
+};
 pub use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 pub use wayland::{
     Anchor, KeyboardInteractivity, Layer, LayerOptions, LayerPlacement, WindowOptions, run,
     run_layer, run_lock,
 };
 pub use widgets::{
-    A11yNode, A11yTree, AlertKind, ButtonSpec, ButtonVariant, CONTROL_CENTER_RADIUS, CcCircleSpec,
-    CenterTileSpec, ControlSize, ControlState, DialogLayout, DialogSpec, FocusManager, MenuItem,
-    MenuPlacement, MenuState, ModalLayout, ModalSpec, NOTIFICATION_ACTION_HEIGHT,
-    NotificationCardSpec, NotificationHeaderSpec, NotificationWidgetsSpec, PANEL_HEIGHT,
-    POPOVER_RADIUS, PanelItemSpec, PanelStyle, PathBarItem, PillSliderSpec, PopoverRowSpec,
-    PopoverSpec, ProgressSpec, Role, SSD_TITLEBAR_HEIGHT, ScrollState, SearchFieldSpec,
-    SegmentedSpec, SelectSpec, SheetSpec, SidebarGroup, SidebarItem, SidebarLayout, SidebarSpec,
-    SidebarStyle, SliderSpec, SsdTitlebarSpec, StepItem, StepState, TabBarLayout, TabBarSpec,
-    TabItem, TextFieldSpec, TextInputState, TextKeyResult, ToggleSpec, ToolbarItemSpec, WidgetId,
-    WindowControlsLayout, WindowControlsSpec, draw_alert, draw_button, draw_cc_card,
-    draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface, draw_center_tile, draw_checkbox,
-    draw_compact_steps, draw_dialog, draw_lock_clock, draw_menu, draw_modal,
-    draw_named_icon_button, draw_notification_card, draw_notification_header,
-    draw_notification_stack, draw_notification_surface, draw_notification_widgets, draw_panel_item,
-    draw_path_bar, draw_pill_slider, draw_popover, draw_popover_divider, draw_popover_row,
+    A11yNode, A11yTree, AlertKind, ButtonSpec, ButtonVariant, CcCircleSpec, CenterTileSpec,
+    ControlSize, ControlState, DialogLayout, DialogSpec, DockMenuArrow, DockMenuArrowEdge,
+    DockMenuLayout, FocusManager, MenuItem, MenuPlacement, MenuState, ModalLayout, ModalSpec,
+    NOTIFICATION_ACTION_HEIGHT, NotificationCardSpec, NotificationHeaderSpec,
+    NotificationWidgetsSpec, PANEL_HEIGHT, PANEL_POPOVER_MARGIN, PANEL_POPOVER_TOP,
+    POPOVER_HEADER_HEIGHT, POPOVER_PADDING, POPOVER_RADIUS, PanelItemSpec, PanelStyle, PathBarItem,
+    PillSliderSpec, PopoverRowSpec, PopoverSpec, ProgressSpec, Role, SSD_TITLEBAR_HEIGHT,
+    ScrollState, SearchFieldSpec, SegmentedSpec, SelectSpec, SheetSpec, SidebarGroup, SidebarItem,
+    SidebarLayout, SidebarSpec, SidebarStyle, SliderSpec, SsdTitlebarSpec, StepItem, StepState,
+    TabBarLayout, TabBarSpec, TabItem, TextFieldSpec, TextInputState, TextKeyResult, ToggleSpec,
+    ToolbarItemSpec, WidgetId, WindowControlsLayout, WindowControlsSpec, draw_alert, draw_button,
+    draw_cc_card, draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface, draw_center_tile,
+    draw_checkbox, draw_compact_steps, draw_dialog, draw_dock_menu, draw_dock_menu_with_glass,
+    draw_lock_clock, draw_menu, draw_modal, draw_named_icon_button, draw_notification_card,
+    draw_notification_header, draw_notification_stack, draw_notification_surface,
+    draw_notification_widgets, draw_panel_item, draw_panel_menu, draw_path_bar, draw_pill_slider,
+    draw_popover, draw_popover_divider, draw_popover_header, draw_popover_row,
     draw_popover_section, draw_popover_switch, draw_progress, draw_radio, draw_scroll_edge,
     draw_scrollbar, draw_search_field, draw_segmented_control, draw_select, draw_settings_card,
     draw_settings_divider, draw_sheet, draw_sidebar, draw_slider, draw_ssd_titlebar,

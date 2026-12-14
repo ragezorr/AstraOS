@@ -4,19 +4,16 @@ use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, Action, Anchor, App, AppIconImage, Appearance, ButtonSpec, ButtonVariant, Canvas,
     ControlSize, ControlState, Event, Face, KeyboardInteractivity, Keysym, Layer, LayerOptions,
-    MenuItem, MenuPlacement, MenuState, Metrics, PANEL_HEIGHT, Pointer, Rect, Theme, WidgetId,
-    WindowControlsLayout, WindowControlsSpec, WindowOptions, astraos_brand_icon, channel,
-    draw_button, draw_menu, draw_settings_card, draw_settings_divider, draw_window_controls,
-    render_offscreen, run, run_layer,
+    MenuItem, MenuPlacement, MenuState, Metrics, PANEL_HEIGHT, PANEL_POPOVER_MARGIN, Pointer, Rect,
+    Theme, WidgetId, WindowControlsLayout, WindowControlsSpec, WindowOptions, astraos_brand_icon,
+    channel, draw_button, draw_dock_menu_with_glass, draw_panel_menu, draw_settings_card,
+    draw_settings_divider, draw_window_controls, render_offscreen, run, run_layer,
 };
 
 use crate::{
     centers::{OverlayGlass, overlay_input_region},
     dock::{self, pins},
-    sys::{
-        SystemInfo, dock_desktop_id, power_action, probe_system_info, send_ctl,
-        spawn_app,
-    },
+    sys::{SystemInfo, dock_desktop_id, power_action, probe_system_info, send_ctl, spawn_app},
 };
 
 const MENU_ABOUT: u32 = 1;
@@ -137,7 +134,7 @@ impl DockMenu {
 }
 
 fn menu_anchor() -> Rect {
-    Rect(8, PANEL_HEIGHT, 28, 1)
+    Rect(PANEL_POPOVER_MARGIN, PANEL_HEIGHT, 28, 1)
 }
 
 fn system_menu_items(messages: &Messages) -> Vec<MenuItem> {
@@ -431,20 +428,44 @@ impl App for SystemMenuApp {
 
     fn draw(&self, canvas: &mut Canvas<'_>) {
         let mut a11y = A11yTree::default();
-        if let Some((bounds, rows)) = draw_menu(
-            canvas,
-            &mut a11y,
-            WidgetId(90),
-            &self.menu,
-            self.theme,
-            self.appearance,
-        ) {
-            self.glass
-                .sync_radius(bounds, Metrics::RADIUS_MENU, self.appearance);
-            *self.hits.borrow_mut() = SystemMenuHits { bounds, rows };
+        let panel = self.dock_app.is_none();
+        let appearance = self.glass.material(self.appearance);
+        if panel {
+            if let Some((bounds, rows)) = draw_panel_menu(
+                canvas,
+                &mut a11y,
+                WidgetId(90),
+                &self.menu,
+                self.theme,
+                appearance,
+            ) {
+                self.glass.sync_popover(bounds, appearance);
+                *self.hits.borrow_mut() = SystemMenuHits { bounds, rows };
+            } else {
+                self.glass.clear();
+                *self.hits.borrow_mut() = SystemMenuHits::default();
+            }
         } else {
-            self.glass.clear();
-            *self.hits.borrow_mut() = SystemMenuHits::default();
+            let compositor_glass = self.glass.supports_blur() && !appearance.reduced_transparency;
+            if let Some(layout) = draw_dock_menu_with_glass(
+                canvas,
+                &mut a11y,
+                WidgetId(90),
+                &self.menu,
+                self.theme,
+                appearance,
+                compositor_glass,
+            ) {
+                self.glass
+                    .sync_dock_popup(layout.bounds, layout.radius, layout.arrow, appearance);
+                *self.hits.borrow_mut() = SystemMenuHits {
+                    bounds: layout.bounds,
+                    rows: layout.rows,
+                };
+            } else {
+                self.glass.clear();
+                *self.hits.borrow_mut() = SystemMenuHits::default();
+            }
         }
     }
 }
@@ -854,11 +875,8 @@ mod tests {
                 reduced_motion: false,
                 ..Appearance::default()
             };
-            for (locale, expected_logout) in [
-                ("en", "Log Out"),
-                ("uk", "Вийти"),
-                ("ru", "Выйти"),
-            ] {
+            for (locale, expected_logout) in [("en", "Log Out"), ("uk", "Вийти"), ("ru", "Выйти")]
+            {
                 let mut app = SystemMenuApp::new(appearance, locale, false);
                 assert_eq!(app.menu.items.len(), 7);
                 assert!(app.menu.items.iter().all(|item| item.icon.is_none()));
@@ -870,7 +888,10 @@ mod tests {
                     !app.menu.is_animating(),
                     "topbar menu must open without appear animation"
                 );
-                assert!(matches!(app.event(Event::Resize(1280, 800)), Action::Redraw));
+                assert!(matches!(
+                    app.event(Event::Resize(1280, 800)),
+                    Action::Redraw
+                ));
                 assert!(app.menu.items[1].separator_before);
                 assert!(app.menu.items[2].separator_before);
                 assert_eq!(app.menu.items[2].id, MENU_SLEEP);
@@ -926,7 +947,9 @@ mod tests {
         );
         assert!(!app.menu.is_animating());
         assert_eq!(app.menu.highlighted, None);
-        let region = app.input_region().expect("dock menu leaves topbar pass-through");
+        let region = app
+            .input_region()
+            .expect("dock menu leaves topbar pass-through");
         assert_eq!(region.1, PANEL_HEIGHT);
         assert!(matches!(
             app.event(Event::Pointer(Pointer::SecondaryPress, 20, 400)),
