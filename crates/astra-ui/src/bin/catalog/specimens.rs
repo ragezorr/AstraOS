@@ -3,8 +3,8 @@ use std::error::Error;
 use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, AppBadgeKind, Appearance, Canvas, CursorShape, Face, MenuItem, MenuPlacement,
-    MenuState, Metrics, OffscreenSurface, Rect, Theme, ThemeMode, UiIcon, WidgetId, draw_menu,
-    render_offscreen,
+    MenuState, Metrics, OffscreenSurface, Rect, Theme, ThemeMode, UiIcon, WidgetId,
+    draw_dock_menu, draw_menu, render_offscreen,
 };
 
 pub fn menus(mode: ThemeMode, locale: &str) -> Result<OffscreenSurface, Box<dyn Error>> {
@@ -14,73 +14,115 @@ pub fn menus(mode: ThemeMode, locale: &str) -> Result<OffscreenSurface, Box<dyn 
     };
     let theme = Theme::for_mode(mode);
     let messages = Messages::new(locale);
-    render_offscreen(960, 420, 1, |canvas| {
-        canvas.wallpaper(Rect(0, 0, 960, 420), theme);
-        for (i, (label, anchor, placement)) in [
+    render_offscreen(1160, 420, 1, |canvas| {
+        canvas.wallpaper(Rect(0, 0, 1160, 420), theme);
+        for (i, (label, anchor, placement, bubble)) in [
             (
                 "catalog-menu-below",
-                Rect(64, 92, 191, 32),
+                Rect(56, 92, 191, 32),
                 MenuPlacement::Auto,
+                false,
             ),
             (
                 "catalog-menu-above",
-                Rect(384, 335, 191, 32),
+                Rect(336, 336, 191, 32),
                 MenuPlacement::Above,
+                false,
             ),
             (
                 "catalog-context-menu",
-                Rect(642, 96, 24, 32),
+                Rect(592, 148, 24, 32),
                 MenuPlacement::Right,
+                false,
+            ),
+            (
+                "catalog-dock-menu",
+                Rect(967, 324, 54, 16),
+                MenuPlacement::Above,
+                true,
             ),
         ]
         .into_iter()
         .enumerate()
         {
+            let card_x = 24 + 280 * i as i32;
             canvas.card(
-                Rect(25 + 320 * i as i32, 24, 270, 372),
+                Rect(card_x, 24, 260, 372),
                 16,
                 theme,
                 true,
                 appearance.reduced_transparency,
             );
             canvas.label(
-                Rect(43 + 320 * i as i32, 33, 232, 29),
+                Rect(card_x + 18, 33, 224, 29),
                 &messages.get(label),
                 Metrics::FONT_BODY,
                 theme.text,
             );
-            let mut items: Vec<_> = [
-                ("files-action-new-folder", Some(UiIcon::FolderPlus), None),
-                ("copy", Some(UiIcon::Copy), Some("Ctrl+C")),
-                ("paste", Some(UiIcon::Paste), Some("Ctrl+V")),
-                ("catalog-menu-item-disabled", None, None),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(index, (label, icon, shortcut))| MenuItem {
-                id: index as u32,
-                label: messages.get(label),
-                shortcut: shortcut.map(str::to_owned),
-                icon,
-                disabled: index == 3,
-                checked: false,
-                separator_before: index == 3,
-            })
-            .collect();
+            let mut items: Vec<_> = if bubble {
+                [
+                    ("shell-dock-show", None, None),
+                    ("shell-dock-new-window", None, None),
+                    ("shell-dock-minimize", None, None),
+                    ("shell-dock-close-windows", None, None),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (key, icon, shortcut))| MenuItem {
+                    id: index as u32,
+                    label: messages.get(key),
+                    shortcut,
+                    icon,
+                    disabled: false,
+                    checked: false,
+                    separator_before: index == 3,
+                })
+                .collect()
+            } else {
+                [
+                    ("files-action-new-folder", Some(UiIcon::FolderPlus), None),
+                    ("copy", Some(UiIcon::Copy), Some("Ctrl+C")),
+                    ("paste", Some(UiIcon::Paste), Some("Ctrl+V")),
+                    ("catalog-menu-item-disabled", None, None),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (label, icon, shortcut))| MenuItem {
+                    id: index as u32,
+                    label: messages.get(label),
+                    shortcut: shortcut.map(str::to_owned),
+                    icon,
+                    disabled: index == 3,
+                    checked: false,
+                    separator_before: index == 3,
+                })
+                .collect()
+            };
             if i == 0 {
                 items[0].checked = true;
             }
             let mut state = MenuState::default();
             state.open_context_at(anchor, items, placement, true);
             state.set_highlighted(Some(1), true);
-            draw_menu(
-                canvas,
-                &mut A11yTree::default(),
-                WidgetId(1),
-                &state,
-                theme,
-                appearance,
-            );
+            if bubble {
+                draw_dock_menu(
+                    canvas,
+                    &mut A11yTree::default(),
+                    WidgetId(1 + i as u64),
+                    &state,
+                    theme,
+                    appearance,
+                );
+            } else {
+                draw_menu(
+                    canvas,
+                    &mut A11yTree::default(),
+                    WidgetId(1 + i as u64),
+                    &state,
+                    theme,
+                    appearance,
+                );
+            }
         }
     })
 }

@@ -26,7 +26,7 @@ pub use dock::{
 #[cfg(feature = "icon-loader")]
 pub use icon_loader::{
     astraos_brand_icon, load_desktop_icon, load_icon_from_path, load_png_image,
-    load_svg_icon_bytes, resolve_icon_path,
+    load_svg_icon_bytes, resolve_icon_path, save_rgba_png,
 };
 pub use launcher::{
     LauncherDir, LauncherItem, LauncherLayout, LauncherMetrics, LauncherSpec, draw_launcher,
@@ -61,13 +61,15 @@ pub use widgets::{
     SidebarStyle, SliderSpec, SsdTitlebarSpec, StepItem, StepState, TabBarLayout, TabBarSpec,
     TabItem, TextFieldSpec, TextInputState, TextKeyResult, ToggleSpec, ToolbarItemSpec, WidgetId,
     WindowControlsLayout, WindowControlsSpec, draw_alert, draw_button, draw_cc_card,
-    draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface, draw_center_tile, draw_checkbox,
+    draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface, draw_cc_surface_glass,
+    draw_center_tile, draw_checkbox,
     draw_compact_steps, draw_dialog, draw_dock_menu, draw_dock_menu_with_glass, draw_lock_clock,
     draw_menu, draw_modal, draw_named_icon_button, draw_notification_card,
     draw_notification_group_header, draw_notification_header, draw_notification_stack,
     draw_notification_stack_depth, draw_notification_surface, draw_notification_surface_glass,
-    draw_notification_widgets, draw_panel_item, draw_panel_menu, draw_path_bar, draw_pill_slider,
-    draw_popover, draw_popover_divider, draw_popover_header, draw_popover_row,
+    draw_notification_widgets, draw_panel_item, draw_panel_menu, draw_panel_menu_with_glass,
+    draw_path_bar, draw_pill_slider, draw_popover, draw_popover_divider, draw_popover_glass,
+    draw_popover_header, draw_popover_row,
     draw_popover_section, draw_popover_switch, draw_progress, draw_radio, draw_scroll_edge,
     draw_scrollbar, draw_search_field, draw_segmented_control, draw_select, draw_settings_card,
     draw_settings_divider, draw_sheet, draw_sidebar, draw_slider, draw_ssd_titlebar,
@@ -136,6 +138,10 @@ pub trait App {
 
     fn cursor(&self) -> CursorShape {
         CursorShape::Default
+    }
+
+    fn wants_animation(&self) -> bool {
+        false
     }
 }
 

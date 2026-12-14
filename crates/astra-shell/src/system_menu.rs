@@ -3,15 +3,15 @@ use std::{cell::RefCell, path::PathBuf, process::ExitCode};
 use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, Action, Anchor, App, AppIconImage, Appearance, ButtonSpec, ButtonVariant, Canvas,
-    ControlSize, ControlState, Event, Face, KeyboardInteractivity, Keysym, Layer, LayerOptions,
-    MenuItem, MenuPlacement, MenuState, Metrics, PANEL_HEIGHT, PANEL_POPOVER_MARGIN, Pointer, Rect,
-    Theme, WidgetId, WindowControlsLayout, WindowControlsSpec, WindowOptions, astraos_brand_icon,
-    channel, draw_button, draw_dock_menu_with_glass, draw_panel_menu, draw_settings_card,
+    ControlSize, ControlState, Event, Face, Keysym, MenuItem, MenuPlacement, MenuState, Metrics,
+    PANEL_HEIGHT, PANEL_POPOVER_MARGIN, Pointer, Rect, Theme, WidgetId, WindowControlsLayout,
+    WindowControlsSpec, WindowOptions, astraos_brand_icon, channel, draw_button,
+    draw_dock_menu_with_glass, draw_panel_menu_with_glass, draw_settings_card,
     draw_settings_divider, draw_window_controls, render_offscreen, run, run_layer,
 };
 
 use crate::{
-    centers::{OverlayGlass, overlay_input_region},
+    centers::{OverlayGlass, popup_layer_options},
     dock::{self, pins},
     sys::{SystemInfo, dock_desktop_id, power_action, probe_system_info, send_ctl, spawn_app},
 };
@@ -41,17 +41,19 @@ pub struct DockMenu {
     pub anchor: Rect,
     pub placement: MenuPlacement,
     windows: DockWindows,
+    desktop_id: Option<String>,
 }
 
 struct DockMenuActions {
     app: String,
     locale: String,
+    placement: MenuPlacement,
     pin: Option<(pins::DockPin, bool)>,
 }
 
 impl DockMenu {
-    pub fn parse(args: &[String]) -> Result<Self, String> {
-        let [app, side, x, y, width, height, state, ..] = args else {
+    pub fn parse(args: &[String]) -> Result<(Self, usize), String> {
+        let [app, side, x, y, width, height, state, rest @ ..] = args else {
             return Err("expected --dock-menu APP SIDE X Y W H STATE".into());
         };
         let placement = match side.as_str() {
@@ -61,16 +63,27 @@ impl DockMenu {
             _ => return Err("invalid dock menu side".into()),
         };
         let number = |value: &str| value.parse().map_err(|_| "invalid dock menu anchor");
-        Ok(Self {
-            app: app.to_owned(),
-            anchor: Rect(number(x)?, number(y)?, number(width)?, number(height)?),
-            placement,
-            windows: match state.as_str() {
-                "visible" | "yes" => DockWindows::Visible,
-                "minimized" => DockWindows::Minimized,
-                _ => DockWindows::Closed,
+        let (desktop_id, consumed) = match rest.first() {
+            Some(arg) if !arg.starts_with("--") => {
+                let id = (arg != "-" && !arg.is_empty()).then(|| arg.clone());
+                (id, 8)
+            }
+            _ => (None, 7),
+        };
+        Ok((
+            Self {
+                app: app.to_owned(),
+                anchor: Rect(number(x)?, number(y)?, number(width)?, number(height)?),
+                placement,
+                windows: match state.as_str() {
+                    "visible" | "yes" => DockWindows::Visible,
+                    "minimized" => DockWindows::Minimized,
+                    _ => DockWindows::Closed,
+                },
+                desktop_id,
             },
-        })
+            consumed,
+        ))
     }
 
     fn pin_action(&self, locale: &str) -> Option<(pins::DockPin, bool)> {
@@ -80,10 +93,14 @@ impl DockMenu {
         if let Some(pin) = pins::current().into_iter().find(|pin| pin.key == self.app) {
             return Some((pin, true));
         }
+        let desktop_id = self
+            .desktop_id
+            .clone()
+            .or_else(|| dock_desktop_id(&self.app, locale))?;
         Some((
             pins::DockPin {
                 key: self.app.clone(),
-                desktop_id: dock_desktop_id(&self.app, locale)?,
+                desktop_id,
             },
             false,
         ))
@@ -423,30 +440,36 @@ impl App for SystemMenuApp {
     }
 
     fn input_region(&self) -> Option<Rect> {
-        overlay_input_region(self.size)
+        let bounds = self.hits.borrow().bounds;
+        if bounds.2 > 0 && bounds.3 > 0 {
+            Some(bounds)
+        } else {
+            Some(Rect(0, 0, 0, 0))
+        }
     }
 
     fn draw(&self, canvas: &mut Canvas<'_>) {
         let mut a11y = A11yTree::default();
         let panel = self.dock_app.is_none();
         let appearance = self.glass.material(self.appearance);
+        let compositor_glass = self.glass.supports_blur() && !appearance.reduced_transparency;
         if panel {
-            if let Some((bounds, rows)) = draw_panel_menu(
+            if let Some((bounds, rows)) = draw_panel_menu_with_glass(
                 canvas,
                 &mut a11y,
                 WidgetId(90),
                 &self.menu,
                 self.theme,
                 appearance,
+                compositor_glass,
             ) {
-                self.glass.sync_popover(bounds, appearance);
+                self.glass.sync_popover_radius(bounds, 14, appearance);
                 *self.hits.borrow_mut() = SystemMenuHits { bounds, rows };
             } else {
                 self.glass.clear();
                 *self.hits.borrow_mut() = SystemMenuHits::default();
             }
         } else {
-            let compositor_glass = self.glass.supports_blur() && !appearance.reduced_transparency;
             if let Some(layout) = draw_dock_menu_with_glass(
                 canvas,
                 &mut a11y,
@@ -501,13 +524,14 @@ pub(super) fn run_dock_menu(
     let actions = DockMenuActions {
         app: request.app,
         locale: locale.to_owned(),
+        placement: request.placement,
         pin,
     };
     let app = SystemMenuApp::with_menu(appearance, menu, Some(actions), instant);
     run_menu(app, snapshot)
 }
 
-fn run_menu(app: SystemMenuApp, snapshot: Option<PathBuf>) -> ExitCode {
+fn run_menu(mut app: SystemMenuApp, snapshot: Option<PathBuf>) -> ExitCode {
     let namespace = app.namespace();
     if let Some(path) = snapshot {
         let surface = match render_offscreen(1280, 800, 1, |c| {
@@ -527,21 +551,40 @@ fn run_menu(app: SystemMenuApp, snapshot: Option<PathBuf>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let (_tx, rx) = channel::channel();
-    match run_layer(
-        LayerOptions {
+    let (screen_w, screen_h) = app.glass.screen_size();
+    let options = if let Some(dock) = &app.dock_app {
+        let (surf_w, surf_h) = (360_i32.min(screen_w), 360_i32.min(screen_h));
+        let a = app.menu.anchor;
+        let (surf_x, surf_y) = match dock.placement {
+            MenuPlacement::Left => (
+                (a.0 - surf_w + 16).clamp(0, (screen_w - surf_w).max(0)),
+                (a.1 + a.3 / 2 - surf_h / 2).clamp(0, (screen_h - surf_h).max(0)),
+            ),
+            MenuPlacement::Right => (
+                (a.0 + a.2 - 16).clamp(0, (screen_w - surf_w).max(0)),
+                (a.1 + a.3 / 2 - surf_h / 2).clamp(0, (screen_h - surf_h).max(0)),
+            ),
+            _ => (
+                (a.0 + a.2 / 2 - surf_w / 2).clamp(0, (screen_w - surf_w).max(0)),
+                (a.1 - surf_h + 24).clamp(0, (screen_h - surf_h).max(0)),
+            ),
+        };
+        app.menu.anchor = Rect(a.0 - surf_x, a.1 - surf_y, a.2, a.3);
+        app.size = (surf_w, surf_h);
+        popup_layer_options(
             namespace,
-            layer: Layer::Overlay,
-            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
-            size: (0, 0),
-            exclusive_zone: -1,
-            margin: (0, 0, 0, 0),
-            keyboard: KeyboardInteractivity::Exclusive,
-            transparent: true,
-        },
-        app,
-        rx,
-    ) {
+            Anchor::TOP | Anchor::LEFT,
+            (surf_w as u32, surf_h as u32),
+            (surf_y, 0, 0, surf_x),
+        )
+    } else {
+        let size = (300, 340);
+        app.size = (size.0 as i32, size.1 as i32);
+        popup_layer_options(namespace, Anchor::TOP | Anchor::LEFT, size, (0, 0, 0, 0))
+    };
+
+    let (_tx, rx) = channel::channel();
+    match run_layer(options, app, rx) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("astra-shell system-menu: {err}");
@@ -930,6 +973,7 @@ mod tests {
             anchor: Rect(420, 740, 48, 48),
             placement: MenuPlacement::Above,
             windows: DockWindows::Visible,
+            desktop_id: None,
         };
         let messages = Messages::new("en");
         let items = request.items(&messages, None);
@@ -941,20 +985,50 @@ mod tests {
             Some(DockMenuActions {
                 app: request.app,
                 locale: "en".into(),
+                placement: request.placement,
                 pin: None,
             }),
             true,
         );
         assert!(!app.menu.is_animating());
         assert_eq!(app.menu.highlighted, None);
+        let _ = render_offscreen(1280, 800, 1, |c| app.draw(c)).unwrap();
         let region = app
             .input_region()
-            .expect("dock menu leaves topbar pass-through");
-        assert_eq!(region.1, PANEL_HEIGHT);
+            .expect("dock menu restricts input to its own bubble bounds");
+        assert!(region.1 >= PANEL_HEIGHT);
+        assert!(region.2 > 120 && region.2 < 400);
+        assert!(region.3 > 80 && region.3 < 300);
         assert!(matches!(
             app.event(Event::Pointer(Pointer::SecondaryPress, 20, 400)),
             Action::Close
         ));
+        // Centered horizontally over anchor (420 + 48/2 = 444).
+        let center_x = region.0 + region.2 / 2;
+        assert!((center_x - 444).abs() <= 2);
+
+        let with_id: Vec<String> = [
+            "org.example.App",
+            "above",
+            "420",
+            "740",
+            "54",
+            "86",
+            "visible",
+            "org.example.App.desktop",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let (parsed, consumed) = DockMenu::parse(&with_id).unwrap();
+        assert_eq!(consumed, 8);
+        assert_eq!(
+            parsed.desktop_id.as_deref(),
+            Some("org.example.App.desktop")
+        );
+        let (parsed_legacy, consumed_legacy) = DockMenu::parse(&with_id[..7]).unwrap();
+        assert_eq!(consumed_legacy, 7);
+        assert_eq!(parsed_legacy.desktop_id, None);
     }
 
     #[test]

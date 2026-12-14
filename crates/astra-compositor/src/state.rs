@@ -67,6 +67,14 @@ use crate::{
 };
 
 pub(crate) const PANEL_NAMESPACE: &str = "astra-panel";
+pub(crate) const DOCK_MENU_NAMESPACE: &str = "astra-dock-menu";
+pub(crate) const DISMISSIBLE_OVERLAYS: &[&str] = &[
+    DOCK_MENU_NAMESPACE,
+    "astra-system-menu",
+    "astra-quick-settings",
+    "astra-notification-center",
+    "astra-status-popup",
+];
 
 use crate::{AppResult, CalloopData};
 
@@ -100,6 +108,9 @@ pub struct Astra {
     pub open_screenshot: Option<String>,
     pub pending_screenshot: Option<PendingScreenshot>,
     pub open_status_popup: Option<(String, i32)>,
+    pub open_dock_menu: Option<Vec<String>>,
+    pub dismiss_overlays: bool,
+    pub dismiss_dock_menu: bool,
     pub active_panel_overlay: Option<String>,
     pub panel_watchers: Vec<UnixStream>,
     pub panel_dirty: bool,
@@ -208,6 +219,9 @@ impl Astra {
             open_screenshot: None,
             pending_screenshot: None,
             open_status_popup: None,
+            open_dock_menu: None,
+            dismiss_overlays: false,
+            dismiss_dock_menu: false,
             active_panel_overlay: None,
             panel_watchers: Vec::new(),
             panel_dirty: false,
@@ -793,18 +807,66 @@ impl Astra {
         let rel = pos - output_geo.loc.to_f64();
         let map = layer_map_for_output(output);
         for &target_layer in layers {
-            if let Some(layer) = map.layer_under(target_layer, rel)
-                && let Some(geo) = map.layer_geometry(layer)
-                && let Some((wl, offset)) =
-                    layer.surface_under(rel - geo.loc.to_f64(), WindowSurfaceType::ALL)
-            {
-                let loc = (offset + geo.loc + output_geo.loc).to_f64();
-                let focus_on_click = layer.can_receive_keyboard_focus()
-                    && !matches!(layer.namespace(), PANEL_NAMESPACE | DOCK_NAMESPACE);
-                return Some((wl, loc, focus_on_click));
+            for layer in map.layers_on(target_layer) {
+                if let Some(geo) = map.layer_geometry(layer)
+                    && let Some((wl, offset)) =
+                        layer.surface_under(rel - geo.loc.to_f64(), WindowSurfaceType::ALL)
+                {
+                    let loc = (offset + geo.loc + output_geo.loc).to_f64();
+                    let focus_on_click = layer.can_receive_keyboard_focus()
+                        && !matches!(layer.namespace(), PANEL_NAMESPACE | DOCK_NAMESPACE);
+                    return Some((wl, loc, focus_on_click));
+                }
             }
         }
         None
+    }
+
+    pub fn has_dismissible_overlay(&self) -> bool {
+        let Some(output) = self.space.outputs().next() else {
+            return false;
+        };
+        let map = layer_map_for_output(output);
+        map.layers_on(Layer::Overlay)
+            .any(|layer| DISMISSIBLE_OVERLAYS.contains(&layer.namespace()))
+    }
+
+    pub fn dismissible_overlay_under(&self, pos: Point<f64, Logical>) -> bool {
+        let Some(output) = self.space.outputs().next() else {
+            return false;
+        };
+        let Some(output_geo) = self.space.output_geometry(output) else {
+            return false;
+        };
+        let rel = pos - output_geo.loc.to_f64();
+        let map = layer_map_for_output(output);
+        map.layers_on(Layer::Overlay).any(|layer| {
+            DISMISSIBLE_OVERLAYS.contains(&layer.namespace())
+                && map.layer_geometry(layer).is_some_and(|geo| {
+                    layer
+                        .surface_under(rel - geo.loc.to_f64(), WindowSurfaceType::ALL)
+                        .is_some()
+                })
+        })
+    }
+
+    pub fn is_panel_under(&self, pos: Point<f64, Logical>) -> bool {
+        let Some(output) = self.space.outputs().next() else {
+            return false;
+        };
+        let Some(output_geo) = self.space.output_geometry(output) else {
+            return false;
+        };
+        let rel = pos - output_geo.loc.to_f64();
+        let map = layer_map_for_output(output);
+        map.layers_on(Layer::Top).any(|layer| {
+            layer.namespace() == PANEL_NAMESPACE
+                && map.layer_geometry(layer).is_some_and(|geo| {
+                    layer
+                        .surface_under(rel - geo.loc.to_f64(), WindowSurfaceType::ALL)
+                        .is_some()
+                })
+        })
     }
 
     pub fn surface_under(
@@ -909,6 +971,21 @@ fn handle_control_stream(state: &mut Astra, mut stream: UnixStream) {
             }
         } else if trimmed == "get-overlay-glass" {
             let _ = writeln!(stream, "{}", state.supports_overlay_glass);
+        } else if trimmed == "get-shell-info" {
+            let (w, h) = state
+                .space
+                .outputs()
+                .next()
+                .and_then(|output| state.space.output_geometry(output))
+                .map_or((1280, 800), |geo| (geo.size.w, geo.size.h));
+            let _ = writeln!(stream, "{} {} {}", state.supports_overlay_glass, w, h);
+        } else if let Some(rest) = trimmed.strip_prefix("dock-menu\t") {
+            if !state.greeter_mode && !state.lock_active {
+                let args: Vec<String> = rest.split('\t').map(str::to_owned).collect();
+                if args.len() >= 7 {
+                    state.open_dock_menu = Some(args);
+                }
+            }
         } else if let Some(value) = trimmed.strip_prefix("overlay-glass ") {
             match crate::dock_glass::parse_overlay_glass_cmd(value) {
                 Some(crate::dock_glass::OverlayGlassCmd::Off(None)) => {

@@ -958,6 +958,7 @@ pub fn run_screenshot(
             ExitCode::FAILURE
         };
     }
+    let open_options = mode_arg == Some("options");
     let mode = match mode_arg {
         Some("full") => ScreenshotMode::Full,
         Some("window") => ScreenshotMode::Window,
@@ -967,6 +968,13 @@ pub fn run_screenshot(
     let mut app = ScreenshotOverlay::new(appearance, locale, mode, live);
     if let Some(path) = snapshot {
         app.ensure_default_selection();
+        if open_options {
+            let _ = render_offscreen(app.size.0, app.size.1, 1, |c| app.draw(c));
+            let anchor = app.hits.get().options;
+            let items = app.build_options_items();
+            app.options_menu
+                .open_context_at(anchor, items, MenuPlacement::Above, true);
+        }
         let result = render_offscreen(app.size.0, app.size.1, 1, |c| {
             super::draw_astra_wallpaper(c, app.size.0, app.size.1);
             app.draw(c);

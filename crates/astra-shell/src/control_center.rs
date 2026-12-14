@@ -2,15 +2,15 @@ use std::{cell::Cell, path::PathBuf, process::ExitCode};
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, App, Appearance, Canvas, CcCircleSpec, CenterTileSpec, Color, Event, Keysym,
-    Metrics, PillSliderSpec, Pointer, PopoverSpec, Rect, Theme, ThemeMode, UiIcon, WidgetId,
-    channel, draw_cc_card, draw_cc_circle_button, draw_cc_pill_tile, draw_cc_surface,
-    draw_pill_slider, pill_slider_track, pill_slider_value_from_x, render_offscreen, run_layer,
-    slider_key_step,
+    A11yTree, Action, Anchor, App, Appearance, Canvas, CcCircleSpec, CenterTileSpec, Color, Event,
+    Keysym, Metrics, PillSliderSpec, Pointer, PopoverSpec, Rect, Theme, ThemeMode, UiIcon,
+    WidgetId, channel, draw_cc_card, draw_cc_circle_button, draw_cc_pill_tile,
+    draw_cc_surface_glass, draw_pill_slider, pill_slider_track, pill_slider_value_from_x,
+    render_offscreen, run_layer, slider_key_step,
 };
 
 use crate::{
-    centers::{Controls, OverlayGlass, overlay_bounds, overlay_input_region, overlay_options},
+    centers::{Controls, OverlayGlass, ShellCache, overlay_bounds, popup_layer_options},
     notifications,
     sys::{
         AudioSummary, BluetoothSummary, NetworkSummary, probe_audio, probe_backlight,
@@ -20,6 +20,15 @@ use crate::{
 };
 
 const NAMESPACE: &str = "astra-quick-settings";
+
+struct ControlSnapshot {
+    network: NetworkSummary,
+    bluetooth: BluetoothSummary,
+    audio: AudioSummary,
+    brightness: Option<u8>,
+    dnd: Option<bool>,
+    notice_proxy: Option<zbus::blocking::Proxy<'static>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Control {
@@ -66,24 +75,21 @@ struct ControlCenter {
 
 impl ControlCenter {
     fn new(appearance: Appearance, locale: &str, live: bool) -> Self {
-        let notice_proxy = if live {
-            notifications::proxy().ok()
+        let cached = if live {
+            ShellCache::load()
         } else {
-            None
+            ShellCache::default()
         };
-        let dnd = notice_proxy
-            .as_ref()
-            .and_then(|proxy| proxy.call("DoNotDisturb", &()).ok());
         Self {
-            size: (1280, 800),
+            size: if live { (408, 560) } else { (1280, 800) },
             appearance,
             messages: Messages::new(locale),
-            network: probe_network(),
-            bluetooth: probe_bluetooth(),
-            audio: probe_audio(),
-            brightness: probe_backlight(),
-            dnd,
-            notice_proxy,
+            network: cached.network,
+            bluetooth: cached.bluetooth,
+            audio: cached.audio,
+            brightness: if live { probe_backlight() } else { None },
+            dnd: cached.dnd,
+            notice_proxy: None,
             volume_preview: None,
             brightness_preview: None,
             error: false,
@@ -93,6 +99,16 @@ impl ControlCenter {
             sound_track: Cell::default(),
             glass: OverlayGlass::new(NAMESPACE, live),
         }
+    }
+
+    fn save_cache(&self) {
+        ShellCache {
+            network: self.network.clone(),
+            bluetooth: self.bluetooth.clone(),
+            audio: self.audio.clone(),
+            dnd: self.dnd,
+        }
+        .save();
     }
 
     fn save_appearance(&mut self, next: Appearance) -> bool {
@@ -193,14 +209,30 @@ impl ControlCenter {
 }
 
 impl App for ControlCenter {
-    type Message = ();
+    type Message = ControlSnapshot;
 
     fn input_region(&self) -> Option<Rect> {
-        overlay_input_region(self.size)
+        let sheet = self.sheet.get();
+        if sheet.2 > 0 && sheet.3 > 0 {
+            Some(sheet)
+        } else {
+            Some(Rect(0, 0, 0, 0))
+        }
     }
 
-    fn event(&mut self, event: Event<()>) -> Action {
+    fn event(&mut self, event: Event<ControlSnapshot>) -> Action {
         match event {
+            Event::Message(snap) => {
+                self.network = snap.network;
+                self.bluetooth = snap.bluetooth;
+                self.audio = snap.audio;
+                if snap.brightness.is_some() {
+                    self.brightness = snap.brightness;
+                }
+                self.dnd = snap.dnd;
+                self.notice_proxy = snap.notice_proxy;
+                self.save_cache();
+            }
             Event::Resize(w, h) => self.size = (w, h),
             Event::AppearanceChanged(appearance) => self.appearance = appearance,
             Event::Key(key, modifiers) => {
@@ -301,7 +333,8 @@ impl App for ControlCenter {
 
         let mut a11y = A11yTree::default();
         let title = self.messages.get("shell-control-center");
-        let inner = draw_cc_surface(
+        let compositor_glass = self.glass.supports_blur() && !appearance.reduced_transparency;
+        let inner = draw_cc_surface_glass(
             canvas,
             &mut a11y,
             sheet,
@@ -312,6 +345,7 @@ impl App for ControlCenter {
             },
             theme,
             appearance,
+            compositor_glass,
         );
 
         let gap = 10;
@@ -778,8 +812,43 @@ pub fn run_control_center(
             Ok(())
         })
     } else {
-        let (_tx, rx) = channel::channel();
-        run_layer(overlay_options(NAMESPACE), app, rx)
+        let (tx, rx) = channel::channel();
+        std::thread::spawn(move || {
+            let (network, bluetooth, audio, brightness, (notice_proxy, dnd)) =
+                std::thread::scope(|s| {
+                    let net = s.spawn(probe_network);
+                    let bt = s.spawn(probe_bluetooth);
+                    let aud = s.spawn(probe_audio);
+                    let bl = s.spawn(probe_backlight);
+                    let dnd = s.spawn(|| {
+                        let proxy = notifications::proxy().ok();
+                        let val = proxy
+                            .as_ref()
+                            .and_then(|p| p.call("DoNotDisturb", &()).ok());
+                        (proxy, val)
+                    });
+                    (
+                        net.join().unwrap_or_default(),
+                        bt.join().unwrap_or_default(),
+                        aud.join().unwrap_or_default(),
+                        bl.join().unwrap_or(None),
+                        dnd.join().unwrap_or((None, None)),
+                    )
+                });
+            let _ = tx.send(ControlSnapshot {
+                network,
+                bluetooth,
+                audio,
+                brightness,
+                dnd,
+                notice_proxy,
+            });
+        });
+        run_layer(
+            popup_layer_options(NAMESPACE, Anchor::TOP | Anchor::RIGHT, (408, 560), (0, 0, 0, 0)),
+            app,
+            rx,
+        )
     };
     if let Err(err) = result {
         eprintln!("astra-shell control center: {err}");

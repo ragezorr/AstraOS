@@ -666,6 +666,9 @@ impl<A: App + 'static> Host<A> {
             canvas.clear_transparent();
         }
         self.app.draw(&mut canvas);
+        if !self.animating && self.app.wants_animation() {
+            self.animating = true;
+        }
 
         let region = self.app.input_region();
         if self.input_region != region {

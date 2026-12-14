@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    path::PathBuf,
     sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
@@ -8,7 +9,7 @@ use zbus::{
     blocking::{Connection, Proxy, connection::Builder},
     fdo::{self, RequestNameFlags},
     object_server::SignalEmitter,
-    zvariant::OwnedValue,
+    zvariant::{OwnedValue, Structure},
 };
 
 use crate::sys::send_ctl;
@@ -59,10 +60,112 @@ pub type Snapshot = (bool, Vec<Notice>, Vec<Notice>);
 
 struct Entry {
     notice: Notice,
+    icon: String,
+    temp_icon: Option<PathBuf>,
     expires: Option<Instant>,
     active: bool,
     transient: bool,
     resident: bool,
+}
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        if let Some(path) = self.temp_icon.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn save_hint_image_data(id: u32, hints: &HashMap<&str, OwnedValue>) -> Option<PathBuf> {
+    let val = hints
+        .get("image-data")
+        .or_else(|| hints.get("image_data"))
+        .or_else(|| hints.get("icon_data"))?;
+    let s: &Structure<'_> = val.downcast_ref().ok()?;
+    let fields = s.fields();
+    if fields.len() < 7 {
+        return None;
+    }
+    let width = i32::try_from(&fields[0]).ok()?;
+    let height = i32::try_from(&fields[1]).ok()?;
+    let rowstride = i32::try_from(&fields[2]).ok()?;
+    let has_alpha = bool::try_from(&fields[3]).ok()?;
+    let bits_per_sample = i32::try_from(&fields[4]).ok()?;
+    let channels = i32::try_from(&fields[5]).ok()?;
+    if !(1..=1024).contains(&width)
+        || !(1..=1024).contains(&height)
+        || bits_per_sample != 8
+        || channels != if has_alpha { 4 } else { 3 }
+        || rowstride < width * channels
+    {
+        return None;
+    }
+    let bytes: Vec<u8> = Vec::try_from(fields[6].try_clone().ok()?).ok()?;
+    let (w, h, stride, ch) = (
+        width as usize,
+        height as usize,
+        rowstride as usize,
+        channels as usize,
+    );
+    if bytes.len() < (h - 1) * stride + w * ch {
+        return None;
+    }
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in 0..h {
+        let row = &bytes[y * stride..y * stride + w * ch];
+        if has_alpha {
+            rgba.extend_from_slice(row);
+        } else {
+            for px in row.chunks_exact(3) {
+                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+        }
+    }
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("astra-notify-icons");
+    let path = base.join(format!("notice-{id}.png"));
+    astra_ui::save_rgba_png(&path, width as u32, height as u32, &rgba).ok()?;
+    Some(path)
+}
+
+fn build_icon_candidates(
+    temp_icon: Option<&PathBuf>,
+    app_icon: &str,
+    hints: &HashMap<&str, OwnedValue>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut push = |raw: &str| {
+        let clean: String = raw
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(512)
+            .collect();
+        if !clean.is_empty() && !parts.iter().any(|p| p == &clean) {
+            parts.push(clean);
+        }
+    };
+    if let Some(path) = temp_icon
+        && let Some(s) = path.to_str()
+    {
+        push(s);
+    }
+    for key in ["image-path", "image_path"] {
+        if let Some(val) = hints.get(key)
+            && let Ok(s) = <&str>::try_from(val)
+        {
+            push(s);
+        }
+    }
+    push(app_icon);
+    if let Some(val) = hints.get("desktop-entry")
+        && let Ok(s) = <&str>::try_from(val)
+    {
+        push(s);
+    }
+    parts.join("\t")
 }
 
 #[derive(Default)]
@@ -244,7 +347,7 @@ impl Notifications {
         &self,
         app_name: &str,
         replaces_id: u32,
-        _app_icon: &str,
+        app_icon: &str,
         summary: &str,
         body: &str,
         actions: Vec<&str>,
@@ -282,6 +385,8 @@ impl Notifications {
                     }
                 }
             };
+            let temp_icon = save_hint_image_data(id, &hints);
+            let icon = build_icon_candidates(temp_icon.as_ref(), app_icon, &hints);
             let expires = match expire_timeout {
                 0 => None,
                 1.. => Some(now + Duration::from_millis(expire_timeout as u64)),
@@ -308,6 +413,8 @@ impl Notifications {
                     now_seconds(),
                     actions,
                 ),
+                icon,
+                temp_icon,
                 expires,
                 active: true,
                 transient,
@@ -399,6 +506,16 @@ impl Center {
             .map(|entry| entry.notice.clone())
             .collect();
         (history.dnd, entries, banner)
+    }
+
+    fn icons(&self) -> HashMap<u32, String> {
+        let history = self.0.0.history.lock().unwrap();
+        history
+            .entries
+            .iter()
+            .filter(|entry| !entry.icon.is_empty())
+            .map(|entry| (entry.notice.0, entry.icon.clone()))
+            .collect()
     }
 
     async fn toggle_do_not_disturb(
@@ -558,6 +675,8 @@ mod tests {
                     parse_actions(&["default", "Activate"]),
                 ),
                 expires: Some(now),
+                icon: String::new(),
+                temp_icon: None,
                 active: true,
                 transient,
                 resident: false,
@@ -587,6 +706,8 @@ mod tests {
                 actions,
             ),
             expires: None,
+            icon: String::new(),
+            temp_icon: None,
             active: true,
             transient: false,
             resident: true,
@@ -624,5 +745,38 @@ mod tests {
                 .iter()
                 .all(|&(_, dl)| dl > now + Duration::from_secs(10))
         );
+    }
+
+    #[test]
+    fn extracts_image_data_hint_and_prioritizes_icon_candidates() {
+        let pixels = vec![24u8, 128, 255, 255].repeat(8 * 8);
+        let raw = zbus::zvariant::Value::from((8i32, 8i32, 32i32, true, 8i32, 4i32, pixels));
+        let mut hints: HashMap<&str, OwnedValue> = HashMap::new();
+        hints.insert("image-data", raw.try_into().unwrap());
+        hints.insert(
+            "image-path",
+            zbus::zvariant::Value::from("file:///tmp/custom.png")
+                .try_into()
+                .unwrap(),
+        );
+        hints.insert(
+            "desktop-entry",
+            zbus::zvariant::Value::from("google-chrome")
+                .try_into()
+                .unwrap(),
+        );
+
+        let temp = save_hint_image_data(999_001, &hints).expect("saves image-data PNG");
+        let img = astra_ui::load_icon_from_path(&temp).expect("saved PNG decodes cleanly");
+        assert_eq!((img.width(), img.height()), (8, 8));
+
+        let candidates = build_icon_candidates(Some(&temp), "telegram", &hints);
+        let parts: Vec<&str> = candidates.split('\t').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], temp.to_str().unwrap());
+        assert_eq!(parts[1], "file:///tmp/custom.png");
+        assert_eq!(parts[2], "telegram");
+        assert_eq!(parts[3], "google-chrome");
+        let _ = std::fs::remove_file(temp);
     }
 }

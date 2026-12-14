@@ -1262,20 +1262,61 @@ pub fn discover_apps(messages: &Messages, locale: &str, live: bool) -> Vec<AppEn
 }
 
 /// Resolves a running window's Wayland `app_id` (e.g. `org.example.editor`,
-/// `web-browser`) to its real desktop icon formatted as an `AppIconImage`.
+fn normalize_app_key(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn extract_exec_binary(exec_val: &str) -> String {
+    let mut tokens = exec_val.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return String::new();
+    };
+    let clean = first.trim_matches('"');
+    let chosen = if Path::new(clean)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "env")
+    {
+        tokens
+            .map(|t| t.trim_matches('"'))
+            .find(|t| !t.is_empty() && !t.starts_with('-') && !t.contains('='))
+            .unwrap_or(clean)
+    } else {
+        clean
+    };
+    Path::new(chosen)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(chosen)
+        .to_owned()
+}
+
+/// Resolves an application identifier, display name, icon name, or path (such as `Google Chrome`,
+/// `google-chrome`, `org.telegram.desktop`, `file:///...`) to its real desktop icon as `AppIconImage`.
 pub fn load_app_icon_by_id(app_id: &str) -> Option<Arc<AppIconImage>> {
-    let key = app_id.trim();
-    if key.is_empty() {
+    let raw = app_id.trim();
+    if raw.is_empty() {
         return None;
     }
+    if raw.starts_with('/') || raw.starts_with("file://") {
+        return load_desktop_icon(raw).map(Arc::new);
+    }
+
+    let key = raw.strip_suffix(".desktop").unwrap_or(raw);
     let key_lower = key.to_lowercase();
+    let key_norm = normalize_app_key(key);
 
     for dir in desktop_application_dirs() {
         for path in desktop_files(&dir) {
-            let stem_matches = path
+            let stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
-                .is_some_and(|s| s.eq_ignore_ascii_case(key));
+                .unwrap_or_default();
+            let stem_matches = stem.eq_ignore_ascii_case(key)
+                || (!key_norm.is_empty() && normalize_app_key(stem) == key_norm);
             let Ok(text) = fs::read_to_string(&path) else {
                 continue;
             };
@@ -1283,8 +1324,9 @@ pub fn load_app_icon_by_id(app_id: &str) -> Option<Arc<AppIconImage>> {
             let mut icon_name = String::new();
             let mut wm_class = String::new();
             let mut exec_bin = String::new();
-            for raw in text.lines() {
-                let line = raw.trim();
+            let mut names = Vec::new();
+            for raw_line in text.lines() {
+                let line = raw_line.trim();
                 if line.starts_with('[') {
                     in_entry = line == "[Desktop Entry]";
                     continue;
@@ -1296,32 +1338,50 @@ pub fn load_app_icon_by_id(app_id: &str) -> Option<Arc<AppIconImage>> {
                     icon_name = v.trim().to_owned();
                 } else if let Some(v) = line.strip_prefix("StartupWMClass=") {
                     wm_class = v.trim().to_owned();
-                } else if let Some(v) = line.strip_prefix("Exec=")
-                    && let Some((exec, _)) = parse_exec_line(v)
+                } else if let Some(v) = line.strip_prefix("Exec=") {
+                    exec_bin = extract_exec_binary(v);
+                } else if let Some(v) = line.strip_prefix("Name=") {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        names.push(trimmed.to_owned());
+                    }
+                } else if line.starts_with("Name[")
+                    && let Some((_, v)) = line.split_once("]=")
                 {
-                    exec_bin = Path::new(&exec)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or(&exec)
-                        .to_owned();
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        names.push(trimmed.to_owned());
+                    }
                 }
             }
             if icon_name.is_empty() {
                 continue;
             }
+            let matches_field = |field: &str| -> bool {
+                !field.is_empty()
+                    && (field.eq_ignore_ascii_case(key)
+                        || (!key_norm.is_empty() && normalize_app_key(field) == key_norm))
+            };
             let matched = stem_matches
-                || (!wm_class.is_empty() && wm_class.eq_ignore_ascii_case(key))
-                || (!exec_bin.is_empty() && exec_bin.eq_ignore_ascii_case(key));
+                || matches_field(&wm_class)
+                || matches_field(&exec_bin)
+                || names.iter().any(|n| matches_field(n));
             if matched && let Some(img) = load_desktop_icon(&icon_name) {
                 return Some(Arc::new(img));
             }
         }
     }
 
+    let hyphenated = key_lower.replace(' ', "-");
     load_desktop_icon(key)
         .or_else(|| {
             (key_lower != key)
                 .then(|| load_desktop_icon(&key_lower))
+                .flatten()
+        })
+        .or_else(|| {
+            (hyphenated != key_lower)
+                .then(|| load_desktop_icon(&hyphenated))
                 .flatten()
         })
         .map(Arc::new)

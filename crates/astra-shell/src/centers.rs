@@ -1,15 +1,12 @@
-use std::{
-    cell::{Cell, RefCell},
-    fmt::Write,
-};
+use std::{cell::RefCell, fmt::Write, fs, path::PathBuf};
 
 use astra_ui::{
     Anchor, Appearance, ControlState, DockMenuArrow, FocusManager, KeyboardInteractivity, Keysym,
-    Layer, LayerOptions, Modifiers, PANEL_HEIGHT, PANEL_POPOVER_MARGIN, PANEL_POPOVER_TOP,
-    POPOVER_RADIUS, Rect, ThemeMode, WidgetId,
+    Layer, LayerOptions, Modifiers, PANEL_POPOVER_MARGIN, PANEL_POPOVER_TOP, POPOVER_RADIUS, Rect,
+    ThemeMode, WidgetId,
 };
 
-use crate::sys::{query_ctl, send_ctl};
+use crate::sys::{AudioSummary, BluetoothSummary, NetworkSummary, query_ctl, send_ctl};
 
 pub fn overlay_options(namespace: &'static str) -> LayerOptions<'static> {
     LayerOptions {
@@ -22,6 +19,133 @@ pub fn overlay_options(namespace: &'static str) -> LayerOptions<'static> {
         keyboard: KeyboardInteractivity::Exclusive,
         transparent: true,
     }
+}
+
+/// Compact layer-shell overlay sized to the actual popup rather than the full display.
+/// Outside clicks are dismissed by the compositor and passed through to background apps.
+pub fn popup_layer_options(
+    namespace: &'static str,
+    anchor: Anchor,
+    size: (u32, u32),
+    margin: (i32, i32, i32, i32),
+) -> LayerOptions<'static> {
+    LayerOptions {
+        namespace,
+        layer: Layer::Overlay,
+        anchor,
+        size,
+        exclusive_zone: -1,
+        margin,
+        keyboard: KeyboardInteractivity::Exclusive,
+        transparent: true,
+    }
+}
+
+/// Lightweight RAM-backed cache in `$XDG_RUNTIME_DIR` so Control Center and
+/// menu-bar popups render real hardware state on frame 1 while refreshing in
+/// the background without blocking process startup.
+#[derive(Clone, Default)]
+pub struct ShellCache {
+    pub network: NetworkSummary,
+    pub bluetooth: BluetoothSummary,
+    pub audio: AudioSummary,
+    pub dnd: Option<bool>,
+}
+
+impl ShellCache {
+    fn path() -> Option<PathBuf> {
+        std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .map(|dir| dir.join("astra-shell-cache.v1"))
+    }
+
+    pub fn load() -> Self {
+        let Some(path) = Self::path() else {
+            return Self::default();
+        };
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        let mut cache = Self::default();
+        for line in raw.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "net_avail" => cache.network.available = value == "1",
+                "net_wifi" => cache.network.wifi_enabled = value == "1",
+                "net_conn" => cache.network.wifi_connected = value == "1",
+                "net_sig" => cache.network.wifi_signal = value.parse().ok(),
+                "net_ssid" if !value.is_empty() => cache.network.wifi_ssid = Some(value.to_owned()),
+                "bt_avail" => cache.bluetooth.available = value == "1",
+                "bt_pow" => cache.bluetooth.powered = value == "1",
+                "aud_avail" => cache.audio.available = value == "1",
+                "aud_vol" => cache.audio.volume_pct = value.parse().unwrap_or(0),
+                "aud_mute" => cache.audio.muted = value == "1",
+                "dnd" => {
+                    cache.dnd = match value {
+                        "1" => Some(true),
+                        "0" => Some(false),
+                        _ => None,
+                    };
+                }
+                _ => {}
+            }
+        }
+        cache
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::path() else {
+            return;
+        };
+        let mut out = String::with_capacity(256);
+        let b = |v: bool| if v { '1' } else { '0' };
+        let _ = writeln!(out, "net_avail={}", b(self.network.available));
+        let _ = writeln!(out, "net_wifi={}", b(self.network.wifi_enabled));
+        let _ = writeln!(out, "net_conn={}", b(self.network.wifi_connected));
+        if let Some(sig) = self.network.wifi_signal {
+            let _ = writeln!(out, "net_sig={sig}");
+        }
+        if let Some(ssid) = &self.network.wifi_ssid {
+            let clean: String = ssid.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+            let _ = writeln!(out, "net_ssid={clean}");
+        }
+        let _ = writeln!(out, "bt_avail={}", b(self.bluetooth.available));
+        let _ = writeln!(out, "bt_pow={}", b(self.bluetooth.powered));
+        let _ = writeln!(out, "aud_avail={}", b(self.audio.available));
+        let _ = writeln!(out, "aud_vol={}", self.audio.volume_pct);
+        let _ = writeln!(out, "aud_mute={}", b(self.audio.muted));
+        if let Some(dnd) = self.dnd {
+            let _ = writeln!(out, "dnd={}", b(dnd));
+        }
+        let _ = fs::write(path, out);
+    }
+}
+
+fn query_shell_info(live: bool) -> (bool, (i32, i32)) {
+    if !live {
+        return (false, (1280, 800));
+    }
+    if let Some(raw) = query_ctl("get-shell-info") {
+        let mut parts = raw.split_whitespace();
+        if let Some(glass) = parts.next() {
+            let enabled = glass == "true";
+            let w = parts
+                .next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(1280);
+            let h = parts
+                .next()
+                .and_then(|s| s.parse::<i32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(800);
+            return (enabled, (w, h));
+        }
+    }
+    let enabled = query_ctl("get-overlay-glass").is_some_and(|s| s.trim() == "true");
+    (enabled, (1280, 800))
 }
 
 pub fn overlay_bounds(size: (i32, i32), preferred: (i32, i32)) -> Rect {
@@ -42,35 +166,28 @@ pub fn popover_bounds(
     Rect(x, top, w, h)
 }
 
-/// Leaves the top menu bar interactive so clicking any topbar icon toggles or switches in 1 click.
-pub fn overlay_input_region((width, height): (i32, i32)) -> Option<Rect> {
-    Some(Rect(
-        0,
-        PANEL_HEIGHT,
-        width.max(0),
-        (height - PANEL_HEIGHT).max(0),
-    ))
-}
-
 pub struct OverlayGlass {
     namespace: &'static str,
     live: bool,
     enabled: bool,
-    masks: RefCell<Vec<(Rect, i32)>>,
-    tone: Cell<Option<ThemeMode>>,
+    screen_size: (i32, i32),
     popup_cmd: RefCell<Option<String>>,
 }
 
 impl OverlayGlass {
     pub fn new(namespace: &'static str, live: bool) -> Self {
+        let (enabled, screen_size) = query_shell_info(live);
         Self {
             namespace,
             live,
-            enabled: live && query_ctl("get-overlay-glass").is_some_and(|s| s.trim() == "true"),
-            masks: RefCell::default(),
-            tone: Cell::default(),
+            enabled,
+            screen_size,
             popup_cmd: RefCell::default(),
         }
+    }
+
+    pub fn screen_size(&self) -> (i32, i32) {
+        self.screen_size
     }
 
     pub fn supports_blur(&self) -> bool {
@@ -85,7 +202,11 @@ impl OverlayGlass {
     }
 
     pub fn sync_popover(&self, rect: Rect, appearance: Appearance) {
-        self.sync_group(&[(rect, POPOVER_RADIUS)], appearance);
+        self.sync_glass_cards(&[(rect, POPOVER_RADIUS)], appearance);
+    }
+
+    pub fn sync_popover_radius(&self, rect: Rect, radius: i32, appearance: Appearance) {
+        self.sync_glass_cards(&[(rect, radius)], appearance);
     }
 
     pub fn sync_dock_popup(
@@ -121,7 +242,6 @@ impl OverlayGlass {
             return;
         }
         if send_ctl(&command) {
-            self.masks.borrow_mut().clear();
             *self.popup_cmd.borrow_mut() = Some(command);
         }
     }
@@ -143,52 +263,12 @@ impl OverlayGlass {
             return;
         }
         if send_ctl(&command) {
-            self.masks.borrow_mut().clear();
             *self.popup_cmd.borrow_mut() = Some(command);
         }
     }
 
-    pub fn sync_group(&self, masks: &[(Rect, i32)], appearance: Appearance) {
-        self.sync(masks, Some(appearance.mode), appearance);
-    }
-
-    fn sync(&self, masks: &[(Rect, i32)], tone: Option<ThemeMode>, appearance: Appearance) {
-        if !self.enabled || appearance.reduced_transparency || masks.is_empty() {
-            self.clear();
-            return;
-        }
-        if self.popup_cmd.borrow().is_none()
-            && self.tone.get() == tone
-            && self.masks.borrow().as_slice() == masks
-        {
-            return;
-        }
-        let mut command = format!("overlay-glass {}", self.namespace);
-        match tone {
-            Some(ThemeMode::Light) => command.push_str(" light"),
-            Some(ThemeMode::Dark) => command.push_str(" dark"),
-            None => {}
-        }
-        for (Rect(x, y, w, h), radius) in masks {
-            let _ = write!(command, " {x} {y} {w} {h} {radius}");
-        }
-        if tone.is_none() {
-            command.push_str(" 100");
-        }
-        if send_ctl(&command) {
-            *self.popup_cmd.borrow_mut() = None;
-            self.tone.set(tone);
-            let mut previous = self.masks.borrow_mut();
-            previous.clear();
-            previous.extend_from_slice(masks);
-        }
-    }
-
     pub fn clear(&self) {
-        let had_masks = !self.masks.borrow().is_empty();
-        let had_popup = self.popup_cmd.borrow_mut().take().is_some();
-        if had_masks || had_popup {
-            self.masks.borrow_mut().clear();
+        if self.popup_cmd.borrow_mut().take().is_some() {
             send_ctl(&format!("overlay-glass off {}", self.namespace));
         }
     }

@@ -58,6 +58,7 @@ struct CalloopData {
     dock_child: Option<Child>,
     launcher_child: Option<Child>,
     system_menu_child: Option<Child>,
+    dock_menu_child: Option<Child>,
     quick_settings_child: Option<Child>,
     notification_center_child: Option<Child>,
     notification_banner_child: Option<Child>,
@@ -71,6 +72,7 @@ impl CalloopData {
     fn reap_panel_overlays(&mut self) {
         for slot in [
             &mut self.system_menu_child,
+            &mut self.dock_menu_child,
             &mut self.quick_settings_child,
             &mut self.notification_center_child,
             &mut self.notification_banner_child,
@@ -95,6 +97,7 @@ impl CalloopData {
     fn close_panel_overlays(&mut self) {
         for slot in [
             &mut self.system_menu_child,
+            &mut self.dock_menu_child,
             &mut self.quick_settings_child,
             &mut self.notification_center_child,
             &mut self.notification_banner_child,
@@ -265,8 +268,38 @@ impl CalloopData {
             }
         }
         self.reap_panel_overlays();
+        if std::mem::take(&mut self.state.dismiss_overlays) {
+            self.close_panel_overlays();
+        } else if std::mem::take(&mut self.state.dismiss_dock_menu)
+            && let Some(mut child) = self.dock_menu_child.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            if self
+                .state
+                .overlay_glass
+                .as_ref()
+                .is_some_and(|spec| spec.namespace == state::DOCK_MENU_NAMESPACE)
+            {
+                self.state.overlay_glass = None;
+                self.state.needs_redraw = true;
+            }
+        }
         let can_open_overlay =
             !self.state.greeter_mode && !self.state.lock_active && !self.state.open_lock;
+
+        if let Some(dock_args) = self.state.open_dock_menu.take()
+            && can_open_overlay
+        {
+            self.close_panel_overlays();
+            let mut args = Vec::with_capacity(dock_args.len() + 1);
+            args.push("--dock-menu".to_owned());
+            args.extend(dock_args);
+            match self.state.spawn_shell_args(&args) {
+                Ok(child) => self.dock_menu_child = Some(child),
+                Err(error) => eprintln!("Could not launch AstraOS Dock Menu: {error}"),
+            }
+        }
 
         if std::mem::take(&mut self.state.open_system_menu) && can_open_overlay {
             if self.system_menu_child.is_some() {
@@ -537,6 +570,7 @@ fn main() -> AppResult {
         dock_child: None,
         launcher_child: None,
         system_menu_child: None,
+        dock_menu_child: None,
         quick_settings_child: None,
         notification_center_child: None,
         notification_banner_child: None,

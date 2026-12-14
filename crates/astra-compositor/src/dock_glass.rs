@@ -458,16 +458,24 @@ fn overlay_region(output: &Output, spec: &OverlayGlassSpec) -> Option<(Id, Glass
         .find(|l| l.namespace() == spec.namespace.as_str())?;
     let geometry = map.layer_geometry(layer)?;
     let scale = output.current_scale().fractional_scale();
+    let surface_rect = Rectangle::from_size(geometry.size);
     let mut masks = Vec::with_capacity(spec.masks.len());
-    let mut rect = spec.masks.first()?.0;
-    for &(mut mask, radius) in &spec.masks {
-        if !Rectangle::from_size(geometry.size).contains_rect(mask) {
-            return None;
+    let mut rect: Option<Rectangle<i32, Logical>> = None;
+    for &(mask, radius) in &spec.masks {
+        let Some(mut clipped) = surface_rect.intersection(mask) else {
+            continue;
+        };
+        if clipped.size.w < 4 || clipped.size.h < 4 {
+            continue;
         }
-        rect = rect.merge(mask);
-        mask.loc += geometry.loc;
-        masks.push((mask.to_physical_precise_round(scale), radius));
+        rect = Some(match rect {
+            Some(acc) => acc.merge(clipped),
+            None => clipped,
+        });
+        clipped.loc += geometry.loc;
+        masks.push((clipped.to_physical_precise_round(scale), radius));
     }
+    let rect = rect?;
     let body = masks.iter().map(|(r, _)| *r).reduce(Rectangle::merge)?;
     let arrow_pad_l = spec
         .arrow

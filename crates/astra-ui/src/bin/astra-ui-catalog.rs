@@ -22,9 +22,9 @@ use astra_ui::{
     draw_toolbar_title, draw_tooltip, draw_window_controls, render_offscreen, run,
 };
 use astra_ui::{
-    AppBadgeKind, DOCK_SURFACE_HEIGHT, DockConfig, DockIndicator, DockItem, DockMotion,
+    AppBadgeKind, DOCK_SURFACE_HEIGHT, DockConfig, DockIndicator, DockItem, DockMotion, DockStyle,
     LauncherItem, LauncherSpec, SessionAccount, SessionScreenSpec, draw_dock,
-    draw_dock_with_motion, draw_launcher, draw_session_screen, session_ids,
+    draw_dock_with_config, draw_dock_with_motion, draw_launcher, draw_session_screen, session_ids,
 };
 
 const ID_BTN_DIALOG: WidgetId = WidgetId(10);
@@ -1801,7 +1801,7 @@ fn main() -> ExitCode {
         }
     }
 
-    if let Some(path) = gallery_snapshot {
+    if let Some(path) = gallery_snapshot.or_else(|| entry.and(snapshot.clone())) {
         if let Err(err) = catalog::snapshot(&path, entry, mode, &locale, size, scale) {
             eprintln!("astra-ui-catalog: {err}");
             return ExitCode::FAILURE;
@@ -2228,25 +2228,26 @@ fn render_dock_catalog(
             ..ControlState::default()
         },
     });
-    let clear_appearance = Appearance {
-        glass_intensity: 0,
-        ..appearance
+    let docked_cfg = DockConfig {
+        style: DockStyle::Docked,
+        ..DockConfig::default()
     };
     let mag_cfg = DockConfig {
         magnification: 75,
         ..DockConfig::default()
     };
     let (mw, mh) = mag_cfg.surface_size(items.len(), 1);
-    let total_w = (mw as i32).max(560);
-    let total_h = DOCK_SURFACE_HEIGHT * 2 + mh as i32 + 32;
+    let total_w = (mw as i32 + 56).max(600);
+    let bottom_pad = 18;
+    let total_h = DOCK_SURFACE_HEIGHT * 2 + mh as i32 + 56 + bottom_pad;
     render_offscreen(total_w, total_h, scale, |canvas| {
         let mut a11y = A11yTree::default();
         canvas.showcase_wallpaper(Rect(0, 0, total_w, total_h), 0);
-        let top = Rect(0, 0, total_w, DOCK_SURFACE_HEIGHT);
+        let top = Rect(0, 12, total_w, DOCK_SURFACE_HEIGHT);
         draw_dock(canvas, &mut a11y, top, &items, appearance);
-        let mid = Rect(0, DOCK_SURFACE_HEIGHT + 16, total_w, DOCK_SURFACE_HEIGHT);
-        draw_dock(canvas, &mut a11y, mid, &items, clear_appearance);
-        let bottom = Rect(0, DOCK_SURFACE_HEIGHT * 2 + 32, total_w, mh as i32);
+        let mid = Rect(0, DOCK_SURFACE_HEIGHT + 32, total_w, DOCK_SURFACE_HEIGHT);
+        draw_dock_with_config(canvas, &mut a11y, mid, &items, appearance, docked_cfg);
+        let bottom = Rect(0, DOCK_SURFACE_HEIGHT * 2 + 52, total_w, mh as i32);
         draw_dock_with_motion(
             canvas,
             &mut a11y,
@@ -2268,8 +2269,9 @@ fn render_panel_catalog(
     mode: ThemeMode,
     locale: &str,
 ) -> Result<OffscreenSurface, Box<dyn std::error::Error>> {
-    let theme = Theme::for_mode(mode);
     let messages = Messages::new(locale);
+    let clock_label = format!("{}  10:18", astra_i18n::format_date_parts(locale, 1, 14, 12));
+    let clock_name = messages.get("shell-notification-center");
     let names = [
         messages.get("shell-apps"),
         messages.get("shell-layout"),
@@ -2281,14 +2283,14 @@ fn render_panel_catalog(
         messages.get("shell-battery"),
         messages.get("shell-battery-charging"),
         messages.get("shell-control-center"),
+        clock_name,
     ];
-    render_offscreen(560, 110, scale, |canvas| {
+    render_offscreen(740, 124, scale, |canvas| {
         let mut a11y = A11yTree::default();
-        canvas.fill(Rect(0, 0, 560, 110), theme.background);
+        canvas.showcase_wallpaper(Rect(0, 0, 740, 124), 0);
         for (index, reduced_transparency) in [false, true].into_iter().enumerate() {
-            let y = 15 + index as i32 * 50;
-            let row = Rect(16, y, 528, PANEL_HEIGHT);
-            canvas.fill(Rect(row.0, y - 5, row.2, row.3 + 10), Theme::dark().sidebar);
+            let y = 18 + index as i32 * 56;
+            let row = Rect(16, y, 708, PANEL_HEIGHT);
             let style = PanelStyle::new(Appearance {
                 mode,
                 reduced_transparency,
@@ -2409,6 +2411,23 @@ fn render_panel_catalog(
                 );
                 x += width + Metrics::SPACE_XS;
             }
+            let clock_w = astra_ui::panel_item_width_ex(canvas, Some(&clock_label), None, false);
+            draw_panel_item(
+                canvas,
+                &mut a11y,
+                Rect(row.0 + row.2 - Metrics::SPACE_SM - clock_w, y, clock_w, PANEL_HEIGHT),
+                &PanelItemSpec {
+                    id: WidgetId(1 + (index * names.len() + 10) as u64),
+                    name: &names[10],
+                    label: Some(&clock_label),
+                    icon: None,
+                    active: false,
+                    label_before_icon: false,
+                    badge_label: false,
+                    state: ControlState::default(),
+                },
+                style,
+            );
         }
     })
 }
@@ -3001,20 +3020,23 @@ fn render_stage4_catalog(
         );
 
         // Settings card + large sculpted icons + Path Bar showcase below
+        let messages = Messages::new(locale);
+        let transparency_lbl = messages.get("settings-appearance-transparency");
+        let transparency_desc = messages.get("settings-appearance-transparency-desc");
         let scroll_box = Rect(rx, 404, 340, 200);
         draw_settings_card(canvas, scroll_box, theme, appearance);
         draw_switch_row(
             canvas,
             &mut a11y,
             Rect(scroll_box.0 + 14, scroll_box.1 + 10, scroll_box.2 - 28, 44),
-            "Glass effect",
-            Some("Right-aligned settings row"),
+            &transparency_lbl,
+            Some(&transparency_desc),
             &ToggleSpec {
                 id: WidgetId(549),
-                label: "Glass effect",
-                checked: true,
+                label: &transparency_lbl,
+                checked: false,
                 indeterminate: false,
-                progress: Some(1.0),
+                progress: Some(0.0),
                 lift: Some(0.0),
                 state: ControlState::default(),
             },
@@ -3295,10 +3317,12 @@ fn render_centers_catalog(
     use astra_ui::{
         CenterTileSpec, NOTIFICATION_ACTION_HEIGHT, NotificationCardSpec, NotificationHeaderSpec,
         NotificationWidgetsSpec, POPOVER_HEADER_HEIGHT, PopoverRowSpec, PopoverSpec,
-        draw_center_tile, draw_notification_card, draw_notification_header,
-        draw_notification_stack, draw_notification_widgets, draw_popover, draw_popover_header,
-        draw_popover_row, notification_action_bounds,
+        draw_center_tile, draw_dock_menu, draw_notification_card, draw_notification_group_header,
+        draw_notification_header, draw_notification_stack_depth, draw_notification_widgets,
+        draw_popover, draw_popover_header, draw_popover_row, notification_action_bounds,
     };
+
+    const CARD_H: i32 = 76;
 
     let theme = Theme::for_mode(mode);
     let appearance = Appearance {
@@ -3311,13 +3335,14 @@ fn render_centers_catalog(
     let off = messages.get("shell-control-off");
     let unavailable = messages.get("shell-control-unavailable");
     let dismiss = messages.get("shell-notification-dismiss");
+    let collapse = messages.get("shell-notification-collapse");
     let title = messages.get("shell-notification-history");
     let clear = messages.get("shell-notification-clear");
     let summary = messages.get("shell-wifi-lost");
     let body = messages.get("shell-wifi-retry");
 
     render_offscreen(size.0, size.1, scale, |canvas| {
-        canvas.fill(Rect(0, 0, size.0, size.1), theme.background);
+        canvas.showcase_wallpaper(Rect(0, 0, size.0, size.1), 0);
         let mut a11y = A11yTree::default();
         for (i, state) in [
             ControlState::default(),
@@ -3342,12 +3367,12 @@ fn render_centers_catalog(
         .into_iter()
         .enumerate()
         {
-            let y = 16 + i as i32 * 146;
+            let y = 20 + i as i32 * 136;
             let checked = i % 2 != 0;
             draw_center_tile(
                 canvas,
                 &mut a11y,
-                Rect(16, y, 188, 49),
+                Rect(20, y, 188, 49),
                 &CenterTileSpec {
                     id: WidgetId(i as u64 + 1),
                     label: &label,
@@ -3365,11 +3390,11 @@ fn render_centers_catalog(
                 theme,
                 appearance,
             );
-            let width = (size.0 - 236).min(356);
+            let width = (size.0 - 244).min(356);
             let _ = draw_notification_header(
                 canvas,
                 &mut a11y,
-                Rect(220, y, width, 36),
+                Rect(228, y, width, 32),
                 &NotificationHeaderSpec {
                     title: &title,
                     clear: Some((WidgetId(20 + i as u64), &clear, state)),
@@ -3380,7 +3405,7 @@ fn render_centers_catalog(
             draw_notification_card(
                 canvas,
                 &mut a11y,
-                Rect(220, y + 44, width, 88),
+                Rect(228, y + 38, width, CARD_H),
                 &NotificationCardSpec {
                     id: WidgetId(i as u64 + 6),
                     app: "Wi-Fi",
@@ -3404,12 +3429,13 @@ fn render_centers_catalog(
             );
         }
         if size.0 >= 1000 && size.1 >= 672 {
+            let rx = 620;
             for (i, reduced_transparency) in [false, true].into_iter().enumerate() {
                 let title = messages.get("shell-sound");
                 let inner = draw_popover(
                     canvas,
                     &mut a11y,
-                    Rect(620, 16 + 116 * i as i32, 296, 100),
+                    Rect(rx, 20 + 114 * i as i32, 356, 100),
                     &PopoverSpec {
                         id: WidgetId(60 + i as u64),
                         name: &title,
@@ -3446,8 +3472,54 @@ fn render_centers_catalog(
                     theme,
                 );
             }
-            let card = Rect(620, 512, 356, 88 + NOTIFICATION_ACTION_HEIGHT);
-            draw_notification_stack(canvas, card, theme);
+
+            // Liquid Glass BubbleShape dock context menu cleanly below the popovers
+            let mut dock_menu = MenuState::default();
+            dock_menu.open_context_at(
+                Rect(rx + 150, 396, 54, 16),
+                [
+                    "shell-dock-show",
+                    "shell-dock-new-window",
+                    "shell-dock-close-windows",
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(row, key)| MenuItem {
+                    id: row as u32,
+                    label: messages.get(key),
+                    shortcut: None,
+                    icon: None,
+                    checked: false,
+                    disabled: false,
+                    separator_before: row == 2,
+                })
+                .collect(),
+                astra_ui::MenuPlacement::Above,
+                true,
+            );
+            dock_menu.highlighted = Some(1);
+            draw_dock_menu(
+                canvas,
+                &mut a11y,
+                WidgetId(40),
+                &dock_menu,
+                theme,
+                appearance,
+            );
+
+            // Floating macOS group header ("Show Less" + ×) + 2-layer stacked notification card
+            draw_notification_group_header(
+                canvas,
+                &mut a11y,
+                Rect(rx, 424, 356, 28),
+                "Wi-Fi",
+                (WidgetId(29), &collapse, ControlState::default()),
+                Some((WidgetId(30), &dismiss, ControlState::default())),
+                theme,
+                appearance,
+            );
+            let card = Rect(rx, 458, 356, CARD_H + NOTIFICATION_ACTION_HEIGHT);
+            draw_notification_stack_depth(canvas, card, 2, theme, appearance);
             draw_notification_card(
                 canvas,
                 &mut a11y,
@@ -3498,10 +3570,10 @@ fn render_centers_catalog(
                 );
             }
         }
-        if size.0 >= 1000 && size.1 >= 750 {
+        if size.0 >= 1000 && size.1 >= 790 {
             draw_notification_widgets(
                 canvas,
-                Rect(620, 620, 356, 168),
+                Rect(620, 614, 356, 168),
                 &NotificationWidgetsSpec {
                     time: "10:18",
                     date: &astra_i18n::format_date_parts(locale, 2, 8, 12),
@@ -3518,43 +3590,6 @@ fn render_centers_catalog(
                 theme,
                 appearance,
             );
-        }
-        if size.0 >= 900 {
-            for (i, progress) in [0.6, 1.0].into_iter().enumerate() {
-                let mut menu = MenuState::default();
-                menu.open_context_at(
-                    Rect(768, 236 + i as i32 * 230, 80, 72),
-                    [
-                        "shell-dock-show",
-                        "shell-dock-new-window",
-                        "shell-dock-close-windows",
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(row, key)| MenuItem {
-                        id: row as u32,
-                        label: messages.get(key),
-                        shortcut: None,
-                        icon: None,
-                        checked: false,
-                        disabled: false,
-                        separator_before: row == 2,
-                    })
-                    .collect(),
-                    astra_ui::MenuPlacement::Above,
-                    true,
-                );
-                menu.set_anim_preview(progress, 0.0);
-                menu.highlighted = (i == 1).then_some(1);
-                draw_menu(
-                    canvas,
-                    &mut a11y,
-                    WidgetId(40 + 10 * i as u64),
-                    &menu,
-                    theme,
-                    appearance,
-                );
-            }
         }
     })
 }

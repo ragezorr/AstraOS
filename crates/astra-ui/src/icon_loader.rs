@@ -1,7 +1,7 @@
 use std::{
     env,
     fs::{self, File},
-    io::BufReader,
+    io::{BufReader, Read},
     path::{Path, PathBuf},
 };
 
@@ -9,20 +9,68 @@ use crate::AppIconImage;
 
 const SVG_RASTER_SIZE: u32 = 128;
 
+fn decode_file_uri(raw: &str) -> String {
+    let Some(rest) = raw.strip_prefix("file://") else {
+        return raw.to_owned();
+    };
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| rest.to_owned())
+}
+
+#[derive(Clone, Copy)]
+enum SniffedKind {
+    Png,
+    Svg,
+}
+
+fn sniff_icon_kind(path: &Path) -> Option<SniffedKind> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0u8; 64];
+    let n = file.read(&mut head).ok()?;
+    let slice = &head[..n];
+    if slice.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some(SniffedKind::Png);
+    }
+    let trimmed = std::str::from_utf8(slice).ok()?.trim_start();
+    if trimmed.starts_with("<svg") || trimmed.starts_with("<?xml") {
+        return Some(SniffedKind::Svg);
+    }
+    None
+}
+
 /// Resolves a freedesktop `.desktop` `Icon=` value to a concrete `.png` or `.svg` file path.
 ///
-/// Follows the freedesktop icon lookup order: absolute paths first, then `hicolor`
+/// Follows the freedesktop icon lookup order: absolute paths (or `file://` URIs) first, then `hicolor`
 /// `apps` icons (preferring crisp 128/256/scalable assets), pixmaps, other installed
 /// icon themes (including symlinked theme directories), and finally non-`apps` categories.
 pub fn resolve_icon_path(icon_name: &str) -> Option<PathBuf> {
-    let trimmed = icon_name.trim();
+    let decoded = decode_file_uri(icon_name.trim());
+    let trimmed = decoded.trim();
     if trimmed.is_empty() {
         return None;
     }
 
     let as_path = Path::new(trimmed);
     if as_path.is_absolute() {
-        return is_supported_icon_file(as_path).then(|| as_path.to_path_buf());
+        return (is_supported_icon_file(as_path)
+            || (as_path.is_file() && sniff_icon_kind(as_path).is_some()))
+        .then(|| as_path.to_path_buf());
     }
 
     let (icon_roots, pixmap_roots) = freedesktop_icon_dirs();
@@ -35,17 +83,43 @@ pub fn load_desktop_icon(icon_name: &str) -> Option<AppIconImage> {
     load_icon_from_path(&path)
 }
 
-/// Loads a `.png`, `.svg`, or `.svgz` icon file into an `AppIconImage` ready for AstraOS tile framing.
+/// Loads a `.png`, `.svg`, or `.svgz` icon file (including extensionless temp PNG/SVG files)
+/// into an `AppIconImage` ready for AstraOS tile framing.
 pub fn load_icon_from_path(path: &Path) -> Option<AppIconImage> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)?;
-    match ext.as_str() {
-        "png" => decode_png_file(path),
-        "svg" | "svgz" => decode_svg_file(path),
-        _ => None,
+        .map(str::to_ascii_lowercase);
+    match ext.as_deref() {
+        Some("png") => decode_png_file(path),
+        Some("svg" | "svgz") => decode_svg_file(path),
+        _ => match sniff_icon_kind(path)? {
+            SniffedKind::Png => decode_png_file(path),
+            SniffedKind::Svg => decode_svg_file(path),
+        },
     }
+}
+
+/// Writes an 8-bit RGBA image to a PNG file (creating parent directories if needed).
+pub fn save_rgba_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), Box<dyn std::error::Error>> {
+    if rgba.len() != (width as usize) * (height as usize) * 4 {
+        return Err("RGBA buffer length mismatch".into());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let file = File::create(path)?;
+    let mut encoder = png::Encoder::new(file, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(rgba)?;
+    Ok(())
 }
 
 /// Decodes raw SVG bytes into an `AppIconImage` ready for AstraOS tile framing.
@@ -459,5 +533,22 @@ mod tests {
             .expect("astraos-symbolic.svg decodes");
         assert_eq!((symbolic.width(), symbolic.height()), (128, 128));
         assert!(!symbolic.is_full_bleed());
+    }
+
+    #[test]
+    fn loads_file_uri_and_extensionless_png_icons() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("chrome temp icon");
+        let rgba = vec![40u8, 140, 255, 255].repeat(16 * 16);
+        save_rgba_png(&raw_path, 16, 16, &rgba).unwrap();
+
+        let uri = format!(
+            "file://{}",
+            raw_path.to_str().unwrap().replace(' ', "%20")
+        );
+        let resolved = resolve_icon_path(&uri).expect("file:// URI resolves extensionless PNG");
+        assert_eq!(resolved, raw_path);
+        let img = load_desktop_icon(&uri).expect("extensionless PNG decodes");
+        assert_eq!((img.width(), img.height()), (16, 16));
     }
 }

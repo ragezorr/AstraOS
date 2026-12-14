@@ -362,43 +362,59 @@ pub enum Face {
 
 pub(crate) struct Fonts {
     sans: Font,
-    mono: Font,
+    mono: std::cell::OnceCell<Font>,
     cache: HashMap<(Face, char, u16), (GlyphMetrics, Vec<u8>)>,
 }
 
+const SANS_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/inter/InterVariable.ttf",
+    "/usr/share/fonts/inter/Inter.ttc",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+];
+
+const MONO_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+    "/usr/share/fonts/TTF/JetBrainsMonoNL-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+];
+
 impl Fonts {
-    pub(crate) fn load() -> Result<Self, Error> {
-        let load_first = |candidates: &[&str]| -> Result<Font, Error> {
-            let mut last_err = None;
-            for path_str in candidates {
-                let path = Path::new(path_str);
-                match std::fs::read(path) {
-                    Ok(bytes) => {
-                        return Font::from_bytes(bytes, FontSettings::default())
-                            .map_err(|error| format!("{path_str}: {error}").into());
-                    }
-                    Err(error) => {
-                        last_err = Some(format!("{path_str}: {error}"));
-                    }
+    fn load_first(candidates: &[&str]) -> Result<Font, Error> {
+        let mut last_err = None;
+        for path_str in candidates {
+            let path = Path::new(path_str);
+            match std::fs::read(path) {
+                Ok(bytes) => {
+                    return Font::from_bytes(bytes, FontSettings::default())
+                        .map_err(|error| format!("{path_str}: {error}").into());
+                }
+                Err(error) => {
+                    last_err = Some(format!("{path_str}: {error}"));
                 }
             }
-            Err(last_err
-                .unwrap_or_else(|| "no font candidates".to_owned())
-                .into())
-        };
+        }
+        Err(last_err
+            .unwrap_or_else(|| "no font candidates".to_owned())
+            .into())
+    }
+
+    pub(crate) fn load() -> Result<Self, Error> {
         Ok(Self {
-            sans: load_first(&[
-                "/usr/share/fonts/inter/InterVariable.ttf",
-                "/usr/share/fonts/inter/Inter.ttc",
-                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-            ])?,
-            mono: load_first(&[
-                "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
-                "/usr/share/fonts/TTF/JetBrainsMonoNL-Regular.ttf",
-                "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-            ])?,
+            sans: Self::load_first(SANS_CANDIDATES)?,
+            mono: std::cell::OnceCell::new(),
             cache: HashMap::new(),
         })
+    }
+
+    fn font_for(&self, face: Face) -> &Font {
+        match face {
+            Face::Interface => &self.sans,
+            Face::Mono => self
+                .mono
+                .get_or_init(|| {
+                    Self::load_first(MONO_CANDIDATES).unwrap_or_else(|_| self.sans.clone())
+                }),
+        }
     }
 }
 
@@ -3265,10 +3281,7 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn measure_text(&self, text: &str, face: Face, size: u16) -> i32 {
-        let font = match face {
-            Face::Interface => &self.fonts.sans,
-            Face::Mono => &self.fonts.mono,
-        };
+        let font = self.fonts.font_for(face);
         let pixel_size = f32::from(size);
         let width: f32 = text
             .chars()
@@ -3441,7 +3454,10 @@ impl<'a> Canvas<'a> {
                 .or_insert_with(|| {
                     let font = match face {
                         Face::Interface => &fonts.sans,
-                        Face::Mono => &fonts.mono,
+                        Face::Mono => fonts.mono.get_or_init(|| {
+                            Fonts::load_first(MONO_CANDIDATES)
+                                .unwrap_or_else(|_| fonts.sans.clone())
+                        }),
                     };
                     font.rasterize(character, f32::from(pixel_size))
                 });

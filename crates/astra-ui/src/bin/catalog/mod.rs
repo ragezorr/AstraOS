@@ -9,14 +9,15 @@ use astra_ui::{
     A11yTree, Action, App, Appearance, ButtonSpec, ButtonVariant, Canvas, ControlSize,
     ControlState, Event, Face, FocusManager, Keysym, MenuItem, MenuState, Metrics,
     OffscreenSurface, Pointer, Rect, SidebarGroup, SidebarItem, SidebarSpec, SidebarStyle, Theme,
-    ThemeMode, UiIcon, WidgetId, WindowOptions, channel, draw_button, draw_menu, draw_sidebar,
-    render_offscreen, run,
+    ThemeMode, UiIcon, WidgetId, WindowControlsSpec, WindowOptions, WindowSidebar, channel,
+    draw_button, draw_menu, draw_sidebar, draw_window_controls, render_offscreen, run,
 };
 
 use entries::{CATEGORIES, Selection};
 
-const SIDEBAR_WIDTH: i32 = 220;
-const CONTENT_X: i32 = SIDEBAR_WIDTH + 28;
+const SIDEBAR_WIDTH: i32 = 228;
+const HEADER_HEIGHT: i32 = 52;
+const CONTENT_X: i32 = SIDEBAR_WIDTH + 18;
 const LANGUAGES: &[(&str, &str)] = &[("en", "English"), ("uk", "Українська"), ("ru", "Русский")];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -143,6 +144,9 @@ struct Layout {
     hits: Vec<(Control, Rect)>,
     preview: Rect,
     menu: Option<(Rect, Vec<Rect>)>,
+    close_btn: Rect,
+    minimize_btn: Option<Rect>,
+    maximize_btn: Option<Rect>,
 }
 
 struct Gallery {
@@ -460,9 +464,24 @@ impl App for Gallery {
                 match pointer {
                     Pointer::Move if self.dragging => self.move_preview(old_x - x, old_y - y),
                     Pointer::Press => {
+                        let (close_btn, min_btn, max_btn) = {
+                            let l = self.layout.borrow();
+                            (l.close_btn, l.minimize_btn, l.maximize_btn)
+                        };
+                        if close_btn.contains(x, y) {
+                            return Action::Close;
+                        }
+                        if min_btn.is_some_and(|r| r.contains(x, y)) {
+                            return Action::Minimize;
+                        }
+                        if max_btn.is_some_and(|r| r.contains(x, y)) {
+                            return Action::ToggleMaximize;
+                        }
                         self.pressed = self.hit(x, y);
                         if let Some(control) = self.pressed {
                             self.focus.borrow_mut().focus(control.id());
+                        } else if y < HEADER_HEIGHT {
+                            return Action::Move;
                         } else {
                             self.dragging =
                                 self.zoom && self.layout.borrow().preview.contains(x, y);
@@ -531,15 +550,17 @@ impl App for Gallery {
         let mut layout = Layout::default();
         let mut focus = self.focus.borrow_mut();
         focus.begin_frame();
-        canvas.fill(Rect(0, 0, w, h), theme.background);
-        canvas.fill(Rect(0, 0, w, 56), theme.panel);
-        canvas.label(
-            Rect(20, 0, 300, 56),
-            &self.messages.get("catalog-gallery-title"),
-            20,
-            theme.text,
+        canvas.window_chrome(
+            w,
+            h,
+            HEADER_HEIGHT,
+            Some(WindowSidebar {
+                width: SIDEBAR_WIDTH,
+                toolbar_scrolled: true,
+            }),
+            theme,
+            appearance,
         );
-        canvas.fill(Rect(0, 55, w, 1), theme.border);
 
         let titles: Vec<_> = CATEGORIES
             .iter()
@@ -558,7 +579,7 @@ impl App for Gallery {
                 disabled: false,
             })
             .collect();
-        let sidebar = Rect(12, 70, SIDEBAR_WIDTH, h - 84);
+        let sidebar = Rect(4, 0, SIDEBAR_WIDTH - 8, h);
         let hovered = self.hit(self.pointer.0, self.pointer.1).map(Control::id);
         let drawn = draw_sidebar(
             canvas,
@@ -574,13 +595,43 @@ impl App for Gallery {
                 hovered,
                 focused: self.window_focused.then(|| focus.current()).flatten(),
                 collapsed: false,
-                top_inset: 0,
+                top_inset: HEADER_HEIGHT + 8,
                 style: SidebarStyle::Integrated {
                     window_focused: self.window_focused,
                 },
             },
             theme,
             appearance,
+        );
+        let pointer_opt = (self.pointer.0 >= 0 && self.pointer.1 >= 0).then_some(self.pointer);
+        let wc = draw_window_controls(
+            canvas,
+            &mut a11y,
+            (14, 19),
+            &WindowControlsSpec {
+                close_id: WidgetId(901),
+                close_label: "Close",
+                minimize_id: Some(WidgetId(902)),
+                minimize_label: "Minimize",
+                maximize_id: Some(WidgetId(903)),
+                maximize_label: "Zoom",
+                window_focused: self.window_focused,
+                pointer: pointer_opt,
+                pressed: false,
+            },
+            theme,
+            appearance,
+        );
+        layout.close_btn = wc.close_rect;
+        layout.minimize_btn = wc.minimize_rect;
+        layout.maximize_btn = wc.maximize_rect;
+        let title_x = wc.group_rect.0 + wc.group_rect.2 + 12;
+        let title_w = (sidebar.0 + sidebar.2 - title_x - 8).max(40);
+        canvas.label(
+            Rect(title_x, 16, title_w, 20),
+            &self.messages.get("catalog-gallery-title"),
+            Metrics::FONT_BODY,
+            theme.text,
         );
         for (i, (_, rect)) in drawn.item_rects.into_iter().enumerate() {
             let control = Control::Category(i);
@@ -590,6 +641,13 @@ impl App for Gallery {
 
         let entry = self.request.selection.entry();
         let entry_label = entry.title(&self.messages);
+        let cat_title = &titles[self.request.selection.category];
+        canvas.label_semibold(
+            Rect(CONTENT_X, 14, (w - CONTENT_X - 284).max(80), 24),
+            cat_title,
+            Metrics::FONT_BODY,
+            theme.text,
+        );
         let label_theme = self.messages.get(if theme.is_dark() {
             "settings-appearance-dark"
         } else {
@@ -638,7 +696,7 @@ impl App for Gallery {
         draw_control(
             canvas,
             Control::Theme,
-            Rect(w - 122, 12, 106, 32),
+            Rect(w - 122, 10, 106, 32),
             &label_theme,
             Some(if theme.is_dark() {
                 UiIcon::Moon
@@ -650,7 +708,7 @@ impl App for Gallery {
         draw_control(
             canvas,
             Control::Language,
-            Rect(w - 268, 12, 138, 32),
+            Rect(w - 268, 10, 138, 32),
             language,
             Some(UiIcon::Globe),
             glass,
@@ -661,23 +719,34 @@ impl App for Gallery {
         draw_control(
             canvas,
             Control::Previous,
-            Rect(CONTENT_X, 72, 90, 32),
+            Rect(CONTENT_X, 66, 90, 32),
             &previous,
             None,
             glass,
         );
+        let entry_rect = Rect(CONTENT_X + 98, 66, w - CONTENT_X - 318, 32);
         draw_control(
             canvas,
             Control::Entries,
-            Rect(CONTENT_X + 98, 72, w - CONTENT_X - 318, 32),
+            entry_rect,
             &entry_label,
-            Some(UiIcon::ChevronDown),
-            ButtonVariant::Secondary,
+            None,
+            glass,
+        );
+        canvas.icon(
+            Rect(
+                entry_rect.0 + entry_rect.2 - 26,
+                entry_rect.1 + (entry_rect.3 - 14) / 2,
+                14,
+                14,
+            ),
+            UiIcon::ChevronsUpDown,
+            theme.secondary,
         );
         draw_control(
             canvas,
             Control::Next,
-            Rect(w - 212, 72, 92, 32),
+            Rect(w - 212, 66, 92, 32),
             &next,
             None,
             glass,
@@ -685,7 +754,7 @@ impl App for Gallery {
         draw_control(
             canvas,
             Control::Zoom,
-            Rect(w - 112, 72, 96, 32),
+            Rect(w - 112, 66, 96, 32),
             &zoom,
             None,
             glass,
@@ -702,14 +771,14 @@ impl App for Gallery {
             draw_control(
                 canvas,
                 Control::Playground,
-                Rect(20, h - 46, SIDEBAR_WIDTH - 16, 32),
+                Rect(16, h - 46, SIDEBAR_WIDTH - 32, 32),
                 &self.messages.get("catalog-playground"),
                 None,
                 glass,
             );
         }
 
-        layout.preview = Rect(CONTENT_X, 116, w - CONTENT_X - 16, h - 170);
+        layout.preview = Rect(CONTENT_X, 110, w - CONTENT_X - 16, h - 166);
         self.draw_preview(canvas, layout.preview, theme);
         if let Some(Ok(image)) = &self.preview {
             canvas.label(
@@ -731,9 +800,17 @@ impl App for Gallery {
     }
 
     fn cursor(&self) -> astra_ui::CursorShape {
+        let on_wc = {
+            let l = self.layout.borrow();
+            l.close_btn.contains(self.pointer.0, self.pointer.1)
+                || l.minimize_btn
+                    .is_some_and(|r| r.contains(self.pointer.0, self.pointer.1))
+                || l.maximize_btn
+                    .is_some_and(|r| r.contains(self.pointer.0, self.pointer.1))
+        };
         if self.dragging {
             astra_ui::CursorShape::Grabbing
-        } else if self.hit(self.pointer.0, self.pointer.1).is_some() {
+        } else if on_wc || self.hit(self.pointer.0, self.pointer.1).is_some() {
             astra_ui::CursorShape::Pointer
         } else if self.zoom
             && self

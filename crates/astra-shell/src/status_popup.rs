@@ -2,17 +2,17 @@ use std::{cell::Cell, path::PathBuf, process::ExitCode, time::Duration};
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, App, Appearance, Canvas, Event, Keysym, Metrics, POPOVER_HEADER_HEIGHT,
-    POPOVER_PADDING, PillSliderSpec, Pointer, PopoverRowSpec, PopoverSpec, Rect, ScrollState,
-    Theme, ToggleSpec, UiIcon, WidgetId, channel, draw_pill_slider, draw_popover,
-    draw_popover_divider, draw_popover_header, draw_popover_row, draw_popover_section,
-    draw_popover_switch, draw_scrollbar, pill_slider_track, pill_slider_value_from_x,
-    render_offscreen, run_layer, slider_key_step,
+    A11yTree, Action, Anchor, App, Appearance, Canvas, Event, Keysym, LayerPlacement, Metrics,
+    POPOVER_HEADER_HEIGHT, POPOVER_PADDING, PillSliderSpec, Pointer, PopoverRowSpec, PopoverSpec,
+    Rect, ScrollState, Theme, ToggleSpec, UiIcon, WidgetId, channel, draw_pill_slider,
+    draw_popover_divider, draw_popover_glass, draw_popover_header, draw_popover_row,
+    draw_popover_section, draw_popover_switch, draw_scrollbar, pill_slider_track,
+    pill_slider_value_from_x, render_offscreen, run_layer, slider_key_step,
 };
 
 use crate::{
     battery::{self, Battery},
-    centers::{Controls, OverlayGlass, overlay_input_region, overlay_options, popover_bounds},
+    centers::{Controls, OverlayGlass, ShellCache, popover_bounds, popup_layer_options},
     sys::{
         AudioSink, AudioSummary, KeyboardLayoutOption, NetworkSummary, WifiError, WifiNetwork,
         connect_wifi_network, probe_audio, probe_audio_sinks, probe_keyboard_layouts,
@@ -25,6 +25,9 @@ use crate::{
 mod wifi;
 
 enum PopupMessage {
+    InitialWifi(NetworkSummary, Vec<WifiNetwork>),
+    InitialSound(AudioSummary, Vec<AudioSink>),
+    InitialLowPower(Option<bool>),
     Battery(Option<Battery>),
     Connected(WifiNetwork, Result<(), WifiError>),
 }
@@ -126,6 +129,7 @@ struct StatusPopup {
     bounds: Cell<Rect>,
     slider_track: Cell<Rect>,
     glass: OverlayGlass,
+    compact_placement: Option<LayerPlacement>,
 }
 
 impl StatusPopup {
@@ -144,23 +148,33 @@ impl StatusPopup {
         let mut sinks = Vec::new();
         let mut layouts = Vec::new();
 
-        match kind {
-            StatusKind::Wifi => {
-                net = probe_network();
-                if net.wifi_enabled {
-                    wifi_networks = probe_wifi_networks(false);
+        if live {
+            let cached = ShellCache::load();
+            match kind {
+                StatusKind::Wifi => net = cached.network,
+                StatusKind::Battery => battery = battery::probe(),
+                StatusKind::Sound => audio = cached.audio,
+                StatusKind::Input => layouts = probe_keyboard_layouts(),
+            }
+        } else {
+            match kind {
+                StatusKind::Wifi => {
+                    net = probe_network();
+                    if net.wifi_enabled {
+                        wifi_networks = probe_wifi_networks(false);
+                    }
                 }
-            }
-            StatusKind::Battery => {
-                battery = battery::probe();
-                low_power = probe_low_power();
-            }
-            StatusKind::Sound => {
-                audio = probe_audio();
-                sinks = probe_audio_sinks();
-            }
-            StatusKind::Input => {
-                layouts = probe_keyboard_layouts();
+                StatusKind::Battery => {
+                    battery = battery::probe();
+                    low_power = probe_low_power();
+                }
+                StatusKind::Sound => {
+                    audio = probe_audio();
+                    sinks = probe_audio_sinks();
+                }
+                StatusKind::Input => {
+                    layouts = probe_keyboard_layouts();
+                }
             }
         }
 
@@ -191,6 +205,7 @@ impl StatusPopup {
             bounds: Cell::default(),
             slider_track: Cell::default(),
             glass: OverlayGlass::new(NAMESPACE, live),
+            compact_placement: None,
         }
     }
 
@@ -935,13 +950,49 @@ impl App for StatusPopup {
         if self.password_prompt.is_some() {
             return Some(Rect(0, 0, self.size.0, self.size.1));
         }
-        overlay_input_region(self.size)
+        let bounds = self.bounds.get();
+        if bounds.2 > 0 && bounds.3 > 0 {
+            Some(bounds)
+        } else {
+            Some(Rect(0, 0, 0, 0))
+        }
+    }
+
+    fn layer_placement(&self) -> Option<LayerPlacement> {
+        let compact = self.compact_placement?;
+        if self.password_prompt.is_some() {
+            Some(LayerPlacement {
+                anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+                size: (0, 0),
+                exclusive_zone: -1,
+                margin: (0, 0, 0, 0),
+            })
+        } else {
+            Some(compact)
+        }
     }
 
     fn event(&mut self, event: Event<Self::Message>) -> Action {
         match event {
             Event::Resize(w, h) => self.size = (w, h),
             Event::AppearanceChanged(next) => self.appearance = next,
+            Event::Message(PopupMessage::InitialWifi(net, networks)) => {
+                let mut cache = ShellCache::load();
+                cache.network = net.clone();
+                cache.save();
+                self.net = net;
+                self.wifi_networks = networks;
+            }
+            Event::Message(PopupMessage::InitialSound(audio, sinks)) => {
+                let mut cache = ShellCache::load();
+                cache.audio = audio.clone();
+                cache.save();
+                self.audio = audio;
+                self.sinks = sinks;
+            }
+            Event::Message(PopupMessage::InitialLowPower(low_power)) => {
+                self.low_power = low_power;
+            }
             Event::Message(PopupMessage::Battery(next)) if next != self.battery => {
                 self.battery = next
             }
@@ -1065,7 +1116,9 @@ impl App for StatusPopup {
         let theme = Theme::for_mode(self.appearance.mode);
         let mut a11y = A11yTree::default();
         let title = self.messages.get(self.kind.title_key());
-        let inner = draw_popover(
+        let material = self.glass.material(self.appearance);
+        let compositor_glass = self.glass.supports_blur() && !material.reduced_transparency;
+        let inner = draw_popover_glass(
             canvas,
             &mut a11y,
             rect,
@@ -1075,7 +1128,8 @@ impl App for StatusPopup {
                 pointer: self.controls.pointer,
             },
             theme,
-            self.glass.material(self.appearance),
+            material,
+            compositor_glass,
         );
 
         canvas.with_clip(inner, |canvas| match self.kind {
@@ -1170,18 +1224,77 @@ pub fn run_status_popup(
     } else {
         let (tx, rx) = channel::channel();
         app.tx = Some(tx.clone());
-        if matches!(kind, StatusKind::Battery) {
-            std::thread::spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_secs(5));
-                    if tx.send(PopupMessage::Battery(battery::probe())).is_err() {
-                        break;
+        match kind {
+            StatusKind::Wifi => {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let net = probe_network();
+                    let networks = if net.wifi_enabled {
+                        probe_wifi_networks(false)
+                    } else {
+                        Vec::new()
+                    };
+                    let _ = tx.send(PopupMessage::InitialWifi(net, networks));
+                });
+            }
+            StatusKind::Sound => {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let (audio, sinks) = std::thread::scope(|s| {
+                        let a = s.spawn(probe_audio);
+                        let k = s.spawn(probe_audio_sinks);
+                        (
+                            a.join().unwrap_or_default(),
+                            k.join().unwrap_or_default(),
+                        )
+                    });
+                    let _ = tx.send(PopupMessage::InitialSound(audio, sinks));
+                });
+            }
+            StatusKind::Battery => {
+                let tx_init = tx.clone();
+                std::thread::spawn(move || {
+                    let _ = tx_init.send(PopupMessage::InitialLowPower(probe_low_power()));
+                });
+                std::thread::spawn(move || {
+                    loop {
+                        std::thread::sleep(Duration::from_secs(5));
+                        if tx.send(PopupMessage::Battery(battery::probe())).is_err() {
+                            break;
+                        }
                     }
-                }
-            });
+                });
+            }
+            StatusKind::Input => {}
         }
+        let (screen_w, screen_h) = app.glass.screen_size();
+        let surf_w = 340_i32.min(screen_w);
+        let surf_h = 540_i32.min(screen_h);
+        let surf_x = if anchor_x == 0 {
+            (screen_w - surf_w).max(0)
+        } else {
+            (anchor_x - surf_w / 2).clamp(0, (screen_w - surf_w).max(0))
+        };
+        app.anchor_x = if anchor_x == 0 { 0 } else { anchor_x - surf_x };
+        app.size = (surf_w, surf_h);
+        let placement = LayerPlacement {
+            anchor: Anchor::TOP | Anchor::LEFT,
+            size: (surf_w as u32, surf_h as u32),
+            exclusive_zone: -1,
+            margin: (0, 0, 0, surf_x),
+        };
+        app.compact_placement = Some(placement);
         let worker = app.worker.clone();
-        let result = run_layer(overlay_options(NAMESPACE), app, rx);
+        let result = run_layer(
+            popup_layer_options(
+                NAMESPACE,
+                placement.anchor,
+                placement.size,
+                placement.margin,
+            ),
+            app,
+            rx,
+        );
         // Hiding the dialog must not abort the final save after authentication.
         if let Some(handle) = worker.take() {
             let _ = handle.join();

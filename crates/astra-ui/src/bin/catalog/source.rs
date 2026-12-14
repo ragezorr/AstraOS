@@ -36,7 +36,7 @@ pub fn render(request: Request) -> Result<OffscreenSurface, Box<dyn Error>> {
         Preview::Panel => render_panel_catalog(scale, mode, locale),
         Preview::Dock => render_dock_catalog(scale, mode, locale),
         Preview::Launcher => render_launcher_catalog(scale, mode, locale),
-        Preview::Centers => render_centers_catalog((1024, 768), scale, mode, locale),
+        Preview::Centers => render_centers_catalog((1024, 816), scale, mode, locale),
         Preview::StatusIcons => render_status_icons_catalog(scale, mode),
         Preview::Symbols => specimens::symbols(mode),
         Preview::AppIcons => specimens::app_icons(mode),
@@ -75,8 +75,25 @@ fn app_snapshot(
         ThemeMode::Dark => "dark",
     };
     let mut command = Command::new(&exe);
+    command.args(args);
+    if binary == "astra-shell" && args.contains(&"--screenshot-preview") {
+        let sample = temp.path().join("sample-screenshot.png");
+        let theme = astra_ui::Theme::for_mode(request.theme);
+        let sample_surface = render_offscreen(480, 300, 1, |canvas| {
+            canvas.showcase_wallpaper(Rect(0, 0, 480, 300), 0);
+            canvas.card(Rect(56, 44, 368, 212), 14, theme, true, false);
+            canvas.rounded(Rect(76, 66, 12, 12), 6, astra_ui::Color(255, 95, 86));
+            canvas.rounded(Rect(96, 66, 12, 12), 6, astra_ui::Color(255, 189, 46));
+            canvas.rounded(Rect(116, 66, 12, 12), 6, astra_ui::Color(39, 201, 63));
+            canvas.rounded(Rect(76, 102, 220, 14), 7, theme.accent);
+            canvas.rounded(Rect(76, 130, 316, 10), 5, theme.border);
+            canvas.rounded(Rect(76, 152, 276, 10), 5, theme.border);
+            canvas.rounded(Rect(76, 174, 294, 10), 5, theme.border);
+        })?;
+        sample_surface.save_png(&sample)?;
+        command.arg(&sample);
+    }
     command
-        .args(args)
         .args(["--theme", mode, "--locale", request.locale, "--snapshot"])
         .arg(&snapshot)
         .env("XDG_CONFIG_HOME", config)

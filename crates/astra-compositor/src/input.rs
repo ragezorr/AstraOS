@@ -140,6 +140,19 @@ impl Astra {
                 }
 
                 if ButtonState::Pressed == button_state && !pointer.is_grabbed() {
+                    if !self.lock_active
+                        && self.has_dismissible_overlay()
+                        && !self.dismissible_overlay_under(loc)
+                    {
+                        if self.is_panel_under(loc) {
+                            self.dismiss_dock_menu = true;
+                        } else {
+                            self.dismiss_overlays = true;
+                            if self.overlay_glass.take().is_some() {
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
                     if self.lock_active {
                         if let Some((_, lock_surface)) = self.lock_surfaces.first() {
                             keyboard.set_focus(

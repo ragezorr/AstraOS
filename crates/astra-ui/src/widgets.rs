@@ -1485,7 +1485,7 @@ pub fn draw_menu(
         refraction: true,
         ..popover_style(Metrics::RADIUS_MENU, state.pointer, theme, appearance)
     };
-    draw_menu_with_style(canvas, a11y, base_id, state, theme, style)
+    draw_menu_with_style(canvas, a11y, base_id, state, theme, style, None)
 }
 
 pub fn draw_panel_menu(
@@ -1496,8 +1496,28 @@ pub fn draw_panel_menu(
     theme: Theme,
     appearance: Appearance,
 ) -> Option<(Rect, Vec<Rect>)> {
-    let style = popover_style(POPOVER_RADIUS, state.pointer, theme, appearance);
-    draw_menu_with_style(canvas, a11y, base_id, state, theme, style)
+    draw_panel_menu_with_glass(canvas, a11y, base_id, state, theme, appearance, false)
+}
+
+pub fn draw_panel_menu_with_glass(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    base_id: WidgetId,
+    state: &MenuState,
+    theme: Theme,
+    appearance: Appearance,
+    compositor_glass: bool,
+) -> Option<(Rect, Vec<Rect>)> {
+    let style = popover_style(14, state.pointer, theme, appearance);
+    draw_menu_with_style(
+        canvas,
+        a11y,
+        base_id,
+        state,
+        theme,
+        style,
+        Some((appearance, compositor_glass)),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1570,7 +1590,7 @@ pub fn draw_dock_menu_with_glass(
     const SCREEN_MARGIN: i32 = 6;
     const SMALL_SPACING: i32 = 6;
     const LARGE_SPACING: i32 = 12;
-    const MENU_RADIUS: i32 = 12;
+    const MENU_RADIUS: i32 = 13;
     const ROW_RADIUS: i32 = MENU_RADIUS - CONTENT_MARGIN;
     const MENU_HIGHLIGHT: Color = Color(26, 118, 255);
 
@@ -1618,18 +1638,17 @@ pub fn draw_dock_menu_with_glass(
     let anchor = state.anchor;
     let centre_x = anchor.0 + anchor.2 / 2;
     let centre_y = anchor.1 + anchor.3 / 2;
-    let inset = (min_edge * 0.5).round() as i32;
     let (raw_x, raw_y) = match state.placement {
         MenuPlacement::Left => (
             anchor.0 - width - SMALL_SPACING - DOCK_MENU_TIP_HEIGHT,
-            anchor.1.min(centre_y - inset),
+            centre_y - height / 2,
         ),
         MenuPlacement::Right => (
             anchor.0 + anchor.2 + SMALL_SPACING + DOCK_MENU_TIP_HEIGHT,
-            anchor.1.min(centre_y - inset),
+            centre_y - height / 2,
         ),
         _ => (
-            anchor.0.min(centre_x - inset),
+            centre_x - width / 2,
             anchor.1 - height - SMALL_SPACING - DOCK_MENU_TIP_HEIGHT,
         ),
     };
@@ -1851,6 +1870,7 @@ fn draw_menu_with_style(
     state: &MenuState,
     theme: Theme,
     style: GlassStyle,
+    liquid_glass: Option<(Appearance, bool)>,
 ) -> Option<(Rect, Vec<Rect>)> {
     if !state.is_visible() || state.items.is_empty() {
         return None;
@@ -1883,7 +1903,19 @@ fn draw_menu_with_style(
 
     let dark = theme.is_dark();
     let tint = style.tint;
-    canvas.glass_surface_alpha(bounds, style, p, theme);
+    if let Some((appearance, compositor_glass)) = liquid_glass {
+        canvas.dock_glass_surface(
+            bounds,
+            style.radius,
+            None,
+            DockGlassSurface::Menu,
+            None,
+            appearance,
+            compositor_glass,
+        );
+    } else {
+        canvas.glass_surface_alpha(bounds, style, p, theme);
+    }
 
     let has_gutter = state
         .items
@@ -4960,18 +4992,18 @@ fn popover_style(
     GlassStyle {
         radius,
         tint: if dark {
-            Color(28, 29, 34)
+            Color(32, 34, 40)
         } else {
             Color(246, 247, 251)
         },
-        alpha: appearance.effective_glass_alpha(if dark { 222 } else { 236 }),
+        alpha: appearance.effective_glass_alpha(if dark { 188 } else { 208 }),
         blur: 0,
         elevated: true,
         reduced_transparency: appearance.reduced_transparency,
         refraction: false,
         pointer,
         shadow: ShadowLevel::Overlay,
-        sheen_intensity: 78,
+        sheen_intensity: 88,
     }
 }
 
@@ -4981,7 +5013,7 @@ pub struct PopoverSpec<'a> {
     pub pointer: Option<(i32, i32)>,
 }
 
-/// Frosted menu-bar popover surface (Wi-Fi, Battery, Sound, Text Input).
+/// Liquid Glass menu-bar popover surface (Wi-Fi, Battery, Sound, Text Input).
 pub fn draw_popover(
     canvas: &mut Canvas<'_>,
     a11y: &mut A11yTree,
@@ -4990,10 +5022,26 @@ pub fn draw_popover(
     theme: Theme,
     appearance: Appearance,
 ) -> Rect {
-    canvas.glass_surface(
+    draw_popover_glass(canvas, a11y, rect, spec, theme, appearance, false)
+}
+
+pub fn draw_popover_glass(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    rect: Rect,
+    spec: &PopoverSpec<'_>,
+    theme: Theme,
+    appearance: Appearance,
+    compositor_glass: bool,
+) -> Rect {
+    canvas.dock_glass_surface(
         rect,
-        popover_style(POPOVER_RADIUS, spec.pointer, theme, appearance),
-        theme,
+        POPOVER_RADIUS,
+        None,
+        DockGlassSurface::Menu,
+        None,
+        appearance,
+        compositor_glass,
     );
     a11y.push(A11yNode {
         id: spec.id,
@@ -5005,6 +5053,7 @@ pub fn draw_popover(
         checked: None,
         invalid: false,
     });
+    let _ = theme;
     rect.inset(POPOVER_PADDING, POPOVER_PADDING)
 }
 
@@ -5353,10 +5402,26 @@ pub fn draw_cc_surface(
     theme: Theme,
     appearance: Appearance,
 ) -> Rect {
-    canvas.glass_surface(
+    draw_cc_surface_glass(canvas, a11y, rect, spec, theme, appearance, false)
+}
+
+pub fn draw_cc_surface_glass(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    rect: Rect,
+    spec: &PopoverSpec<'_>,
+    theme: Theme,
+    appearance: Appearance,
+    compositor_glass: bool,
+) -> Rect {
+    canvas.dock_glass_surface(
         rect,
-        popover_style(POPOVER_RADIUS, spec.pointer, theme, appearance),
-        theme,
+        POPOVER_RADIUS,
+        None,
+        DockGlassSurface::Menu,
+        None,
+        appearance,
+        compositor_glass,
     );
     a11y.push(A11yNode {
         id: spec.id,
@@ -5368,6 +5433,7 @@ pub fn draw_cc_surface(
         checked: None,
         invalid: false,
     });
+    let _ = theme;
     Rect(
         rect.0 + 14,
         rect.1 + 14,

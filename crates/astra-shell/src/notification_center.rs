@@ -22,7 +22,7 @@ use astra_ui::{
 use zbus::blocking::Proxy;
 
 use crate::{
-    centers::{Controls, OverlayGlass, overlay_input_region, overlay_options},
+    centers::{Controls, OverlayGlass, popup_layer_options},
     notifications::{Notice, Snapshot, now_seconds, proxy},
     sys::{LocalCalendar, load_app_icon_by_id, probe_local_calendar},
 };
@@ -59,8 +59,51 @@ fn stack_extra_height(group: Option<(usize, bool)>) -> i32 {
 }
 
 enum Update {
+    Connected(Proxy<'static>),
     Notices(Option<Snapshot>),
+    Icons(
+        HashMap<u32, String>,
+        Vec<(String, Option<Arc<AppIconImage>>)>,
+    ),
     Calendar(LocalCalendar),
+}
+
+fn load_icon_candidates(candidates: &str) -> Option<Arc<AppIconImage>> {
+    for candidate in candidates.split('\t').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(img) = load_app_icon_by_id(candidate) {
+            return Some(img);
+        }
+    }
+    None
+}
+
+fn preload_notice_icons(
+    snapshot: Option<&Snapshot>,
+    icon_hints: &HashMap<u32, String>,
+    loaded: &mut HashMap<String, Option<Arc<AppIconImage>>>,
+) -> Vec<(String, Option<Arc<AppIconImage>>)> {
+    let Some(snapshot) = snapshot else {
+        return Vec::new();
+    };
+    let mut newly = Vec::new();
+    for notice in snapshot.1.iter().chain(snapshot.2.iter()) {
+        if let Some(candidates) = icon_hints.get(&notice.0)
+            && !candidates.is_empty()
+            && !loaded.contains_key(candidates)
+        {
+            let img = load_icon_candidates(candidates);
+            loaded.insert(candidates.clone(), img.clone());
+            newly.push((candidates.clone(), img));
+        }
+        let name = notice.1.as_str();
+        if name.is_empty() || builtin_icon_for_name(name).is_some() || loaded.contains_key(name) {
+            continue;
+        }
+        let img = load_app_icon_by_id(name);
+        loaded.insert(name.to_owned(), img.clone());
+        newly.push((name.to_owned(), img));
+    }
+    newly
 }
 
 struct HistoryRow<'a> {
@@ -151,6 +194,15 @@ fn builtin_icon_for_name(app: &str) -> Option<UiIcon> {
     } else if lower.contains("setting") || lower.contains("настр") || lower.contains("налашт")
     {
         Some(UiIcon::Settings)
+    } else if lower.contains("screenshot")
+        || lower.contains("скриншот")
+        || lower.contains("знімок")
+    {
+        Some(UiIcon::Screenshot)
+    } else if lower.contains("bluetooth") {
+        Some(UiIcon::Bluetooth)
+    } else if lower == "sound" || lower == "volume" || lower == "звук" {
+        Some(UiIcon::Volume)
     } else {
         None
     }
@@ -174,6 +226,7 @@ struct NotificationCenter {
     opened_group: Option<String>,
     recent_since: u64,
     calendar: LocalCalendar,
+    icon_hints: HashMap<u32, String>,
     app_icons: RefCell<HashMap<String, Option<Arc<AppIconImage>>>>,
     banner_slide: SpringValue,
     banner_paused: bool,
@@ -188,13 +241,19 @@ impl NotificationCenter {
         let supports_blur = glass.supports_blur();
         let mut banner_slide =
             SpringValue::snappy(if banner && live && !appearance.reduced_motion {
-                1.0
+                0.75
             } else {
                 0.0
             });
         banner_slide.set_target(0.0, !live || appearance.reduced_motion);
         Self {
-            size: if banner { BANNER_SIZE } else { (1280, 800) },
+            size: if banner {
+                BANNER_SIZE
+            } else if live {
+                (416, 800)
+            } else {
+                (1280, 800)
+            },
             appearance,
             locale: locale.to_owned(),
             messages: Messages::new(locale),
@@ -211,6 +270,7 @@ impl NotificationCenter {
             opened_group: None,
             recent_since: now_seconds().saturating_sub(RECENT_SECONDS),
             calendar: LocalCalendar::default(),
+            icon_hints: HashMap::new(),
             app_icons: RefCell::new(HashMap::new()),
             banner_slide,
             banner_paused: false,
@@ -237,12 +297,26 @@ impl NotificationCenter {
 
     fn resolve_icon(
         &self,
+        id: u32,
         app_name: &str,
     ) -> (
         Option<UiIcon>,
         Option<AppBadgeKind>,
         Option<Arc<AppIconImage>>,
     ) {
+        if let Some(candidates) = self.icon_hints.get(&id)
+            && !candidates.is_empty()
+        {
+            let img = self
+                .app_icons
+                .borrow_mut()
+                .entry(candidates.clone())
+                .or_insert_with(|| load_icon_candidates(candidates))
+                .clone();
+            if img.is_some() {
+                return (None, None, img);
+            }
+        }
         if let Some(icon) = builtin_icon_for_name(app_name) {
             return (Some(icon), None, None);
         }
@@ -408,7 +482,7 @@ impl NotificationCenter {
             .filter(|s| !s.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n");
-        let (icon, badge, icon_img) = self.resolve_icon(app_name);
+        let (icon, badge, icon_img) = self.resolve_icon(*id, app_name);
         draw_notification_card(
             canvas,
             a11y,
@@ -529,8 +603,9 @@ impl NotificationCenter {
                 if rect.3 > CARD_HEIGHT {
                     expanded = Some(notice.0);
                 }
-                if rect.0 >= 0 && rect.0 + rect.2 <= self.size.0 && rect.1 + rect.3 <= self.size.1 {
-                    masks.push((rect, NOTIFICATION_CARD_RADIUS));
+                let clipped = rect.intersection(Rect(0, 0, self.size.0, self.size.1));
+                if clipped.2 >= 20 && clipped.3 >= 20 {
+                    masks.push((clipped, NOTIFICATION_CARD_RADIUS));
                 }
                 self.draw_card(canvas, &mut a11y, rect, notice, None);
                 if first_bounds.is_none() {
@@ -800,17 +875,37 @@ impl App for NotificationCenter {
     type Message = Update;
 
     fn input_region(&self) -> Option<Rect> {
-        if self.banner {
-            Some(self.input_bounds.get())
+        let rect = if self.banner {
+            self.input_bounds.get()
         } else {
-            overlay_input_region(self.size)
+            self.bounds.get()
+        };
+        if rect.2 > 0 && rect.3 > 0 {
+            Some(rect)
+        } else {
+            Some(Rect(0, 0, 0, 0))
         }
+    }
+
+    fn wants_animation(&self) -> bool {
+        self.banner && self.banner_slide.is_active()
     }
 
     fn event(&mut self, event: Event<Update>) -> Action {
         match event {
             Event::Resize(width, height) => self.size = (width, height),
             Event::AppearanceChanged(appearance) => self.appearance = appearance,
+            Event::Message(Update::Connected(proxy)) => {
+                self.proxy = Some(proxy);
+                return Action::Ignore;
+            }
+            Event::Message(Update::Icons(hints, icons)) => {
+                self.icon_hints = hints;
+                let mut cache = self.app_icons.borrow_mut();
+                for (name, img) in icons {
+                    cache.insert(name, img);
+                }
+            }
             Event::Tick(dt) => {
                 if self.banner && self.banner_slide.is_active() {
                     if self.appearance.reduced_motion {
@@ -829,13 +924,15 @@ impl App for NotificationCenter {
                     self.set_banner_paused(false);
                     return Action::Close;
                 }
+                let had_state = self.state.is_some();
                 let new_top = self.banner
                     && self.live
+                    && had_state
                     && state.as_ref().and_then(|s| s.2.first().map(|n| n.0))
                         != self.banners().first().map(|n| n.0);
                 self.state = state;
                 if new_top && !self.appearance.reduced_motion {
-                    self.banner_slide.snap(0.85);
+                    self.banner_slide.snap(0.75);
                     self.banner_slide.set_target(0.0, false);
                     return Action::Animate;
                 }
@@ -927,6 +1024,7 @@ pub fn run_notifications(
     appearance: Appearance,
     locale: &str,
     banner: bool,
+    expanded: bool,
     snapshot: Option<PathBuf>,
 ) -> ExitCode {
     let mut app = NotificationCenter::new(appearance, locale, banner, snapshot.is_some());
@@ -983,6 +1081,8 @@ pub fn run_notifications(
             // Simulate hover on the top banner so snapshots show the macOS floating ×
             // button and expanded action row cleanly.
             app.controls.pointer = Some((BANNER_PAD_LEFT + 80, BANNER_PAD_TOP + 30));
+        } else if expanded {
+            app.opened_group = Some("Astra Terminal".into());
         }
     }
     let result = if let Some(path) = snapshot {
@@ -1011,24 +1111,44 @@ pub fn run_notifications(
                 }
             });
         }
-        if let Ok(client) = proxy() {
-            app.state = client.call("Snapshot", &()).ok();
-            let listener = client.clone();
-            app.proxy = Some(client);
-            std::thread::spawn(move || {
-                if let Ok(mut changes) = listener.receive_signal("Changed") {
-                    loop {
-                        let state = listener.call("Snapshot", &()).ok();
-                        if tx.send(Update::Notices(state)).is_err() || changes.next().is_none() {
-                            break;
-                        }
+        let notice_tx = tx.clone();
+        std::thread::spawn(move || {
+            let Ok(client) = proxy() else {
+                let _ = notice_tx.send(Update::Notices(None));
+                return;
+            };
+            let _ = notice_tx.send(Update::Connected(client.clone()));
+            let mut loaded_icons = HashMap::new();
+            let initial = client.call("Snapshot", &()).ok();
+            let initial_hints: HashMap<u32, String> =
+                client.call("Icons", &()).unwrap_or_default();
+            let icons = preload_notice_icons(initial.as_ref(), &initial_hints, &mut loaded_icons);
+            if (!initial_hints.is_empty() || !icons.is_empty())
+                && notice_tx.send(Update::Icons(initial_hints, icons)).is_err()
+            {
+                return;
+            }
+            if notice_tx.send(Update::Notices(initial)).is_err() {
+                return;
+            }
+            if let Ok(mut changes) = client.receive_signal("Changed") {
+                while changes.next().is_some() {
+                    let state = client.call("Snapshot", &()).ok();
+                    let hints: HashMap<u32, String> =
+                        client.call("Icons", &()).unwrap_or_default();
+                    let icons = preload_notice_icons(state.as_ref(), &hints, &mut loaded_icons);
+                    if (!hints.is_empty() || !icons.is_empty())
+                        && notice_tx.send(Update::Icons(hints, icons)).is_err()
+                    {
+                        break;
+                    }
+                    if notice_tx.send(Update::Notices(state)).is_err() {
+                        break;
                     }
                 }
-                let _ = tx.send(Update::Notices(None));
-            });
-        } else if banner {
-            return ExitCode::SUCCESS;
-        }
+            }
+            let _ = notice_tx.send(Update::Notices(None));
+        });
         let options = if banner {
             LayerOptions {
                 namespace: BANNER,
@@ -1041,7 +1161,12 @@ pub fn run_notifications(
                 transparent: true,
             }
         } else {
-            overlay_options(CENTER)
+            popup_layer_options(
+                CENTER,
+                Anchor::TOP | Anchor::BOTTOM | Anchor::RIGHT,
+                (416, 0),
+                (0, 0, 0, 0),
+            )
         };
         run_layer(options, app, rx)
     };
@@ -1265,5 +1390,64 @@ mod tests {
         let close = notification_dismiss_bounds(app.bounds.get());
         app.controls.press(close.0 + 8, close.1 + 8);
         assert!(app.controls.release(close.0 + 8, close.1 + 8) == Some(Button::Dismiss(42)));
+    }
+
+    #[test]
+    fn live_banner_arms_slide_animation_and_keeps_glass_masks_while_sliding() {
+        let mut app = NotificationCenter::new(Appearance::default(), "en", true, false);
+        assert!(
+            app.wants_animation(),
+            "live banner must arm animation on initial frame"
+        );
+        let notice = (
+            7,
+            "Astra Files".into(),
+            "Synced".into(),
+            "Documents updated.".into(),
+            now_seconds(),
+            vec![],
+        );
+        let _ = app.event(Event::Message(Update::Notices(Some((
+            false,
+            vec![notice.clone()],
+            vec![notice],
+        )))));
+        let mut masks = Vec::new();
+        render_offscreen(BANNER_SIZE.0, BANNER_SIZE.1, 1, |c| {
+            masks = app.draw_content(c);
+        })
+        .unwrap();
+        assert!(
+            !masks.is_empty(),
+            "sliding banner must emit clipped glass masks rather than dropping glass"
+        );
+        assert!(masks[0].0.0 >= 0 && masks[0].0.0 + masks[0].0.2 <= BANNER_SIZE.0);
+    }
+
+    #[test]
+    fn notification_center_restricts_input_region_to_column_bounds() {
+        let app = NotificationCenter::new(Appearance::default(), "en", false, true);
+        render_offscreen(1280, 800, 1, |c| app.draw(c)).unwrap();
+        let region = app.input_region().expect("input region");
+        assert!(region.0 > 800, "drawer input must not cover left apps");
+        assert!(region.2 < 420);
+    }
+
+    #[test]
+    fn resolves_real_app_icon_from_hint_candidates_and_desktop_name() {
+        let icon_file =
+            std::env::temp_dir().join(format!("astra-notify-icon-test-{}", std::process::id()));
+        let rgba = vec![0u8, 122, 255, 255].repeat(24 * 24);
+        astra_ui::save_rgba_png(&icon_file, 24, 24, &rgba).unwrap();
+
+        let mut app = NotificationCenter::new(Appearance::default(), "en", true, true);
+        app.icon_hints
+            .insert(55, format!("file://{}", icon_file.to_str().unwrap()));
+        let (icon, badge, img) = app.resolve_icon(55, "Unknown Custom App");
+        let _ = std::fs::remove_file(&icon_file);
+        assert!(icon.is_none());
+        assert!(badge.is_none());
+        let img = img.expect("explicit notification icon hint must load real AppIconImage");
+        assert_eq!((img.width(), img.height()), (24, 24));
     }
 }

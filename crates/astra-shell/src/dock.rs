@@ -481,12 +481,12 @@ impl DockApp {
     }
 
     fn open_context(&mut self, index: usize) -> Action {
-        let Some((app, indicator)) = (if let Some(pinned) = PINNED_SLOTS.get(index) {
-            pinned.app.map(|key| (key, self.watch.pinned[index]))
+        let Some((app, indicator, desktop_id)) = (if let Some(pinned) = PINNED_SLOTS.get(index) {
+            pinned.app.map(|key| (key, self.watch.pinned[index], None))
         } else {
             self.app_slots()
                 .nth(index - PINNED_SLOTS.len())
-                .map(|app| (app.key, app.indicator))
+                .map(|app| (app.key, app.indicator, app.desktop_id))
         }) else {
             return Action::Ignore;
         };
@@ -534,23 +534,32 @@ impl DockApp {
         if self.keyboard {
             send_ctl("unfocus-dock");
         }
-        spawn_app(
-            "astra-shell",
-            &[
-                "--dock-menu",
-                app,
-                side,
-                &anchor.0.to_string(),
-                &anchor.1.to_string(),
-                &anchor.2.to_string(),
-                &anchor.3.to_string(),
-                match indicator {
-                    DockIndicator::None => "closed",
-                    DockIndicator::Minimized => "minimized",
-                    DockIndicator::Running | DockIndicator::Focused => "visible",
-                },
-            ],
+        let state = match indicator {
+            DockIndicator::None => "closed",
+            DockIndicator::Minimized => "minimized",
+            DockIndicator::Running | DockIndicator::Focused => "visible",
+        };
+        let desktop_arg = desktop_id.unwrap_or("-");
+        let ctl = format!(
+            "dock-menu\t{app}\t{side}\t{}\t{}\t{}\t{}\t{state}\t{desktop_arg}",
+            anchor.0, anchor.1, anchor.2, anchor.3
         );
+        if !send_ctl(&ctl) {
+            spawn_app(
+                "astra-shell",
+                &[
+                    "--dock-menu",
+                    app,
+                    side,
+                    &anchor.0.to_string(),
+                    &anchor.1.to_string(),
+                    &anchor.2.to_string(),
+                    &anchor.3.to_string(),
+                    state,
+                    desktop_arg,
+                ],
+            );
+        }
         self.pointer = None;
         self.magnifier.reset();
         self.pressed = None;

@@ -204,15 +204,32 @@ impl App for PanelApp {
                         self.notify("shell-wifi", title, name.to_owned());
                     }
                     self.net = net;
+                    if self.live {
+                        let mut cache = crate::centers::ShellCache::load();
+                        cache.network = self.net.clone();
+                        cache.save();
+                    }
                 }
                 PanelMsg::WifiSignal(ssid, signal)
                     if self.net.wifi_ssid.as_deref() == Some(ssid.as_str())
                         && self.net.wifi_signal != signal =>
                 {
                     self.net.wifi_signal = signal;
+                    if self.live {
+                        let mut cache = crate::centers::ShellCache::load();
+                        cache.network = self.net.clone();
+                        cache.save();
+                    }
                 }
                 PanelMsg::NotificationCount(count) => self.notification_count = count,
-                PanelMsg::Audio(audio) if self.audio != audio => self.audio = audio,
+                PanelMsg::Audio(audio) if self.audio != audio => {
+                    self.audio = audio;
+                    if self.live {
+                        let mut cache = crate::centers::ShellCache::load();
+                        cache.audio = self.audio.clone();
+                        cache.save();
+                    }
+                }
                 PanelMsg::Battery(next) if self.battery != next => {
                     if let Some(battery) = next.filter(|b| low_battery(*b))
                         && !self.battery.is_some_and(low_battery)

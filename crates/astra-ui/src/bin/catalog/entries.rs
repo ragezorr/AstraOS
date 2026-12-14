@@ -81,8 +81,9 @@ const fn shell_popup(args: &'static [&'static str], crop: Rect) -> Preview {
     }
 }
 
-const CENTER: Rect = Rect(858, 14, 422, 760);
-const DOCK_MENU: Rect = Rect(453, 425, 374, 347);
+const CENTER: Rect = Rect(884, 16, 396, 592);
+const CENTER_EXPANDED: Rect = Rect(884, 16, 396, 768);
+const DOCK_MENU: Rect = Rect(495, 505, 290, 234);
 
 pub const CATEGORIES: &[Category] = &[
     Category {
@@ -106,7 +107,7 @@ pub const CATEGORIES: &[Category] = &[
             Entry::new(
                 "system-menu",
                 "shell-system-menu",
-                shell_popup(&["--system-menu"], Rect(0, 14, 345, 512)),
+                shell_popup(&["--system-menu"], Rect(0, 14, 286, 316)),
             ),
             Entry::new(
                 "wifi",
@@ -162,10 +163,10 @@ pub const CATEGORIES: &[Category] = &[
                         "--dock-menu",
                         "files",
                         "above",
-                        "618",
-                        "720",
-                        "44",
-                        "44",
+                        "613",
+                        "714",
+                        "54",
+                        "86",
                         "yes",
                     ],
                     DOCK_MENU,
@@ -180,10 +181,10 @@ pub const CATEGORIES: &[Category] = &[
                         "--dock-menu",
                         "files",
                         "above",
-                        "618",
-                        "720",
-                        "44",
-                        "44",
+                        "613",
+                        "714",
+                        "54",
+                        "86",
                         "minimized",
                     ],
                     DOCK_MENU,
@@ -198,10 +199,10 @@ pub const CATEGORIES: &[Category] = &[
                         "--dock-menu",
                         "files",
                         "above",
-                        "618",
-                        "720",
-                        "44",
-                        "44",
+                        "613",
+                        "714",
+                        "54",
+                        "86",
                         "no",
                     ],
                     DOCK_MENU,
@@ -228,11 +229,34 @@ pub const CATEGORIES: &[Category] = &[
                 shell_popup(&["--notification-center"], CENTER),
             ),
             Entry::new(
+                "notification-center-expanded",
+                "shell-notification-center",
+                shell_popup(&["--notification-center-expanded"], CENTER_EXPANDED),
+            )
+            .state("catalog-state-expanded"),
+            Entry::new(
                 "notification-banner",
                 "catalog-banner",
                 app("astra-shell", &["--notification-banner"]),
             ),
             Entry::new("center-states", "catalog-center-states", Preview::Centers),
+            Entry::new(
+                "screenshot",
+                "shell-screenshot",
+                app("astra-shell", &["--screenshot", "selection"]),
+            ),
+            Entry::new(
+                "screenshot-options",
+                "shell-screenshot",
+                app("astra-shell", &["--screenshot", "options"]),
+            )
+            .state("shell-screenshot-options"),
+            Entry::new(
+                "screenshot-preview",
+                "shell-screenshot",
+                app("astra-shell", &["--screenshot-preview"]),
+            )
+            .state("catalog-state-preview"),
         ],
     },
     Category {

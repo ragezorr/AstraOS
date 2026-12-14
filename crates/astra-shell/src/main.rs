@@ -15,7 +15,7 @@ use std::{cell::RefCell, path::PathBuf, process::ExitCode};
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, App, Appearance, Canvas, Color, ControlState, Event, FocusManager, Keysym,
+    A11yTree, Action, App, Appearance, Canvas, ControlState, Event, FocusManager, Keysym,
     MenuItem, MenuState, Pointer, Rect, SessionAccount, SessionClock, SessionScreenHits,
     SessionScreenSpec, TextInputState, TextKeyResult, Theme, ThemeMode, WidgetId, channel,
     draw_menu, draw_session_screen, render_offscreen, run_lock, session_ids as ids,
@@ -40,7 +40,7 @@ enum Mode {
     DockMenu(system_menu::DockMenu),
     About,
     ControlCenter,
-    Notifications(bool),
+    Notifications { banner: bool, expanded: bool },
     Screenshot(Option<String>),
     ScreenshotPreview(PathBuf),
     StatusPopup(status_popup::StatusKind, i32),
@@ -84,8 +84,9 @@ fn parse_cli() -> Result<Cli, String> {
                 i += 1;
             }
             "--dock-menu" => {
-                cli.mode = Mode::DockMenu(system_menu::DockMenu::parse(&args[i + 1..])?);
-                i += 8;
+                let (menu, consumed) = system_menu::DockMenu::parse(&args[i + 1..])?;
+                cli.mode = Mode::DockMenu(menu);
+                i += 1 + consumed;
             }
             "--system-menu" => {
                 cli.mode = Mode::SystemMenu;
@@ -99,15 +100,21 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.mode = Mode::ControlCenter;
                 i += 1;
             }
-            "--notification-center" | "--notification-banner" => {
-                cli.mode = Mode::Notifications(args[i] == "--notification-banner");
+            "--notification-center" | "--notification-banner" | "--notification-center-expanded" => {
+                cli.mode = Mode::Notifications {
+                    banner: args[i] == "--notification-banner",
+                    expanded: args[i] == "--notification-center-expanded",
+                };
                 i += 1;
             }
             "--screenshot" => {
                 let next = args
                     .get(i + 1)
                     .filter(|arg| {
-                        matches!(arg.as_str(), "full" | "window" | "selection" | "full-now")
+                        matches!(
+                            arg.as_str(),
+                            "full" | "window" | "selection" | "options" | "full-now"
+                        )
                     })
                     .cloned();
                 i += if next.is_some() { 2 } else { 1 };
@@ -223,9 +230,13 @@ fn main() -> ExitCode {
         Mode::ControlCenter => {
             control_center::run_control_center(appearance, &locale, cli.snapshot)
         }
-        Mode::Notifications(banner) => {
-            notification_center::run_notifications(appearance, &locale, banner, cli.snapshot)
-        }
+        Mode::Notifications { banner, expanded } => notification_center::run_notifications(
+            appearance,
+            &locale,
+            banner,
+            expanded,
+            cli.snapshot,
+        ),
         Mode::Screenshot(mode) => {
             screenshot::run_screenshot(mode.as_deref(), appearance, &locale, cli.snapshot)
         }
@@ -717,7 +728,7 @@ fn run_lock_screen(
 }
 
 fn draw_astra_wallpaper(canvas: &mut Canvas<'_>, w: i32, h: i32) {
-    canvas.gradient(Rect(0, 0, w, h), 0, Color(14, 24, 42), Color(34, 58, 86));
+    canvas.showcase_wallpaper(Rect(0, 0, w, h), 0);
 }
 
 #[cfg(test)]
