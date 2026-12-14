@@ -206,6 +206,50 @@ pub(crate) fn parse_overlay_glass_cmd(value: &str) -> Option<OverlayGlassCmd> {
     }
     let mut parts = value.split_whitespace().peekable();
     let namespace = parts.next()?;
+    if *parts.peek()? == "cards" {
+        parts.next();
+        let dark = match parts.next()? {
+            "dark" => true,
+            "light" => false,
+            _ => return None,
+        };
+        const MAX_MASKS: usize = 68;
+        let mut masks = Vec::new();
+        loop {
+            let x = parts.next()?.parse::<i32>().ok()?;
+            let y = parts.next()?.parse::<i32>().ok()?;
+            let w = parts.next()?.parse::<i32>().ok()?;
+            let h = parts.next()?.parse::<i32>().ok()?;
+            let radius = parts.next()?.parse::<u16>().ok()?;
+            if w < 20
+                || h < 20
+                || masks.len() >= MAX_MASKS
+                || x < 0
+                || y < 0
+                || x.checked_add(w)? > 32768
+                || y.checked_add(h)? > 32768
+            {
+                return None;
+            }
+            let rect = Rectangle::new((x, y).into(), (w, h).into());
+            if masks.iter().any(|&(other, _)| rect.overlaps(other)) {
+                return None;
+            }
+            masks.push((rect, radius));
+            if parts.peek().is_none() {
+                break;
+            }
+        }
+        return Some(OverlayGlassCmd::Set(OverlayGlassSpec {
+            namespace: namespace.to_owned(),
+            masks,
+            tone: 0,
+            intensity: 50,
+            popup: true,
+            dark,
+            arrow: None,
+        }));
+    }
     if *parts.peek()? == "popup" {
         parts.next();
         let dark = match parts.next()? {
@@ -866,6 +910,23 @@ mod tests {
                     width: 14,
                     length: 8,
                 }),
+            }))
+        );
+        assert_eq!(
+            parse_overlay_glass_cmd(
+                "astra-notification-center cards dark 12 40 356 80 18 12 130 173 168 22"
+            ),
+            Some(OverlayGlassCmd::Set(OverlayGlassSpec {
+                namespace: "astra-notification-center".into(),
+                masks: vec![
+                    (Rectangle::new((12, 40).into(), (356, 80).into()), 18),
+                    (Rectangle::new((12, 130).into(), (173, 168).into()), 22),
+                ],
+                tone: 0,
+                intensity: 50,
+                popup: true,
+                dark: true,
+                arrow: None,
             }))
         );
         assert_eq!(

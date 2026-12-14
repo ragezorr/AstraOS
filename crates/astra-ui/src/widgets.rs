@@ -1,6 +1,6 @@
 use crate::{
-    AnimatedValue, Appearance, Canvas, Color, Face, GlassStyle, KeyEvent, Keysym, Metrics,
-    Modifiers, Rect, ShadowLevel, Theme, UiIcon,
+    AnimatedValue, AppBadgeKind, AppIconImage, Appearance, Canvas, Color, Face, GlassStyle,
+    KeyEvent, Keysym, Metrics, Modifiers, Rect, ShadowLevel, Theme, UiIcon,
     canvas::dock_glass::{
         BUBBLE_CORNER_CLEARANCE, DOCK_MENU_TIP_HEIGHT, DOCK_MENU_TIP_WIDTH, DockCalloutTip,
         DockGlassSurface, bubble_arrow_metrics, bubble_minimum_edge_length,
@@ -5589,23 +5589,50 @@ pub fn draw_cc_card(
     );
 }
 
-/// The compositor has already diffused the underlying windows. The client
-/// owns the tint, rim and shadow, including the opaque accessibility variant.
+pub const NOTIFICATION_CARD_RADIUS: i32 = 18;
+pub const NOTIFICATION_WIDGET_RADIUS: i32 = 22;
+
+/// Liquid Glass card surface for notification banners, stacked cards, and widgets.
+/// When `compositor_glass` is true on a live GLES surface, leaves the interior
+/// transparent so the compositor renders the GPU refraction/blur/rim once.
+pub fn draw_notification_surface_glass(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    radius: i32,
+    theme: Theme,
+    appearance: Appearance,
+    compositor_glass: bool,
+) {
+    let _ = theme;
+    canvas.dock_glass_surface(
+        rect,
+        radius.min(rect.2 / 2).min(rect.3 / 2),
+        None,
+        DockGlassSurface::Menu,
+        None,
+        appearance,
+        compositor_glass,
+    );
+}
+
 pub fn draw_notification_surface(
     canvas: &mut Canvas<'_>,
     rect: Rect,
     theme: Theme,
     appearance: Appearance,
 ) {
-    canvas.glass_surface(
+    draw_notification_surface_glass(
+        canvas,
         rect,
-        popover_style(POPOVER_RADIUS.min(rect.3 / 2), None, theme, appearance),
+        NOTIFICATION_CARD_RADIUS,
         theme,
+        appearance,
+        false,
     );
 }
 
 pub fn notification_clear_bounds(rect: Rect) -> Rect {
-    Rect(rect.0 + rect.2 - 126, rect.1, 126, rect.3)
+    Rect(rect.0 + rect.2 - 96, rect.1 + 2, 96, (rect.3 - 4).max(24))
 }
 
 pub struct NotificationHeaderSpec<'a> {
@@ -5613,6 +5640,8 @@ pub struct NotificationHeaderSpec<'a> {
     pub clear: Option<(WidgetId, &'a str, ControlState)>,
 }
 
+/// Renders a clean macOS-style floating notification section header (no heavy box
+/// or vertical accent bar) with a frosted glass "Clear All" pill on the right.
 pub fn draw_notification_header(
     canvas: &mut Canvas<'_>,
     a11y: &mut A11yTree,
@@ -5621,95 +5650,285 @@ pub fn draw_notification_header(
     theme: Theme,
     appearance: Appearance,
 ) -> Option<(Rect, i32)> {
-    let right = if spec.clear.is_some() { 136 } else { 0 };
-    let label = (!spec.title.is_empty()).then(|| {
-        let width = (canvas.measure_text(spec.title, Face::Interface, Metrics::FONT_BODY) + 26)
-            .min(rect.2 - right);
-        let backdrop = Rect(rect.0, rect.1 + 3, width, rect.3 - 6);
-        let radius = 10;
-        canvas.rounded_aa(
-            backdrop,
-            radius,
-            theme.panel,
-            if appearance.reduced_transparency {
-                255
-            } else {
-                160
-            },
-        );
-        canvas.alpha_rounded(
-            Rect(rect.0 + 7, rect.1 + 10, 3, rect.3 - 20),
-            2,
-            if theme.is_dark() {
-                Color(124, 194, 255)
-            } else {
-                Color(26, 107, 181)
-            },
-            255,
-        );
-        canvas.label(
-            Rect(rect.0 + 16, rect.1, (width - 21).max(0), rect.3),
+    let right = if spec.clear.is_some() { 104 } else { 0 };
+    if !spec.title.is_empty() {
+        let title_r = Rect(rect.0 + 4, rect.1, (rect.2 - right - 4).max(0), rect.3);
+        // Floating section text sits directly over the desktop wallpaper: render
+        // crisp white text with a soft dark shadow for contrast in both themes.
+        canvas.label_alpha(
+            Rect(title_r.0, title_r.1 + 1, title_r.2, title_r.3),
             spec.title,
-            Metrics::FONT_BODY,
-            theme.text,
+            Metrics::FONT_SECONDARY,
+            Color(0, 0, 0),
+            155,
         );
-        (backdrop, radius)
-    });
+        canvas.label_semibold(
+            title_r,
+            spec.title,
+            Metrics::FONT_SECONDARY,
+            Color(246, 248, 252),
+        );
+    }
     if let Some((id, label, state)) = spec.clear {
         let button = notification_clear_bounds(rect);
-        let pill = button.inset(0, 2);
-        let amount = if state.disabled {
-            8
-        } else if state.pressed {
-            52
-        } else if state.hovered {
-            37
-        } else {
-            20
-        };
-        canvas.shadow_level(pill, pill.3 / 2, ShadowLevel::Subtle, 1.0, theme);
-        canvas.rounded_aa(pill, pill.3 / 2, theme.border, 255);
-        canvas.rounded_aa(
-            pill.inset(1, 1),
-            pill.3 / 2 - 1,
-            theme.panel.mix(theme.text, amount),
-            255,
-        );
-        canvas.text_centered(
-            pill.inset(8, 0),
-            label,
-            Face::Interface,
-            Metrics::FONT_SECONDARY,
-            if state.disabled {
-                theme.secondary
-            } else {
-                theme.text
-            },
-        );
-        if state.focused && !state.disabled {
-            draw_focus_ring(canvas, pill, pill.3 / 2, theme);
-        }
-        a11y.push(A11yNode {
-            id,
-            role: Role::Button,
-            name: label.to_owned(),
-            bounds: button,
-            focused: state.focused,
-            disabled: state.disabled,
-            checked: None,
-            invalid: false,
-        });
+        let pill = button.inset(0, 1);
+        draw_glass_pill_button(canvas, a11y, id, pill, label, state, theme, appearance);
     }
-    label
+    None
 }
 
-/// Visible edge of a collapsed group, separated from the card above it.
-pub fn draw_notification_stack(canvas: &mut Canvas<'_>, card: Rect, theme: Theme) {
-    let lip = Rect(card.0 + 9, card.1 + card.3 - 9, card.2 - 18, 17);
-    canvas.with_clip(Rect(card.0, card.1 + card.3, card.2, 8), |canvas| {
-        canvas.rounded_aa(lip, 8, theme.border, 255);
-        canvas.rounded_aa(lip.inset(1, 1), 7, theme.panel, 255);
+/// Renders a floating macOS group header above an expanded notification stack:
+/// app name on the left, frosted "Show Less" pill and circular "×" on the right.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_notification_group_header(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    rect: Rect,
+    title: &str,
+    collapse: (WidgetId, &str, ControlState),
+    dismiss_group: Option<(WidgetId, &str, ControlState)>,
+    theme: Theme,
+    appearance: Appearance,
+) {
+    let dismiss_w = if dismiss_group.is_some() { 30 } else { 0 };
+    let pill_w = (canvas.measure_text(collapse.1, Face::Interface, Metrics::FONT_CAPTION) + 22)
+        .clamp(78, 126);
+    let title_w = (rect.2 - pill_w - dismiss_w - 10).max(0);
+    if !title.is_empty() && title_w > 16 {
+        let title_r = Rect(rect.0 + 4, rect.1, title_w, rect.3);
+        canvas.label_alpha(
+            Rect(title_r.0, title_r.1 + 1, title_r.2, title_r.3),
+            title,
+            Metrics::FONT_SECONDARY,
+            Color(0, 0, 0),
+            155,
+        );
+        canvas.label_semibold(
+            title_r,
+            title,
+            Metrics::FONT_SECONDARY,
+            Color(246, 248, 252),
+        );
+    }
+    let collapse_r = Rect(
+        rect.0 + rect.2 - dismiss_w - pill_w,
+        rect.1 + (rect.3 - 24) / 2,
+        pill_w,
+        24,
+    );
+    draw_glass_pill_button(
+        canvas, a11y, collapse.0, collapse_r, collapse.1, collapse.2, theme, appearance,
+    );
+    if let Some((id, label, state)) = dismiss_group {
+        let close_r = Rect(rect.0 + rect.2 - 24, rect.1 + (rect.3 - 24) / 2, 24, 24);
+        draw_glass_close_badge(canvas, a11y, id, close_r, label, state, theme, appearance);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glass_pill_button(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    id: WidgetId,
+    pill: Rect,
+    label: &str,
+    state: ControlState,
+    theme: Theme,
+    appearance: Appearance,
+) {
+    let dark = theme.is_dark();
+    let r = pill.3 / 2;
+    let (fill, alpha) = if appearance.reduced_transparency {
+        (
+            theme
+                .panel
+                .mix(theme.text, if state.hovered { 28 } else { 14 }),
+            255,
+        )
+    } else if dark {
+        (
+            Color(54, 56, 66),
+            if state.pressed {
+                235
+            } else if state.hovered {
+                215
+            } else {
+                182
+            },
+        )
+    } else {
+        (
+            Color(246, 248, 252),
+            if state.pressed {
+                240
+            } else if state.hovered {
+                225
+            } else {
+                196
+            },
+        )
+    };
+    canvas.shadow_level(pill, r, ShadowLevel::Subtle, 0.7, theme);
+    canvas.rounded_aa(pill, r, fill, alpha);
+    canvas.alpha_stroke_rounded(
+        pill,
+        r,
+        1,
+        if dark {
+            Color(255, 255, 255)
+        } else {
+            Color(0, 0, 0)
+        },
+        if dark { 42 } else { 22 },
+    );
+    canvas.text_centered(
+        pill.inset(8, 0),
+        label,
+        Face::Interface,
+        Metrics::FONT_CAPTION,
+        if state.disabled {
+            theme.secondary
+        } else {
+            theme.text
+        },
+    );
+    if state.focused && !state.disabled {
+        draw_focus_ring(canvas, pill, r, theme);
+    }
+    a11y.push(A11yNode {
+        id,
+        role: Role::Button,
+        name: label.to_owned(),
+        bounds: pill,
+        focused: state.focused,
+        disabled: state.disabled,
+        checked: None,
+        invalid: false,
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_glass_close_badge(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    id: WidgetId,
+    badge: Rect,
+    label: &str,
+    state: ControlState,
+    theme: Theme,
+    appearance: Appearance,
+) {
+    let dark = theme.is_dark();
+    let r = badge.2 / 2;
+    let (fill, alpha) = if appearance.reduced_transparency {
+        (
+            theme
+                .panel
+                .mix(theme.text, if state.hovered { 32 } else { 18 }),
+            255,
+        )
+    } else if dark {
+        (
+            Color(64, 66, 76),
+            if state.pressed {
+                245
+            } else if state.hovered {
+                232
+            } else {
+                214
+            },
+        )
+    } else {
+        (
+            Color(246, 248, 252),
+            if state.pressed {
+                248
+            } else if state.hovered {
+                238
+            } else {
+                222
+            },
+        )
+    };
+    canvas.shadow_level(badge, r, ShadowLevel::Subtle, 0.85, theme);
+    canvas.rounded_aa(badge, r, fill, alpha);
+    canvas.alpha_stroke_rounded(
+        badge,
+        r,
+        1,
+        if dark {
+            Color(255, 255, 255)
+        } else {
+            Color(0, 0, 0)
+        },
+        if dark { 54 } else { 26 },
+    );
+    if state.focused && !state.disabled {
+        draw_focus_ring(canvas, badge, r, theme);
+    }
+    canvas.icon(badge, UiIcon::Close, theme.text);
+    a11y.push(A11yNode {
+        id,
+        role: Role::Button,
+        name: label.to_owned(),
+        bounds: badge,
+        focused: state.focused && !state.disabled,
+        disabled: state.disabled,
+        checked: None,
+        invalid: false,
+    });
+}
+
+/// Layered translucent stack cards peeking below a collapsed notification group.
+pub fn draw_notification_stack(canvas: &mut Canvas<'_>, card: Rect, theme: Theme) {
+    draw_notification_stack_depth(canvas, card, 2, theme, Appearance::default());
+}
+
+pub fn draw_notification_stack_depth(
+    canvas: &mut Canvas<'_>,
+    card: Rect,
+    count: usize,
+    theme: Theme,
+    appearance: Appearance,
+) {
+    let dark = theme.is_dark();
+    let layers: &[(i32, i32, i32, u8)] = if count >= 3 {
+        &[(20, 13, 14, 108), (10, 7, 16, 148)]
+    } else {
+        &[(10, 7, 16, 148)]
+    };
+    let fill = if appearance.reduced_transparency {
+        theme.panel
+    } else if dark {
+        Color(44, 46, 54)
+    } else {
+        Color(246, 248, 252)
+    };
+    let rim = if dark {
+        Color(255, 255, 255)
+    } else {
+        Color(0, 0, 0)
+    };
+    for &(inset_x, drop_y, radius, alpha) in layers {
+        let a = if appearance.reduced_transparency {
+            255
+        } else {
+            alpha
+        };
+        let layer = Rect(
+            card.0 + inset_x,
+            card.1 + card.3 - radius - 4,
+            (card.2 - inset_x * 2).max(24),
+            radius + 4 + drop_y,
+        );
+        canvas.with_clip(
+            Rect(card.0, card.1 + card.3, card.2, drop_y + 2),
+            |canvas| {
+                canvas.rounded_aa(layer, radius, fill, a);
+                canvas.alpha_stroke_rounded(layer, radius, 1, rim, if dark { 42 } else { 24 });
+            },
+        );
+    }
 }
 
 pub struct NotificationWidgetsSpec<'a> {
@@ -5717,8 +5936,111 @@ pub struct NotificationWidgetsSpec<'a> {
     pub date: &'a str,
     pub time_label: &'a str,
     pub date_label: &'a str,
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub locale: &'a str,
+    pub compositor_glass: bool,
 }
 
+fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 30,
+    }
+}
+
+/// Returns Monday=0..Sunday=6 for the 1st day of `(year, month)`.
+fn first_weekday_monday(year: i32, month: u32) -> u32 {
+    const T: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = if month < 3 { year - 1 } else { year };
+    let m = (month.clamp(1, 12) - 1) as usize;
+    let sun0 = (y + y / 4 - y / 100 + y / 400 + T[m] + 1).rem_euclid(7) as u32;
+    (sun0 + 6) % 7
+}
+
+fn month_header_name(locale: &str, month: u32) -> &'static str {
+    let idx = (month.clamp(1, 12) - 1) as usize;
+    if locale.starts_with("ru") {
+        const RU: [&str; 12] = [
+            "ЯНВАРЬ",
+            "ФЕВРАЛЬ",
+            "МАРТ",
+            "АПРЕЛЬ",
+            "МАЙ",
+            "ИЮНЬ",
+            "ИЮЛЬ",
+            "АВГУСТ",
+            "СЕНТЯБРЬ",
+            "ОКТЯБРЬ",
+            "НОЯБРЬ",
+            "ДЕКАБРЬ",
+        ];
+        RU[idx]
+    } else if locale.starts_with("uk") {
+        const UK: [&str; 12] = [
+            "СІЧЕНЬ",
+            "ЛЮТИЙ",
+            "БЕРЕЗЕНЬ",
+            "КВІТЕНЬ",
+            "ТРАВЕНЬ",
+            "ЧЕРВЕНЬ",
+            "ЛИПЕНЬ",
+            "СЕРПЕНЬ",
+            "ВЕРЕСЕНЬ",
+            "ЖОВТЕНЬ",
+            "ЛИСТОПАД",
+            "ГРУДЕНЬ",
+        ];
+        UK[idx]
+    } else {
+        const EN: [&str; 12] = [
+            "JANUARY",
+            "FEBRUARY",
+            "MARCH",
+            "APRIL",
+            "MAY",
+            "JUNE",
+            "JULY",
+            "AUGUST",
+            "SEPTEMBER",
+            "OCTOBER",
+            "NOVEMBER",
+            "DECEMBER",
+        ];
+        EN[idx]
+    }
+}
+
+fn weekday_initials(locale: &str) -> [&'static str; 7] {
+    if locale.starts_with("ru") {
+        ["П", "В", "С", "Ч", "П", "С", "В"]
+    } else if locale.starts_with("uk") {
+        ["П", "В", "С", "Ч", "П", "С", "Н"]
+    } else {
+        ["M", "T", "W", "T", "F", "S", "S"]
+    }
+}
+
+pub fn notification_widget_rects(rect: Rect) -> [Rect; 2] {
+    let gap = 12;
+    let half = (rect.2 - gap) / 2;
+    let clock = Rect(rect.0, rect.1, half, rect.3);
+    let calendar = Rect(rect.0 + half + gap, rect.1, rect.2 - half - gap, rect.3);
+    [clock, calendar]
+}
+
+/// Renders the two macOS-style square Liquid Glass widgets: Analog Clock + Monthly Calendar.
 pub fn draw_notification_widgets(
     canvas: &mut Canvas<'_>,
     rect: Rect,
@@ -5726,80 +6048,183 @@ pub fn draw_notification_widgets(
     theme: Theme,
     appearance: Appearance,
 ) {
-    let gap = 10;
-    let clock_w = (rect.2 - gap) * 5 / 11;
-    let clock = Rect(rect.0, rect.1, clock_w, rect.3);
-    let calendar = Rect(
-        rect.0 + clock_w + gap,
-        rect.1,
-        rect.2 - clock_w - gap,
-        rect.3,
-    );
+    let [clock, calendar] = notification_widget_rects(rect);
     let dark = theme.is_dark();
-    canvas.glass_surface(
+
+    draw_notification_surface_glass(
+        canvas,
         clock,
-        GlassStyle {
-            radius: POPOVER_RADIUS,
-            tint: if dark {
-                Color(29, 58, 93)
-            } else {
-                Color(30, 84, 148)
-            },
-            alpha: 255,
-            blur: 0,
-            elevated: false,
-            reduced_transparency: appearance.reduced_transparency,
-            refraction: false,
-            pointer: None,
-            shadow: ShadowLevel::Medium,
-            sheen_intensity: 80,
-        },
-        Theme::dark(),
+        NOTIFICATION_WIDGET_RADIUS,
+        theme,
+        appearance,
+        spec.compositor_glass,
     );
-    draw_notification_surface(
+    draw_notification_surface_glass(
         canvas,
         calendar,
+        NOTIFICATION_WIDGET_RADIUS,
         theme,
-        Appearance {
-            reduced_transparency: true,
-            ..appearance
-        },
+        appearance,
+        spec.compositor_glass,
     );
-    let label = |r: Rect| Rect(r.0 + 14, r.1 + 10, (r.2 - 28).max(0), 18);
-    canvas.label(
-        label(clock),
-        spec.time_label,
-        Metrics::FONT_CAPTION,
-        Color(224, 240, 255),
+
+    // Left widget: macOS Analog Clock
+    let cx = clock.0 as f32 + clock.2 as f32 * 0.5;
+    let cy = clock.1 as f32 + clock.3 as f32 * 0.5;
+    let dial_r = (clock.2.min(clock.3) as f32 * 0.42).max(24.0);
+    let dial_bg = if dark {
+        Color(22, 24, 30)
+    } else {
+        Color(252, 253, 255)
+    };
+    canvas.circle_aa(cx, cy, dial_r, dial_bg, if dark { 215 } else { 225 });
+    let tick_col = if dark {
+        Color(235, 238, 245)
+    } else {
+        Color(32, 34, 40)
+    };
+    let minor_col = if dark {
+        Color(142, 146, 156)
+    } else {
+        Color(148, 152, 160)
+    };
+    for i in 0..12 {
+        let angle = (i as f32) * (std::f32::consts::TAU / 12.0) - std::f32::consts::FRAC_PI_2;
+        let major = i % 3 == 0;
+        let r_out = dial_r - 5.0;
+        let r_in = dial_r - if major { 12.0 } else { 9.0 };
+        canvas.capsule_line_aa(
+            cx + angle.cos() * r_in,
+            cy + angle.sin() * r_in,
+            cx + angle.cos() * r_out,
+            cy + angle.sin() * r_out,
+            if major { 2.2 } else { 1.4 },
+            if major { tick_col } else { minor_col },
+            235,
+        );
+    }
+    if dial_r >= 48.0 {
+        let num_r = dial_r - 21.0;
+        for (idx, txt) in [(0, "12"), (3, "3"), (6, "6"), (9, "9")] {
+            let angle = (idx as f32) * (std::f32::consts::TAU / 12.0) - std::f32::consts::FRAC_PI_2;
+            let nx = (cx + angle.cos() * num_r).round() as i32;
+            let ny = (cy + angle.sin() * num_r).round() as i32;
+            canvas.text_centered(
+                Rect(nx - 12, ny - 8, 24, 16),
+                txt,
+                Face::Interface,
+                11,
+                tick_col,
+            );
+        }
+    }
+    let hour_frac = (spec.hour % 12) as f32 + (spec.minute % 60) as f32 / 60.0;
+    let min_frac = (spec.minute % 60) as f32;
+    let hour_angle = hour_frac * (std::f32::consts::TAU / 12.0) - std::f32::consts::FRAC_PI_2;
+    let min_angle = min_frac * (std::f32::consts::TAU / 60.0) - std::f32::consts::FRAC_PI_2;
+    let hand_col = if dark {
+        Color(248, 250, 255)
+    } else {
+        Color(24, 26, 32)
+    };
+    canvas.capsule_line_aa(
+        cx,
+        cy,
+        cx + hour_angle.cos() * (dial_r * 0.50),
+        cy + hour_angle.sin() * (dial_r * 0.50),
+        3.4,
+        hand_col,
+        255,
     );
-    canvas.label(
-        label(calendar),
-        spec.date_label,
-        Metrics::FONT_CAPTION,
-        theme.secondary,
+    canvas.capsule_line_aa(
+        cx,
+        cy,
+        cx + min_angle.cos() * (dial_r * 0.74),
+        cy + min_angle.sin() * (dial_r * 0.74),
+        2.4,
+        hand_col,
+        255,
     );
-    canvas.label(
-        Rect(clock.0 + 14, clock.1 + 29, clock.2 - 28, 48),
-        spec.time,
-        32,
-        Color(250, 252, 255),
+    canvas.circle_aa(cx, cy, 4.0, Color(255, 149, 0), 255);
+    canvas.circle_aa(cx, cy, 1.8, dial_bg, 255);
+
+    // Right widget: macOS Monthly Calendar
+    let red = if dark {
+        Color(255, 69, 58)
+    } else {
+        Color(255, 59, 48)
+    };
+    let pad_x = 13;
+    let pad_y = 12;
+    let month_title = month_header_name(spec.locale, spec.month);
+    canvas.label_semibold(
+        Rect(
+            calendar.0 + pad_x,
+            calendar.1 + pad_y,
+            calendar.2 - pad_x * 2,
+            16,
+        ),
+        month_title,
+        11,
+        red,
     );
-    let (weekday, date) = spec.date.split_once(", ").unwrap_or(("", spec.date));
-    canvas.label(
-        Rect(calendar.0 + 14, calendar.1 + 29, calendar.2 - 28, 28),
-        date,
-        22,
-        theme.text,
-    );
-    canvas.label(
-        Rect(calendar.0 + 14, calendar.1 + 57, calendar.2 - 28, 19),
-        weekday,
-        Metrics::FONT_SECONDARY,
-        theme.text,
-    );
+    let inner_w = (calendar.2 - pad_x * 2).max(70);
+    let col_w = inner_w as f32 / 7.0;
+    let week_y = calendar.1 + pad_y + 20;
+    let initials = weekday_initials(spec.locale);
+    for (col, letter) in initials.iter().enumerate() {
+        let cell_x = calendar.0 + pad_x + (col as f32 * col_w).round() as i32;
+        let is_weekend = col >= 5;
+        canvas.text_centered(
+            Rect(cell_x, week_y, col_w.round() as i32, 14),
+            letter,
+            Face::Interface,
+            10,
+            if is_weekend {
+                theme.secondary
+            } else {
+                theme.text
+            },
+        );
+    }
+    let grid_top = week_y + 16;
+    let grid_h = (calendar.1 + calendar.3 - pad_y - grid_top).max(60);
+    let row_h = (grid_h as f32 / 6.0).min(19.0);
+    let first = first_weekday_monday(spec.year, spec.month);
+    let total_days = days_in_month(spec.year, spec.month);
+    for d in 1..=total_days {
+        let slot = first + (d - 1);
+        let row = slot / 7;
+        let col = slot % 7;
+        if row >= 6 {
+            break;
+        }
+        let cell_x = calendar.0 + pad_x + (col as f32 * col_w).round() as i32;
+        let cell_y = grid_top + (row as f32 * row_h).round() as i32;
+        let cell = Rect(cell_x, cell_y, col_w.round() as i32, row_h.round() as i32);
+        let day_txt = d.to_string();
+        if d == spec.day {
+            let r = (cell.2.min(cell.3) as f32 * 0.48).clamp(7.5, 10.0);
+            canvas.circle_aa(
+                cell.0 as f32 + cell.2 as f32 * 0.5,
+                cell.1 as f32 + cell.3 as f32 * 0.5,
+                r,
+                red,
+                255,
+            );
+            canvas.text_centered(cell, &day_txt, Face::Interface, 10, Color(255, 255, 255));
+        } else {
+            let ink = if col >= 5 {
+                theme.secondary
+            } else {
+                theme.text
+            };
+            canvas.text_centered(cell, &day_txt, Face::Interface, 10, ink);
+        }
+    }
 }
 
-pub const NOTIFICATION_ACTION_HEIGHT: i32 = 36;
+pub const NOTIFICATION_ACTION_HEIGHT: i32 = 38;
 
 /// Button row inside an expanded card. Keep the click targets below the
 /// default action and inside the curved corners of the shared surface.
@@ -5807,9 +6232,9 @@ pub fn notification_action_bounds(rect: Rect, count: i32, index: i32) -> Rect {
     let width = (rect.2 - 24 - (count - 1) * 8).max(0) / count.max(1);
     Rect(
         rect.0 + 12 + index * (width + 8),
-        rect.1 + rect.3 - NOTIFICATION_ACTION_HEIGHT,
+        rect.1 + rect.3 - NOTIFICATION_ACTION_HEIGHT + 4,
         width,
-        28,
+        26,
     )
 }
 
@@ -5820,8 +6245,11 @@ pub struct NotificationCardSpec<'a> {
     pub body: &'a str,
     pub timestamp: Option<&'a str>,
     pub icon: Option<UiIcon>,
+    pub badge: Option<AppBadgeKind>,
+    pub icon_image: Option<&'a AppIconImage>,
     pub floating: bool,
     pub expanded: bool,
+    pub compositor_glass: bool,
     pub dismiss_label: &'a str,
     pub dismiss_visible: bool,
     pub colorful_icon: bool,
@@ -5829,8 +6257,9 @@ pub struct NotificationCardSpec<'a> {
     pub dismiss_state: ControlState,
 }
 
+/// macOS-style floating circular dismiss button protruding over the top-left corner.
 pub fn notification_dismiss_bounds(rect: Rect) -> Rect {
-    Rect(rect.0 + rect.2 - 30, rect.1 + 8, 22, 22)
+    Rect(rect.0 - 6, rect.1 - 6, 22, 22)
 }
 
 pub fn draw_notification_card(
@@ -5843,120 +6272,130 @@ pub fn draw_notification_card(
 ) {
     let dark = theme.is_dark();
     if spec.floating {
-        draw_notification_surface(canvas, rect, theme, appearance);
+        draw_notification_surface_glass(
+            canvas,
+            rect,
+            NOTIFICATION_CARD_RADIUS,
+            theme,
+            appearance,
+            spec.compositor_glass,
+        );
     } else {
         draw_settings_card(canvas, rect, theme, appearance);
     }
 
-    let mut rect = rect;
+    let body_rect = if spec.expanded {
+        Rect(rect.0, rect.1, rect.2, rect.3 - NOTIFICATION_ACTION_HEIGHT)
+    } else {
+        rect
+    };
+
+    // Subtle hairline separator above expanded action buttons.
     if spec.expanded {
-        rect.3 -= NOTIFICATION_ACTION_HEIGHT;
-    }
-    let secondary = theme.secondary.mix(theme.text, 58);
-    let mut x = rect.0 + 12;
-    let y = rect.1 + 10;
-    if let Some(icon) = spec.icon {
-        let badge = Rect(x, rect.1 + (rect.3 - 34) / 2, 34, 34);
-        let (bg, alpha) = if dark {
-            (Color(255, 255, 255), 26)
-        } else {
-            (Color(0, 0, 0), 16)
-        };
-        if spec.colorful_icon {
-            match icon {
-                UiIcon::Folder | UiIcon::Terminal | UiIcon::Settings => {
-                    canvas.app_icon(badge, icon, theme)
-                }
-                _ => {
-                    let tint = if dark {
-                        Color(26, 67, 102)
-                    } else {
-                        Color(221, 237, 253)
-                    };
-                    canvas.rounded_aa(badge, 10, tint, 255);
-                    canvas.icon(
-                        badge,
-                        icon,
-                        if dark {
-                            Color(217, 240, 255)
-                        } else {
-                            Color(28, 87, 153)
-                        },
-                    );
-                }
-            }
-        } else {
-            canvas.rounded_aa(badge, 9, bg, alpha);
-            canvas.icon(badge, icon, theme.text);
-        }
-        x += 44;
+        canvas.alpha_fill(
+            Rect(rect.0 + 14, body_rect.1 + body_rect.3, rect.2 - 28, 1),
+            if dark {
+                Color(255, 255, 255)
+            } else {
+                Color(0, 0, 0)
+            },
+            if dark { 28 } else { 18 },
+        );
     }
 
-    let dismiss = notification_dismiss_bounds(rect);
-    let mut right_edge = dismiss.0 - 6 - spec.trailing_width;
+    let secondary = theme.secondary.mix(theme.text, if dark { 42 } else { 52 });
+    let mut x = body_rect.0 + 12;
+    let icon_size = 38;
+    let has_icon = spec.icon_image.is_some() || spec.badge.is_some() || spec.icon.is_some();
+    if has_icon {
+        let icon_rect = Rect(
+            x,
+            body_rect.1 + (body_rect.3 - icon_size) / 2,
+            icon_size,
+            icon_size,
+        );
+        if let Some(img) = spec.icon_image {
+            canvas.framed_app_icon(icon_rect, img, 1.0, theme);
+        } else if let Some(badge) = spec.badge {
+            let initial = spec.app.chars().next().unwrap_or('A');
+            canvas.launcher_app_icon(icon_rect, badge, initial, 1.0, theme);
+        } else if let Some(icon) = spec.icon {
+            match icon {
+                UiIcon::Folder | UiIcon::Terminal | UiIcon::Settings => {
+                    canvas.app_icon(icon_rect, icon, theme)
+                }
+                _ => {
+                    let (tint, glyph) = if dark {
+                        (Color(30, 84, 152), Color(236, 245, 255))
+                    } else {
+                        (Color(26, 118, 255), Color(255, 255, 255))
+                    };
+                    canvas.rounded_aa(icon_rect, 10, tint, 245);
+                    canvas.icon(icon_rect.inset(4, 4), icon, glyph);
+                }
+            }
+        }
+        x += icon_size + 11;
+    }
+
+    let right_limit = body_rect.0 + body_rect.2 - 14 - spec.trailing_width;
+    let mut title_right = right_limit;
+    let top_y = body_rect.1 + 12;
     if let Some(ts) = spec.timestamp {
         let tw = canvas.measure_text(ts, Face::Interface, Metrics::FONT_CAPTION);
         canvas.label(
-            Rect(right_edge - tw, y, tw, 16),
+            Rect(right_limit - tw, top_y + 1, tw, 16),
             ts,
             Metrics::FONT_CAPTION,
             secondary,
         );
-        right_edge -= tw + 8;
+        title_right -= tw + 8;
     }
 
-    let title_width = (right_edge - x).max(0);
-    canvas.label(
-        Rect(x, y, title_width, 16),
-        spec.app,
-        Metrics::FONT_CAPTION,
-        secondary,
-    );
-    canvas.label(
-        Rect(x, y + 17, (dismiss.0 - x - 6).max(0), 19),
-        spec.summary,
+    let headline = if !spec.summary.is_empty() {
+        spec.summary
+    } else {
+        spec.app
+    };
+    let subtitle = if !spec.body.is_empty() {
+        spec.body
+    } else if !spec.summary.is_empty() {
+        spec.app
+    } else {
+        ""
+    };
+
+    let title_width = (title_right - x).max(0);
+    canvas.label_semibold(
+        Rect(x, top_y, title_width, 19),
+        headline,
         Metrics::FONT_BODY,
         theme.text,
     );
-    let body = Rect(
-        x,
-        y + 37,
-        (rect.0 + rect.2 - x - 12).max(0),
-        (rect.3 - 48).max(0),
-    );
-    canvas.wrapped_text(body, spec.body, Metrics::FONT_SECONDARY, 17, secondary);
+    if !subtitle.is_empty() {
+        let body = Rect(
+            x,
+            top_y + 20,
+            (body_rect.0 + body_rect.2 - x - 14).max(0),
+            (body_rect.3 - 36).max(0),
+        );
+        canvas.wrapped_text(body, subtitle, Metrics::FONT_SECONDARY, 17, secondary);
+    }
 
+    let dismiss = notification_dismiss_bounds(rect);
     if !spec.dismiss_visible && !spec.dismiss_state.focused {
         return;
     }
-    let d_state = spec.dismiss_state;
-    let d_bg = if dark {
-        Color(255, 255, 255)
-    } else {
-        Color(0, 0, 0)
-    };
-    let d_alpha = if d_state.pressed {
-        56
-    } else if d_state.hovered {
-        38
-    } else {
-        22
-    };
-    canvas.alpha_rounded(dismiss, dismiss.2 / 2, d_bg, d_alpha);
-    if d_state.focused && !d_state.disabled {
-        draw_focus_ring(canvas, dismiss, dismiss.2 / 2, theme);
-    }
-    canvas.icon(dismiss, UiIcon::Close, theme.text);
-    a11y.push(A11yNode {
-        id: spec.id,
-        role: Role::Button,
-        name: spec.dismiss_label.to_owned(),
-        bounds: dismiss,
-        focused: d_state.focused && !d_state.disabled,
-        disabled: d_state.disabled,
-        checked: None,
-        invalid: false,
-    });
+    draw_glass_close_badge(
+        canvas,
+        a11y,
+        spec.id,
+        dismiss,
+        spec.dismiss_label,
+        spec.dismiss_state,
+        theme,
+        appearance,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

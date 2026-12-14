@@ -17,7 +17,9 @@ const NAME: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const CENTER: &str = "org.astraos.NotificationCenter";
 const MAX_HISTORY: usize = 64;
+const MAX_BANNERS: usize = 3;
 const BANNER_DURATION: Duration = Duration::from_secs(5);
+const BANNER_RESUME_GRACE: Duration = Duration::from_secs(3);
 
 // Wire types shared by the panel service and the two layer-shell clients.
 type Actions = Vec<(String, String)>;
@@ -66,12 +68,38 @@ struct Entry {
 #[derive(Default)]
 struct History {
     entries: VecDeque<Entry>,
-    banner: Option<(u32, Instant)>,
+    banners: Vec<(u32, Instant)>,
+    paused: Option<Instant>,
     dnd: bool,
     next_id: u32,
 }
 
 impl History {
+    fn push_banner(&mut self, id: u32, until: Instant) {
+        self.banners.retain(|&(shown, _)| shown != id);
+        self.banners.insert(0, (id, until));
+        self.banners.truncate(MAX_BANNERS);
+    }
+
+    fn set_banner_paused(&mut self, paused: bool, now: Instant) -> bool {
+        match (paused, self.paused) {
+            (true, None) => {
+                self.paused = Some(now);
+                true
+            }
+            (false, Some(since)) => {
+                self.paused = None;
+                let elapsed = now.saturating_duration_since(since);
+                let min_until = now + BANNER_RESUME_GRACE;
+                for (_, deadline) in &mut self.banners {
+                    *deadline = (*deadline + elapsed).max(min_until);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn invoke(&mut self, id: u32, key: &str) -> Option<bool> {
         let entry = self.entries.iter().find(|entry| {
             entry.active && entry.notice.0 == id && entry.notice.5.iter().any(|(k, _)| k == key)
@@ -79,18 +107,32 @@ impl History {
         let close = !entry.resident;
         if close {
             self.remove(id);
-        } else if self.banner.is_some_and(|(shown, _)| shown == id) {
-            self.banner = None;
+        } else {
+            self.banners.retain(|&(shown, _)| shown != id);
         }
         Some(close)
     }
 
     fn remove(&mut self, id: u32) -> Option<Entry> {
         let index = self.entries.iter().position(|entry| entry.notice.0 == id)?;
-        if self.banner.is_some_and(|(shown, _)| shown == id) {
-            self.banner = None;
-        }
+        self.banners.retain(|&(shown, _)| shown != id);
         self.entries.remove(index)
+    }
+
+    fn remove_group(&mut self, app: &str) -> Vec<Entry> {
+        let mut removed = Vec::new();
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].notice.1 == app {
+                if let Some(entry) = self.entries.remove(idx) {
+                    self.banners.retain(|&(shown, _)| shown != entry.notice.0);
+                    removed.push(entry);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        removed
     }
 
     fn close(&mut self, now: Instant) -> (bool, Vec<u32>) {
@@ -106,20 +148,24 @@ impl History {
                 true
             }
         });
-        let hide = self
-            .banner
-            .is_some_and(|(id, deadline)| deadline <= now || expired.contains(&id));
-        if hide {
-            self.banner = None;
-        }
+        let before = self.banners.len();
+        let paused = self.paused.is_some();
+        self.banners
+            .retain(|&(id, deadline)| !expired.contains(&id) && (paused || deadline > now));
+        let hide = self.banners.len() != before;
         (hide || !expired.is_empty(), expired)
     }
 
     fn next_deadline(&self) -> Option<Instant> {
+        let banner_deadlines = if self.paused.is_some() {
+            None
+        } else {
+            self.banners.iter().map(|&(_, deadline)| deadline).min()
+        };
         self.entries
             .iter()
             .filter_map(|entry| entry.expires)
-            .chain(self.banner.map(|(_, deadline)| deadline))
+            .chain(banner_deadlines)
             .min()
     }
 }
@@ -274,7 +320,7 @@ impl Notifications {
             if !history.dnd {
                 let until =
                     expires.map_or(now + BANNER_DURATION, |at| at.min(now + BANNER_DURATION));
-                history.banner = Some((id, until));
+                history.push_banner(id, until);
             }
             (id, !history.dnd, evicted)
         });
@@ -343,12 +389,14 @@ impl Center {
             .iter()
             .map(|entry| entry.notice.clone())
             .collect();
+        let now = Instant::now();
+        let paused = history.paused.is_some();
         let banner = history
-            .banner
-            .filter(|&(_, until)| until > Instant::now())
-            .and_then(|(id, _)| history.entries.iter().find(|entry| entry.notice.0 == id))
+            .banners
+            .iter()
+            .filter(|&&(_, until)| paused || until > now)
+            .filter_map(|&(id, _)| history.entries.iter().find(|entry| entry.notice.0 == id))
             .map(|entry| entry.notice.clone())
-            .into_iter()
             .collect();
         (history.dnd, entries, banner)
     }
@@ -360,7 +408,7 @@ impl Center {
         let dnd = self.0.update(|history| {
             history.dnd = !history.dnd;
             if history.dnd {
-                history.banner = None;
+                history.banners.clear();
             }
             history.dnd
         });
@@ -398,9 +446,30 @@ impl Center {
         Ok(())
     }
 
+    fn set_banner_paused(&self, paused: bool) {
+        self.0
+            .update(|history| history.set_banner_paused(paused, Instant::now()));
+    }
+
+    async fn dismiss_group(
+        &self,
+        app: &str,
+        #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
+    ) -> fdo::Result<()> {
+        let removed = self.0.update(|history| history.remove_group(app));
+        if !removed.is_empty() {
+            for entry in removed.into_iter().filter(|entry| entry.active) {
+                Notifications::notification_closed(&emitter, entry.notice.0, 2).await?;
+            }
+            Self::changed(&emitter).await?;
+        }
+        Ok(())
+    }
+
     async fn clear(&self, #[zbus(signal_emitter)] emitter: SignalEmitter<'_>) -> fdo::Result<()> {
         let removed = self.0.update(|history| {
-            history.banner = None;
+            history.banners.clear();
+            history.paused = None;
             std::mem::take(&mut history.entries)
         });
         for entry in removed.into_iter().filter(|entry| entry.active) {
@@ -475,7 +544,7 @@ mod tests {
     fn expiration_hides_banner_and_retains_only_nontransient_history() {
         let now = Instant::now();
         let mut history = History {
-            banner: Some((1, now)),
+            banners: vec![(1, now)],
             ..History::default()
         };
         for (id, transient) in [(1, false), (2, true)] {
@@ -499,7 +568,7 @@ mod tests {
         assert!(!history.entries[0].active);
         assert!(history.entries[0].notice.5.is_empty());
         assert_eq!(history.invoke(1, "default"), None);
-        assert!(history.banner.is_none());
+        assert!(history.banners.is_empty());
         assert!(history.next_deadline().is_none());
     }
 
@@ -522,14 +591,38 @@ mod tests {
             transient: false,
             resident: true,
         });
-        history.banner = Some((7, Instant::now() + BANNER_DURATION));
+        history.push_banner(7, Instant::now() + BANNER_DURATION);
         assert_eq!(history.invoke(7, "other"), None);
-        assert!(history.banner.is_some());
+        assert!(!history.banners.is_empty());
         assert_eq!(history.invoke(7, "0"), Some(false));
-        assert!(history.banner.is_none());
+        assert!(history.banners.is_empty());
         history.entries[0].resident = false;
         assert_eq!(history.invoke(7, "default"), Some(true));
         assert_eq!(history.invoke(7, "default"), None);
         assert!(history.entries.is_empty());
+    }
+
+    #[test]
+    fn multi_banner_stack_caps_at_three_and_pauses_on_hover() {
+        let now = Instant::now();
+        let mut history = History::default();
+        for id in 1..=4 {
+            history.push_banner(id, now + Duration::from_secs(2));
+        }
+        assert_eq!(history.banners.len(), MAX_BANNERS);
+        assert_eq!(history.banners[0].0, 4);
+        assert!(history.set_banner_paused(true, now));
+        assert_eq!(
+            history.close(now + Duration::from_secs(10)),
+            (false, vec![])
+        );
+        assert_eq!(history.banners.len(), MAX_BANNERS);
+        assert!(history.set_banner_paused(false, now + Duration::from_secs(10)));
+        assert!(
+            history
+                .banners
+                .iter()
+                .all(|&(_, dl)| dl > now + Duration::from_secs(10))
+        );
     }
 }

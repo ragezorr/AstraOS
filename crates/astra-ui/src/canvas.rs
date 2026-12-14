@@ -1236,6 +1236,81 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Antialiased filled circle in logical float coordinates with alpha compositing.
+    pub fn circle_aa(&mut self, cx: f32, cy: f32, radius: f32, color: Color, alpha: u8) {
+        if radius <= 0.0 || alpha == 0 {
+            return;
+        }
+        let scale = self.scale as f32;
+        let scx = cx * scale;
+        let scy = cy * scale;
+        let sr = radius * scale;
+        let r_ceil = sr.ceil() as i32 + 1;
+        let y0 = ((scy.floor() as i32) - r_ceil).max(self.clip.1);
+        let y1 = ((scy.ceil() as i32) + r_ceil + 1).min(self.clip.1 + self.clip.3);
+        let x0 = ((scx.floor() as i32) - r_ceil).max(self.clip.0);
+        let x1 = ((scx.ceil() as i32) + r_ceil + 1).min(self.clip.0 + self.clip.2);
+        for py in y0..y1 {
+            let dy = py as f32 + 0.5 - scy;
+            for px in x0..x1 {
+                let dx = px as f32 + 0.5 - scx;
+                let cov = (sr + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                let a = (cov * f32::from(alpha)).round() as u8;
+                if a > 0 {
+                    self.alpha_fill_scaled(px, py, 1, 1, color, a);
+                }
+            }
+        }
+    }
+
+    /// Antialiased rounded-cap line segment in logical float coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn capsule_line_aa(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: Color,
+        alpha: u8,
+    ) {
+        if thickness <= 0.0 || alpha == 0 {
+            return;
+        }
+        let scale = self.scale as f32;
+        let ax = x0 * scale;
+        let ay = y0 * scale;
+        let bx = x1 * scale;
+        let by = y1 * scale;
+        let half = thickness * scale * 0.5;
+        let pad = half.ceil() as i32 + 2;
+        let min_x = (ax.min(bx).floor() as i32 - pad).max(self.clip.0);
+        let max_x = (ax.max(bx).ceil() as i32 + pad + 1).min(self.clip.0 + self.clip.2);
+        let min_y = (ay.min(by).floor() as i32 - pad).max(self.clip.1);
+        let max_y = (ay.max(by).ceil() as i32 + pad + 1).min(self.clip.1 + self.clip.3);
+        let abx = bx - ax;
+        let aby = by - ay;
+        let ab_len2 = abx * abx + aby * aby;
+        for py in min_y..max_y {
+            let fy = py as f32 + 0.5 - ay;
+            for px in min_x..max_x {
+                let fx = px as f32 + 0.5 - ax;
+                let t = if ab_len2 > 1e-6 {
+                    ((fx * abx + fy * aby) / ab_len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let dist = (fx - abx * t).hypot(fy - aby * t) - half;
+                let cov = (0.5 - dist).clamp(0.0, 1.0);
+                let a = (cov * f32::from(alpha)).round() as u8;
+                if a > 0 {
+                    self.alpha_fill_scaled(px, py, 1, 1, color, a);
+                }
+            }
+        }
+    }
+
     pub fn shadow(&mut self, rect: Rect, radius: i32, theme: Theme) {
         self.shadow_level_inner(rect, radius, ShadowLevel::Medium, 1.0, theme, false);
     }
@@ -3191,6 +3266,18 @@ impl<'a> Canvas<'a> {
 
     pub fn label(&mut self, rect: Rect, label: &str, size: u16, color: Color) {
         self.label_alpha(rect, label, size, color, 255);
+    }
+
+    /// Semibold-emphasized single-line label for notification headers and widget titles.
+    pub fn label_semibold(&mut self, rect: Rect, label: &str, size: u16, color: Color) {
+        self.label_alpha(rect, label, size, color, 255);
+        self.label_alpha(
+            Rect(rect.0 + 1, rect.1, rect.2.saturating_sub(1), rect.3),
+            label,
+            size,
+            color,
+            115,
+        );
     }
 
     pub fn label_alpha(&mut self, rect: Rect, label: &str, size: u16, color: Color, alpha: u8) {

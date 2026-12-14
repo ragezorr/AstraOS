@@ -1,42 +1,66 @@
-use std::{cell::Cell, path::PathBuf, process::ExitCode};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+    process::ExitCode,
+    sync::Arc,
+};
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, Anchor, App, Appearance, ButtonSpec, ButtonVariant, Canvas, ControlSize,
-    Event, KeyboardInteractivity, Keysym, Layer, LayerOptions, Metrics,
-    NOTIFICATION_ACTION_HEIGHT as ACTION_ROW, NotificationCardSpec, NotificationHeaderSpec,
-    NotificationWidgetsSpec, PANEL_HEIGHT, PANEL_POPOVER_MARGIN, PANEL_POPOVER_TOP, POPOVER_RADIUS,
-    Pointer, Rect, Theme, UiIcon, WidgetId, channel, draw_button, draw_notification_card,
-    draw_notification_header, draw_notification_stack, draw_notification_surface,
-    draw_notification_widgets, notification_action_bounds, notification_clear_bounds,
-    notification_dismiss_bounds, render_offscreen, run_layer,
+    A11yTree, Action, Anchor, App, AppBadgeKind, AppIconImage, Appearance, ButtonSpec,
+    ButtonVariant, Canvas, ControlSize, Event, Face, KeyboardInteractivity, Keysym, Layer,
+    LayerOptions, Metrics, NOTIFICATION_ACTION_HEIGHT as ACTION_ROW, NOTIFICATION_CARD_RADIUS,
+    NOTIFICATION_WIDGET_RADIUS, NotificationCardSpec, NotificationHeaderSpec,
+    NotificationWidgetsSpec, PANEL_HEIGHT, PANEL_POPOVER_MARGIN, PANEL_POPOVER_TOP, Pointer, Rect,
+    SpringValue, Theme, UiIcon, WidgetId, channel, draw_button, draw_notification_card,
+    draw_notification_group_header, draw_notification_header, draw_notification_stack_depth,
+    draw_notification_surface_glass, draw_notification_widgets, notification_action_bounds,
+    notification_clear_bounds, notification_dismiss_bounds, notification_widget_rects,
+    render_offscreen, run_layer,
 };
 use zbus::blocking::Proxy;
 
 use crate::{
     centers::{Controls, OverlayGlass, overlay_input_region, overlay_options},
     notifications::{Notice, Snapshot, now_seconds, proxy},
-    sys::probe_local_clock,
+    sys::{LocalCalendar, load_app_icon_by_id, probe_local_calendar},
 };
 
 const CENTER: &str = "astra-notification-center";
 const BANNER: &str = "astra-notification-banner";
 const STACK_WIDTH: i32 = 356;
-const CARD_HEIGHT: i32 = 88;
+const CARD_HEIGHT: i32 = 76;
 const CARD_GAP: i32 = 10;
-const HEADER_HEIGHT: i32 = 32;
-const WIDGET_HEIGHT: i32 = 92;
-const STACK_EDGE: i32 = 8;
+const HEADER_HEIGHT: i32 = 28;
+const GROUP_HEADER_HEIGHT: i32 = 28;
+const WIDGET_HEIGHT: i32 = 168;
+const STACK_EDGE_SINGLE: i32 = 7;
+const STACK_EDGE_DOUBLE: i32 = 13;
 const RECENT_SECONDS: u64 = 60;
-const BANNER_SIZE: (i32, i32) = (STACK_WIDTH + 36, CARD_HEIGHT + ACTION_ROW + 36);
+const BANNER_PAD_LEFT: i32 = 16;
+const BANNER_PAD_TOP: i32 = 12;
+const BANNER_PAD_RIGHT: i32 = 12;
+const BANNER_SIZE: (i32, i32) = (
+    STACK_WIDTH + BANNER_PAD_LEFT + BANNER_PAD_RIGHT,
+    (CARD_HEIGHT + CARD_GAP) * 3 + ACTION_ROW + BANNER_PAD_TOP + 16,
+);
 
 fn has_actions(notice: &Notice) -> bool {
     notice.5.iter().any(|(key, _)| key != "default")
 }
 
+fn stack_extra_height(group: Option<(usize, bool)>) -> i32 {
+    match group {
+        Some((count, false)) if count >= 3 => STACK_EDGE_DOUBLE,
+        Some((count, false)) if count >= 2 => STACK_EDGE_SINGLE,
+        _ => 0,
+    }
+}
+
 enum Update {
     Notices(Option<Snapshot>),
-    Clock((String, String)),
+    Calendar(LocalCalendar),
 }
 
 struct HistoryRow<'a> {
@@ -84,9 +108,8 @@ fn history_rows<'a>(
 enum Button {
     OpenCenter,
     Clear,
-    Prev,
-    Next,
     Dismiss(u32),
+    DismissGroup(u32),
     ToggleGroup(u32),
     Invoke(u32, usize),
 }
@@ -96,9 +119,8 @@ impl Button {
         WidgetId(match self {
             Self::OpenCenter => 1,
             Self::Clear => 2,
-            Self::Prev => 3,
-            Self::Next => 4,
             Self::Dismiss(id) => u64::from(id) + 10,
+            Self::DismissGroup(id) => (1 << 38) | u64::from(id),
             Self::ToggleGroup(id) => (1 << 39) | u64::from(id),
             Self::Invoke(id, index) => (1 << 40) | (u64::from(id) << 8) | index as u64,
         })
@@ -115,70 +137,94 @@ fn notification_age(messages: &Messages, seconds: u64) -> String {
     messages.get_with_args(key, &[("count", &value.to_string())])
 }
 
-fn app_icon_for_name(app: &str) -> UiIcon {
+fn builtin_icon_for_name(app: &str) -> Option<UiIcon> {
     let lower = app.to_lowercase();
     if lower.contains("file") || lower.contains("файл") {
-        UiIcon::Folder
-    } else if lower == "wi-fi" {
-        UiIcon::Wifi
+        Some(UiIcon::Folder)
+    } else if lower == "wi-fi" || lower.contains("network") || lower.contains("сеть") {
+        Some(UiIcon::Wifi)
     } else if matches!(lower.as_str(), "battery" | "аккумулятор" | "акумулятор")
     {
-        UiIcon::Battery(15, false)
+        Some(UiIcon::Battery(15, false))
     } else if lower.contains("term") || lower.contains("терм") {
-        UiIcon::Terminal
+        Some(UiIcon::Terminal)
     } else if lower.contains("setting") || lower.contains("настр") || lower.contains("налашт")
     {
-        UiIcon::Settings
+        Some(UiIcon::Settings)
     } else {
-        UiIcon::Info
+        None
     }
 }
 
 struct NotificationCenter {
     size: (i32, i32),
     appearance: Appearance,
+    locale: String,
     messages: Messages,
     proxy: Option<Proxy<'static>>,
     state: Option<Snapshot>,
-    offset: usize,
-    page_size: Cell<usize>,
+    scroll_y: Cell<i32>,
+    max_scroll: Cell<i32>,
     bounds: Cell<Rect>,
+    input_bounds: Cell<Rect>,
     controls: Controls<Button>,
     glass: OverlayGlass,
     supports_blur: bool,
     expanded: Cell<Option<u32>>,
     opened_group: Option<String>,
     recent_since: u64,
-    clock: (String, String),
+    calendar: LocalCalendar,
+    app_icons: RefCell<HashMap<String, Option<Arc<AppIconImage>>>>,
+    banner_slide: SpringValue,
+    banner_paused: bool,
+    live: bool,
     banner: bool,
 }
 
 impl NotificationCenter {
     fn new(appearance: Appearance, locale: &str, banner: bool, snapshot: bool) -> Self {
-        let glass = OverlayGlass::new(if banner { BANNER } else { CENTER }, !snapshot);
+        let live = !snapshot;
+        let glass = OverlayGlass::new(if banner { BANNER } else { CENTER }, live);
         let supports_blur = glass.supports_blur();
+        let mut banner_slide =
+            SpringValue::snappy(if banner && live && !appearance.reduced_motion {
+                1.0
+            } else {
+                0.0
+            });
+        banner_slide.set_target(0.0, !live || appearance.reduced_motion);
         Self {
             size: if banner { BANNER_SIZE } else { (1280, 800) },
             appearance,
+            locale: locale.to_owned(),
             messages: Messages::new(locale),
             proxy: None,
             state: snapshot.then_some((false, vec![], vec![])),
-            offset: 0,
-            page_size: Cell::new(1),
+            scroll_y: Cell::new(0),
+            max_scroll: Cell::new(0),
             bounds: Cell::default(),
+            input_bounds: Cell::default(),
             controls: Controls::default(),
             glass,
             supports_blur,
             expanded: Cell::new(None),
             opened_group: None,
             recent_since: now_seconds().saturating_sub(RECENT_SECONDS),
-            clock: ("--:--".to_owned(), String::new()),
+            calendar: LocalCalendar::default(),
+            app_icons: RefCell::new(HashMap::new()),
+            banner_slide,
+            banner_paused: false,
+            live,
             banner,
         }
     }
 
     fn entries(&self) -> &[Notice] {
         self.state.as_ref().map_or(&[], |snapshot| &snapshot.1)
+    }
+
+    fn banners(&self) -> &[Notice] {
+        self.state.as_ref().map_or(&[], |snapshot| &snapshot.2)
     }
 
     fn rows(&self) -> Vec<HistoryRow<'_>> {
@@ -189,8 +235,39 @@ impl NotificationCenter {
         )
     }
 
-    fn last_page(&self) -> usize {
-        self.rows().len().saturating_sub(self.page_size.get())
+    fn resolve_icon(
+        &self,
+        app_name: &str,
+    ) -> (
+        Option<UiIcon>,
+        Option<AppBadgeKind>,
+        Option<Arc<AppIconImage>>,
+    ) {
+        if let Some(icon) = builtin_icon_for_name(app_name) {
+            return (Some(icon), None, None);
+        }
+        let img = self
+            .app_icons
+            .borrow_mut()
+            .entry(app_name.to_owned())
+            .or_insert_with(|| load_app_icon_by_id(app_name))
+            .clone();
+        if img.is_some() {
+            (None, None, img)
+        } else {
+            let badge = AppBadgeKind::from_desktop(app_name, app_name, "", app_name);
+            (Some(UiIcon::Info), Some(badge), None)
+        }
+    }
+
+    fn set_banner_paused(&mut self, paused: bool) {
+        if !self.banner || self.banner_paused == paused {
+            return;
+        }
+        self.banner_paused = paused;
+        if let Some(proxy) = &self.proxy {
+            let _ = proxy.call::<_, _, ()>("SetBannerPaused", &(paused,));
+        }
     }
 
     fn activate(&mut self, button: Button) -> Action {
@@ -199,10 +276,6 @@ impl NotificationCenter {
                 if crate::sys::send_ctl("notification-center") {
                     return Action::Close;
                 }
-            }
-            Button::Prev => self.offset = self.offset.saturating_sub(self.page_size.get()),
-            Button::Next => {
-                self.offset = (self.offset + self.page_size.get()).min(self.last_page())
             }
             Button::ToggleGroup(id) => {
                 if let Some(app) = self
@@ -213,7 +286,24 @@ impl NotificationCenter {
                 {
                     self.opened_group =
                         (self.opened_group.as_deref() != Some(app.as_str())).then_some(app);
-                    self.offset = self.offset.min(self.last_page());
+                    self.scroll_y.set(0);
+                }
+            }
+            Button::DismissGroup(id) => {
+                if let Some(app) = self
+                    .entries()
+                    .iter()
+                    .find(|notice| notice.0 == id)
+                    .map(|n| n.1.clone())
+                    && let Some(proxy) = &self.proxy
+                {
+                    let result: zbus::Result<()> = proxy.call("DismissGroup", &(app.as_str(),));
+                    if let Err(err) = result {
+                        eprintln!("astra-shell notification group dismiss: {err}");
+                        self.state = None;
+                    } else if self.opened_group.as_deref() == Some(app.as_str()) {
+                        self.opened_group = None;
+                    }
                 }
             }
             Button::Invoke(id, index) => {
@@ -247,14 +337,19 @@ impl NotificationCenter {
 
     fn material(&self) -> Appearance {
         Appearance {
-            reduced_transparency: self.appearance.reduced_transparency || !self.supports_blur,
+            reduced_transparency: self.appearance.reduced_transparency
+                || (self.live && !self.supports_blur),
             ..self.appearance
         }
     }
 
+    fn compositor_glass(&self) -> bool {
+        self.supports_blur && !self.appearance.reduced_transparency
+    }
+
     fn card_rect(&self, notice: &Notice, mut rect: Rect, focused: Option<Button>) -> Rect {
         if has_actions(notice) {
-            let mut hit = rect;
+            let mut hit = Rect(rect.0 - 8, rect.1 - 8, rect.2 + 8, rect.3 + 8);
             if self.expanded.get() == Some(notice.0) {
                 hit.3 += ACTION_ROW;
             }
@@ -282,9 +377,8 @@ impl NotificationCenter {
     ) {
         let theme = Theme::for_mode(self.appearance.mode);
         let action = Button::Dismiss(*id);
-        let state =
-            self.controls
-                .state(action, action.id(), notification_dismiss_bounds(rect), true);
+        let dismiss_rect = notification_dismiss_bounds(rect);
+        let state = self.controls.state(action, action.id(), dismiss_rect, true);
         let fallback = self.messages.get("shell-notification-unknown-app");
         let app_name = if app.is_empty() {
             fallback.as_str()
@@ -299,12 +393,13 @@ impl NotificationCenter {
         } else {
             notification_age(&self.messages, now_seconds().saturating_sub(*received))
         };
+        let hover_zone = Rect(rect.0 - 8, rect.1 - 8, rect.2 + 8, rect.3 + 8);
         let hover = self
             .controls
             .pointer
-            .is_some_and(|(x, y)| rect.contains(x, y));
-        if matches!(group, Some((_, false))) {
-            draw_notification_stack(canvas, rect, theme);
+            .is_some_and(|(x, y)| hover_zone.contains(x, y));
+        if let Some((count, false)) = group {
+            draw_notification_stack_depth(canvas, rect, count, theme, self.material());
         }
         // Browsers separate the site and message with a blank line. Both need
         // to fit in the two-line preview, without changing the stored text.
@@ -313,6 +408,7 @@ impl NotificationCenter {
             .filter(|s| !s.trim().is_empty())
             .collect::<Vec<_>>()
             .join("\n");
+        let (icon, badge, icon_img) = self.resolve_icon(app_name);
         draw_notification_card(
             canvas,
             a11y,
@@ -322,18 +418,17 @@ impl NotificationCenter {
                 app: app_name,
                 summary,
                 body: &preview,
-                timestamp: (!matches!(group, Some((_, true)))).then_some(timestamp.as_str()),
-                icon: Some(app_icon_for_name(app_name)),
+                timestamp: Some(timestamp.as_str()),
+                icon,
+                badge,
+                icon_image: icon_img.as_deref(),
                 floating: true,
                 expanded: rect.3 > CARD_HEIGHT,
+                compositor_glass: self.compositor_glass(),
                 dismiss_label: &self.messages.get("shell-notification-dismiss"),
-                dismiss_visible: self.banner || hover,
-                colorful_icon: !self.banner,
-                trailing_width: if matches!(group, Some((_, true))) {
-                    116
-                } else {
-                    0
-                },
+                dismiss_visible: hover || state.focused,
+                colorful_icon: true,
+                trailing_width: 0,
                 dismiss_state: state,
             },
             theme,
@@ -341,29 +436,18 @@ impl NotificationCenter {
         );
         // Register after × so dismiss wins hit testing even for clickable cards.
         let default = actions.iter().position(|(key, _)| key == "default");
-        let group_button = Button::ToggleGroup(*id);
-        if matches!(group, Some((_, true))) {
-            self.draw_action(
-                canvas,
-                a11y,
-                group_button,
-                Rect(rect.0 + rect.2 - 144, rect.1 + 5, 106, 28),
-                &self.messages.get("shell-notification-collapse"),
-                true,
-            );
-        }
-        let body = if matches!(group, Some((_, false))) {
-            Some(group_button)
+        let body_btn = if matches!(group, Some((_, false))) {
+            Some(Button::ToggleGroup(*id))
         } else {
             default
                 .map(|index| Button::Invoke(*id, index))
                 .or_else(|| self.banner.then_some(Button::OpenCenter))
         };
-        if let Some(button) = body {
+        if let Some(button) = body_btn {
             let target = Rect(rect.0, rect.1, rect.2, CARD_HEIGHT);
-            let state = self.controls.state(button, button.id(), target, true);
-            if state.focused {
-                canvas.stroke_rounded(rect, POPOVER_RADIUS, 2, theme.accent);
+            let b_state = self.controls.state(button, button.id(), target, true);
+            if b_state.focused {
+                canvas.stroke_rounded(rect, NOTIFICATION_CARD_RADIUS, 2, theme.accent);
             }
         }
         let count = (actions.len() - usize::from(default.is_some())) as i32;
@@ -421,169 +505,293 @@ impl NotificationCenter {
         let theme = Theme::for_mode(self.appearance.mode);
         let material = self.material();
         let mut a11y = A11yTree::default();
+
         if self.banner {
-            if let Some(notice) = self.state.as_ref().and_then(|state| state.2.first()) {
-                let base = Rect(24, 12, self.size.0 - 36, CARD_HEIGHT);
-                let rect = self.card_rect(notice, base, focused);
-                self.expanded
-                    .set((rect.3 > CARD_HEIGHT).then_some(notice.0));
-                self.bounds.set(rect);
-                self.draw_card(canvas, &mut a11y, rect, notice, None);
-                return vec![(rect, POPOVER_RADIUS)];
+            let banners = self.banners();
+            if banners.is_empty() {
+                self.bounds.set(Rect::default());
+                self.input_bounds.set(Rect::default());
+                return Vec::new();
             }
-            return Vec::new();
+            let slide_x = (self.banner_slide.value().clamp(0.0, 1.0) * (STACK_WIDTH + 32) as f32)
+                .round() as i32;
+            let card_x = BANNER_PAD_LEFT + slide_x;
+            let card_w = (self.size.0 - BANNER_PAD_LEFT - BANNER_PAD_RIGHT).max(160);
+            let mut y = BANNER_PAD_TOP;
+            let mut masks = Vec::with_capacity(banners.len());
+            let mut expanded = None;
+            let mut first_bounds: Option<Rect> = None;
+            let mut union_input: Option<Rect> = None;
+
+            for notice in banners.iter().take(3) {
+                let base = Rect(card_x, y, card_w, CARD_HEIGHT);
+                let rect = self.card_rect(notice, base, focused);
+                if rect.3 > CARD_HEIGHT {
+                    expanded = Some(notice.0);
+                }
+                if rect.0 >= 0 && rect.0 + rect.2 <= self.size.0 && rect.1 + rect.3 <= self.size.1 {
+                    masks.push((rect, NOTIFICATION_CARD_RADIUS));
+                }
+                self.draw_card(canvas, &mut a11y, rect, notice, None);
+                if first_bounds.is_none() {
+                    first_bounds = Some(rect);
+                }
+                let hit = Rect(
+                    (rect.0 - 8).max(0),
+                    (rect.1 - 8).max(0),
+                    (rect.2 + 8).min(self.size.0),
+                    (rect.3 + 8).min(self.size.1),
+                );
+                union_input = Some(match union_input {
+                    Some(prev) => {
+                        let x0 = prev.0.min(hit.0);
+                        let y0 = prev.1.min(hit.1);
+                        let x1 = (prev.0 + prev.2).max(hit.0 + hit.2);
+                        let y1 = (prev.1 + prev.3).max(hit.1 + hit.3);
+                        Rect(x0, y0, x1 - x0, y1 - y0)
+                    }
+                    None => hit,
+                });
+                y += rect.3 + CARD_GAP;
+            }
+            self.expanded.set(expanded);
+            self.bounds.set(first_bounds.unwrap_or_default());
+            self.input_bounds.set(union_input.unwrap_or_default());
+            return masks;
         }
 
         let (w, h) = self.size;
         let width = STACK_WIDTH.min((w - 2 * PANEL_POPOVER_MARGIN).max(0));
         let x = w - width - PANEL_POPOVER_MARGIN;
         let top = PANEL_POPOVER_TOP;
-        let mut y = top;
+        let viewport = Rect(0, PANEL_HEIGHT, w, (h - PANEL_HEIGHT).max(0));
         let rows = self.rows();
-        let reserve = if rows.iter().any(|r| has_actions(r.notice)) {
-            ACTION_ROW
-        } else {
-            0
-        };
-        let capacity =
-            |room: i32| ((room + CARD_GAP) / (CARD_HEIGHT + STACK_EDGE + CARD_GAP)).max(1) as usize;
-        let available = h - top - reserve - HEADER_HEIGHT - WIDGET_HEIGHT - 36;
-        let paging = rows.len() > capacity(available);
-        let count = capacity(available - if paging { 44 } else { 0 });
-        self.page_size.set(count);
-        let offset = self.offset.min(rows.len().saturating_sub(count));
-        let visible = &rows[offset..(offset + count).min(rows.len())];
-        let recent = visible.iter().take_while(|row| row.recent).count();
+        let recent = rows.iter().take_while(|row| row.recent).count();
 
-        let mut masks = Vec::with_capacity(visible.len() + 2);
+        // Pre-compute total content height so smooth scroll clamps cleanly.
+        let mut total_h = 0i32;
+        let measure_group = |slice: &[HistoryRow<'_>], total: &mut i32| {
+            for row in slice {
+                if matches!(row.group, Some((_, true))) {
+                    *total += GROUP_HEADER_HEIGHT + 4;
+                }
+                let expanded_h = if has_actions(row.notice)
+                    && (self.expanded.get() == Some(row.notice.0)
+                        || matches!(focused, Some(Button::Dismiss(id) | Button::Invoke(id, _)) if id == row.notice.0))
+                {
+                    ACTION_ROW
+                } else {
+                    0
+                };
+                *total += CARD_HEIGHT + expanded_h + CARD_GAP + stack_extra_height(row.group);
+            }
+        };
+        measure_group(&rows[..recent], &mut total_h);
+        let show_header =
+            !rows.is_empty() || self.state.as_ref().is_some_and(|s| s.0) || self.state.is_none();
+        if show_header {
+            total_h += HEADER_HEIGHT + 6;
+        }
+        if rows.is_empty() && self.state.is_none() {
+            total_h += 56 + CARD_GAP;
+        } else {
+            measure_group(&rows[recent..], &mut total_h);
+        }
+        total_h += 6 + WIDGET_HEIGHT + 12;
+
+        let visible_h = (h - top - 8).max(1);
+        let max_scroll = (total_h - visible_h).max(0);
+        self.max_scroll.set(max_scroll);
+        let scroll = self.scroll_y.get().clamp(0, max_scroll);
+        self.scroll_y.set(scroll);
+
+        let mut y = top - scroll;
+        let mut masks = Vec::with_capacity(rows.len() + 4);
         let mut expanded = None;
-        let draw_rows = |rows: &[HistoryRow<'_>],
+        let surface_rect = Rect(0, 0, w, h);
+
+        let draw_rows = |slice: &[HistoryRow<'_>],
                          canvas: &mut Canvas<'_>,
                          a11y: &mut A11yTree,
                          masks: &mut Vec<(Rect, i32)>,
                          expanded: &mut Option<u32>,
                          y: &mut i32| {
-            for row in rows {
+            for row in slice {
+                if matches!(row.group, Some((_, true))) {
+                    let hdr = Rect(x, *y, width, GROUP_HEADER_HEIGHT);
+                    if hdr.1 + hdr.3 > PANEL_HEIGHT && hdr.1 < h {
+                        let collapse_lbl = self.messages.get("shell-notification-collapse");
+                        let dismiss_lbl = self.messages.get("shell-notification-dismiss");
+                        let pill_w = (canvas.measure_text(
+                            &collapse_lbl,
+                            Face::Interface,
+                            Metrics::FONT_CAPTION,
+                        ) + 22)
+                            .clamp(78, 126);
+                        let dismiss_btn = Button::DismissGroup(row.notice.0);
+                        let collapse_btn = Button::ToggleGroup(row.notice.0);
+                        let collapse_r = Rect(
+                            hdr.0 + hdr.2 - 30 - pill_w,
+                            hdr.1 + (hdr.3 - 24) / 2,
+                            pill_w,
+                            24,
+                        );
+                        let close_r = Rect(hdr.0 + hdr.2 - 24, hdr.1 + (hdr.3 - 24) / 2, 24, 24);
+                        let c_state =
+                            self.controls
+                                .state(collapse_btn, collapse_btn.id(), collapse_r, true);
+                        let d_state =
+                            self.controls
+                                .state(dismiss_btn, dismiss_btn.id(), close_r, true);
+                        draw_notification_group_header(
+                            canvas,
+                            a11y,
+                            hdr,
+                            &row.notice.1,
+                            (collapse_btn.id(), collapse_lbl.as_str(), c_state),
+                            Some((dismiss_btn.id(), dismiss_lbl.as_str(), d_state)),
+                            theme,
+                            material,
+                        );
+                    }
+                    *y += GROUP_HEADER_HEIGHT + 4;
+                }
                 let rect = self.card_rect(row.notice, Rect(x, *y, width, CARD_HEIGHT), focused);
                 if rect.3 > CARD_HEIGHT {
                     *expanded = Some(row.notice.0);
                 }
-                masks.push((rect, POPOVER_RADIUS));
-                self.draw_card(canvas, a11y, rect, row.notice, row.group);
-                *y += rect.3 + CARD_GAP;
-                if matches!(row.group, Some((_, false))) {
-                    *y += STACK_EDGE;
+                if rect.1 >= PANEL_HEIGHT
+                    && rect.1 + rect.3 <= h
+                    && surface_rect.intersection(rect) == rect
+                {
+                    masks.push((rect, NOTIFICATION_CARD_RADIUS));
                 }
+                if rect.1 + rect.3 + STACK_EDGE_DOUBLE > PANEL_HEIGHT && rect.1 - 8 < h {
+                    self.draw_card(canvas, a11y, rect, row.notice, row.group);
+                }
+                *y += rect.3 + CARD_GAP + stack_extra_height(row.group);
             }
         };
-        draw_rows(
-            &visible[..recent],
-            canvas,
-            &mut a11y,
-            &mut masks,
-            &mut expanded,
-            &mut y,
-        );
 
-        let title = if self.state.as_ref().is_some_and(|s| s.0) {
-            self.messages.get("shell-do-not-disturb")
-        } else if visible[recent..].is_empty() && !visible.is_empty() {
-            String::new()
-        } else {
-            self.messages.get("shell-notification-history")
-        };
-        let header = Rect(x, y, width, HEADER_HEIGHT);
-        let clear_label = self.messages.get("shell-notification-clear");
-        let clear = (!rows.is_empty()).then(|| {
-            let id = Button::Clear.id();
-            let state =
-                self.controls
-                    .state(Button::Clear, id, notification_clear_bounds(header), true);
-            (id, clear_label.as_str(), state)
-        });
-        if let Some(label) = draw_notification_header(
-            canvas,
-            &mut a11y,
-            header,
-            &NotificationHeaderSpec {
-                title: &title,
-                clear,
-            },
-            theme,
-            material,
-        ) {
-            masks.push(label);
-        }
-        y += HEADER_HEIGHT + 4;
-        if rows.is_empty() {
-            let empty = Rect(x, y, width, 56);
-            masks.push((empty, POPOVER_RADIUS));
-            draw_notification_surface(canvas, empty, theme, material);
-            let text = self.messages.get(if self.state.is_some() {
-                "shell-notification-empty"
-            } else {
-                "shell-notification-unavailable"
-            });
-            canvas.text_centered(
-                empty.inset(12, 0),
-                &text,
-                astra_ui::Face::Interface,
-                Metrics::FONT_SECONDARY,
-                theme.text,
-            );
-            y += empty.3 + CARD_GAP;
-        } else {
+        canvas.with_clip(viewport, |canvas| {
             draw_rows(
-                &visible[recent..],
+                &rows[..recent],
                 canvas,
                 &mut a11y,
                 &mut masks,
                 &mut expanded,
                 &mut y,
             );
-        }
-        if paging {
-            let pager = Rect(x, y, width, 36);
-            masks.push((pager, POPOVER_RADIUS));
-            draw_notification_surface(canvas, pager, theme, material);
-            let col = (width - 20) / 2;
-            for (button, left, key, enabled) in [
-                (Button::Prev, x + 6, "shell-notification-newer", offset > 0),
-                (
-                    Button::Next,
-                    x + width - col - 6,
-                    "shell-notification-older",
-                    offset < self.last_page(),
-                ),
-            ] {
-                self.draw_action(
+
+            if show_header {
+                let title = if self.state.as_ref().is_some_and(|s| s.0) {
+                    self.messages.get("shell-do-not-disturb")
+                } else if !rows[recent..].is_empty() {
+                    self.messages.get("shell-notification-history")
+                } else {
+                    String::new()
+                };
+                let header = Rect(x, y, width, HEADER_HEIGHT);
+                if header.1 + header.3 > PANEL_HEIGHT && header.1 < h {
+                    let clear_label = self.messages.get("shell-notification-clear");
+                    let clear = (!rows.is_empty()).then(|| {
+                        let id = Button::Clear.id();
+                        let state = self.controls.state(
+                            Button::Clear,
+                            id,
+                            notification_clear_bounds(header),
+                            true,
+                        );
+                        (id, clear_label.as_str(), state)
+                    });
+                    let _ = draw_notification_header(
+                        canvas,
+                        &mut a11y,
+                        header,
+                        &NotificationHeaderSpec {
+                            title: &title,
+                            clear,
+                        },
+                        theme,
+                        material,
+                    );
+                }
+                y += HEADER_HEIGHT + 6;
+            }
+
+            if rows.is_empty() && self.state.is_none() {
+                let empty = Rect(x, y, width, 56);
+                if empty.1 >= PANEL_HEIGHT && empty.1 + empty.3 <= h {
+                    masks.push((empty, NOTIFICATION_CARD_RADIUS));
+                }
+                draw_notification_surface_glass(
+                    canvas,
+                    empty,
+                    NOTIFICATION_CARD_RADIUS,
+                    theme,
+                    material,
+                    self.compositor_glass(),
+                );
+                let text = self.messages.get("shell-notification-unavailable");
+                canvas.text_centered(
+                    empty.inset(12, 0),
+                    &text,
+                    Face::Interface,
+                    Metrics::FONT_SECONDARY,
+                    theme.text,
+                );
+                y += empty.3 + CARD_GAP;
+            } else {
+                draw_rows(
+                    &rows[recent..],
                     canvas,
                     &mut a11y,
-                    button,
-                    Rect(left, pager.1 + 4, col, 28),
-                    &self.messages.get(key),
-                    enabled,
+                    &mut masks,
+                    &mut expanded,
+                    &mut y,
                 );
             }
-            y += 44;
-        }
-        if y + WIDGET_HEIGHT + 12 <= h {
-            draw_notification_widgets(
-                canvas,
-                Rect(x, y + 4, width, WIDGET_HEIGHT),
-                &NotificationWidgetsSpec {
-                    time: &self.clock.0,
-                    date: &self.clock.1,
-                    time_label: &self.messages.get("shell-notification-local-time"),
-                    date_label: &self.messages.get("shell-notification-today"),
-                },
-                theme,
-                material,
-            );
+
+            let widget_area = Rect(x, y + 4, width, WIDGET_HEIGHT);
+            if widget_area.1 + widget_area.3 > PANEL_HEIGHT && widget_area.1 < h {
+                for wr in notification_widget_rects(widget_area) {
+                    if wr.1 >= PANEL_HEIGHT
+                        && wr.1 + wr.3 <= h
+                        && surface_rect.intersection(wr) == wr
+                    {
+                        masks.push((wr, NOTIFICATION_WIDGET_RADIUS));
+                    }
+                }
+                draw_notification_widgets(
+                    canvas,
+                    widget_area,
+                    &NotificationWidgetsSpec {
+                        time: &self.calendar.time,
+                        date: &self.calendar.date,
+                        time_label: &self.messages.get("shell-notification-local-time"),
+                        date_label: &self.messages.get("shell-notification-today"),
+                        year: self.calendar.year,
+                        month: self.calendar.month,
+                        day: self.calendar.day,
+                        hour: self.calendar.hour,
+                        minute: self.calendar.minute,
+                        locale: &self.locale,
+                        compositor_glass: self.compositor_glass(),
+                    },
+                    theme,
+                    material,
+                );
+            }
             y += 4 + WIDGET_HEIGHT;
-        }
+        });
+
         self.expanded.set(expanded);
-        self.bounds.set(Rect(x, top, width, y - top));
+        self.bounds.set(Rect(
+            (x - 10).max(0),
+            top,
+            (width + 10).min(w),
+            (y - top).clamp(0, h - top),
+        ));
         masks
     }
 }
@@ -593,7 +801,7 @@ impl App for NotificationCenter {
 
     fn input_region(&self) -> Option<Rect> {
         if self.banner {
-            Some(self.bounds.get())
+            Some(self.input_bounds.get())
         } else {
             overlay_input_region(self.size)
         }
@@ -603,19 +811,50 @@ impl App for NotificationCenter {
         match event {
             Event::Resize(width, height) => self.size = (width, height),
             Event::AppearanceChanged(appearance) => self.appearance = appearance,
+            Event::Tick(dt) => {
+                if self.banner && self.banner_slide.is_active() {
+                    if self.appearance.reduced_motion {
+                        self.banner_slide.snap(0.0);
+                        return Action::Redraw;
+                    }
+                    if self.banner_slide.advance(dt) {
+                        return Action::Animate;
+                    }
+                    return Action::Redraw;
+                }
+                return Action::Ignore;
+            }
             Event::Message(Update::Notices(state)) => {
                 if self.banner && state.as_ref().is_none_or(|snapshot| snapshot.2.is_empty()) {
+                    self.set_banner_paused(false);
                     return Action::Close;
                 }
+                let new_top = self.banner
+                    && self.live
+                    && state.as_ref().and_then(|s| s.2.first().map(|n| n.0))
+                        != self.banners().first().map(|n| n.0);
                 self.state = state;
-                self.offset = self.offset.min(self.last_page());
+                if new_top && !self.appearance.reduced_motion {
+                    self.banner_slide.snap(0.85);
+                    self.banner_slide.set_target(0.0, false);
+                    return Action::Animate;
+                }
             }
-            Event::Message(Update::Clock(clock)) => self.clock = clock,
+            Event::Message(Update::Calendar(calendar)) => self.calendar = calendar,
             Event::Pointer(Pointer::Move, x, y) => {
                 self.controls.keyboard = false;
                 self.controls.pointer = Some((x, y));
+                if self.banner {
+                    let over = self.input_bounds.get().contains(x, y);
+                    self.set_banner_paused(over);
+                }
             }
-            Event::Pointer(Pointer::Leave, _, _) => self.controls.pointer = None,
+            Event::Pointer(Pointer::Leave, _, _) => {
+                self.controls.pointer = None;
+                if self.banner {
+                    self.set_banner_paused(false);
+                }
+            }
             Event::Pointer(Pointer::Press | Pointer::SecondaryPress, x, y) => {
                 if !self.banner && !self.bounds.get().contains(x, y) {
                     return Action::Close;
@@ -630,11 +869,12 @@ impl App for NotificationCenter {
             Event::Pointer(Pointer::Scroll(amount), x, y)
                 if !self.banner && self.bounds.get().contains(x, y) =>
             {
-                if amount > 0.0 {
-                    self.offset = (self.offset + 1).min(self.last_page());
-                } else if amount < 0.0 {
-                    self.offset = self.offset.saturating_sub(1);
+                let step = (amount * 28.0).round() as i32;
+                let next = (self.scroll_y.get() + step).clamp(0, self.max_scroll.get());
+                if next == self.scroll_y.get() {
+                    return Action::Ignore;
                 }
+                self.scroll_y.set(next);
             }
             Event::Key(key, modifiers) => {
                 if key.keysym == Keysym::Down {
@@ -652,8 +892,14 @@ impl App for NotificationCenter {
                 }
                 match key.keysym {
                     Keysym::Escape => return Action::Close,
-                    Keysym::Page_Up => return self.activate(Button::Prev),
-                    Keysym::Page_Down => return self.activate(Button::Next),
+                    Keysym::Page_Up => {
+                        let next = (self.scroll_y.get() - 180).max(0);
+                        self.scroll_y.set(next);
+                    }
+                    Keysym::Page_Down => {
+                        let next = (self.scroll_y.get() + 180).min(self.max_scroll.get());
+                        self.scroll_y.set(next);
+                    }
                     Keysym::Return | Keysym::KP_Enter | Keysym::space => {
                         if let Some(button) = self.controls.focused() {
                             return self.activate(button);
@@ -664,12 +910,16 @@ impl App for NotificationCenter {
             }
             _ => return Action::Ignore,
         }
-        Action::Redraw
+        if self.banner && self.banner_slide.is_active() {
+            Action::Animate
+        } else {
+            Action::Redraw
+        }
     }
 
     fn draw(&self, canvas: &mut Canvas<'_>) {
         let masks = self.draw_content(canvas);
-        self.glass.sync_group(&masks, self.material());
+        self.glass.sync_glass_cards(&masks, self.material());
     }
 }
 
@@ -681,31 +931,59 @@ pub fn run_notifications(
 ) -> ExitCode {
     let mut app = NotificationCenter::new(appearance, locale, banner, snapshot.is_some());
     if !banner {
-        app.clock = probe_local_clock(locale, false);
+        app.calendar = probe_local_calendar(locale);
     }
     if snapshot.is_some() {
+        let sample_recent = (
+            1,
+            "Astra Files".into(),
+            "Files synced".into(),
+            "Documents folder is up to date.".into(),
+            now_seconds(),
+            vec![
+                ("open".into(), "Open".into()),
+                ("later".into(), "Dismiss".into()),
+            ],
+        );
+        let sample_term_1 = (
+            2,
+            "Astra Terminal".into(),
+            "Build completed".into(),
+            "astra-shell compiled cleanly in 4.2s.".into(),
+            now_seconds().saturating_sub(300),
+            vec![],
+        );
+        let sample_term_2 = (
+            3,
+            "Astra Terminal".into(),
+            "Tests passed".into(),
+            "101 tests passed across workspace.".into(),
+            now_seconds().saturating_sub(480),
+            vec![],
+        );
+        let sample_term_3 = (
+            4,
+            "Astra Terminal".into(),
+            "Clippy clean".into(),
+            "Zero warnings in modified crates.".into(),
+            now_seconds().saturating_sub(720),
+            vec![],
+        );
+        let banners = if banner {
+            vec![sample_recent.clone(), sample_term_1.clone()]
+        } else {
+            vec![]
+        };
         app.state = Some((
             false,
-            vec![
-                (
-                    1,
-                    "Astra Files".into(),
-                    "Files synced".into(),
-                    "Documents folder is up to date.".into(),
-                    now_seconds(),
-                    vec![],
-                ),
-                (
-                    2,
-                    "Astra Terminal".into(),
-                    "Build completed".into(),
-                    "astra-shell compiled cleanly in 6.2s.".into(),
-                    now_seconds().saturating_sub(300),
-                    vec![],
-                ),
-            ],
-            vec![],
+            vec![sample_recent, sample_term_1, sample_term_2, sample_term_3],
+            banners,
         ));
+        if banner {
+            // Simulate hover on the top banner so snapshots show the macOS floating ×
+            // button and expanded action row cleanly.
+            app.controls.pointer = Some((BANNER_PAD_LEFT + 80, BANNER_PAD_TOP + 30));
+        }
     }
     let result = if let Some(path) = snapshot {
         render_offscreen(app.size.0, app.size.1, 1, |c| {
@@ -725,7 +1003,7 @@ pub fn run_notifications(
                 loop {
                     std::thread::sleep(std::time::Duration::from_secs(60 - now_seconds() % 60));
                     if clock_tx
-                        .send(Update::Clock(probe_local_clock(&locale, false)))
+                        .send(Update::Calendar(probe_local_calendar(&locale)))
                         .is_err()
                     {
                         break;
@@ -788,8 +1066,9 @@ mod tests {
     }
 
     #[test]
-    fn every_visible_card_has_a_separate_backdrop_including_the_banner() {
+    fn every_visible_card_and_widget_has_a_separate_backdrop_including_the_banner() {
         let mut app = NotificationCenter::new(Appearance::default(), "ru", false, true);
+        app.live = true;
         assert!(app.material().reduced_transparency);
         app.supports_blur = true;
         assert!(!app.material().reduced_transparency);
@@ -803,14 +1082,17 @@ mod tests {
         );
         app.state = Some((false, vec![notice.clone()], vec![notice.clone()]));
         let one = rendered_masks(&app);
-        assert_eq!(one.len(), 1);
+        // 1 notification card + 2 macOS widgets (clock + calendar)
+        assert_eq!(one.len(), 3);
         assert_eq!(one[0].0.3, CARD_HEIGHT);
+        assert_eq!(one[1].1, NOTIFICATION_WIDGET_RADIUS);
+        assert_eq!(one[2].1, NOTIFICATION_WIDGET_RADIUS);
         let mut second = notice;
         second.0 = 2;
         second.1 = "Other app".into();
         app.state.as_mut().unwrap().1.push(second);
         let two = rendered_masks(&app);
-        assert_eq!(two.len(), 2);
+        assert_eq!(two.len(), 4);
         assert_eq!(two[0], one[0]);
         assert_eq!(two[1].0.1 - two[0].0.1, CARD_HEIGHT + CARD_GAP);
         app.appearance.reduced_transparency = true;
@@ -819,7 +1101,7 @@ mod tests {
         app.size = BANNER_SIZE;
         assert_eq!(
             rendered_masks(&app),
-            vec![(app.bounds.get(), POPOVER_RADIUS)]
+            vec![(app.bounds.get(), NOTIFICATION_CARD_RADIUS)]
         );
     }
 
@@ -836,11 +1118,11 @@ mod tests {
         );
         app.recent_since = notice.4 + 1;
         app.state = Some((false, vec![notice], vec![]));
-        assert_eq!(rendered_masks(&app)[1].0.3, CARD_HEIGHT);
+        assert_eq!(rendered_masks(&app)[0].0.3, CARD_HEIGHT);
         for expected in [Button::Dismiss(7), Button::Invoke(7, 0), Button::Clear] {
             app.controls
                 .tab(Keysym::Tab, astra_ui::Modifiers::default());
-            let card = rendered_masks(&app)[1].0;
+            let card = rendered_masks(&app)[0].0;
             assert!(app.controls.focused() == Some(expected));
             assert_eq!(card.3 > CARD_HEIGHT, expected != Button::Clear);
         }
@@ -885,7 +1167,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             collapsed[1].0.1 - collapsed[0].0.1,
-            CARD_HEIGHT + CARD_GAP + STACK_EDGE + HEADER_HEIGHT + 4
+            CARD_HEIGHT + CARD_GAP + STACK_EDGE_SINGLE + HEADER_HEIGHT + 6
         );
         app.controls
             .press(collapsed[0].0.0 + 60, collapsed[0].0.1 + 42);
@@ -969,13 +1251,13 @@ mod tests {
         app.state = Some((false, vec![notice.clone()], vec![notice]));
         render_offscreen(BANNER_SIZE.0, BANNER_SIZE.1, 1, |c| app.draw(c)).unwrap();
         assert_eq!(app.bounds.get().3, CARD_HEIGHT);
-        assert!(!app.bounds.get().contains(90, 105));
-        app.event(Event::Pointer(Pointer::Move, 90, 75));
+        assert!(!app.bounds.get().contains(90, 95));
+        app.event(Event::Pointer(Pointer::Move, 90, 65));
         render_offscreen(BANNER_SIZE.0, BANNER_SIZE.1, 1, |c| app.draw(c)).unwrap();
-        app.event(Event::Pointer(Pointer::Move, 90, 105));
+        app.event(Event::Pointer(Pointer::Move, 90, 95));
         render_offscreen(BANNER_SIZE.0, BANNER_SIZE.1, 1, |c| app.draw(c)).unwrap();
         assert_eq!(app.bounds.get().3, CARD_HEIGHT + ACTION_ROW);
-        for (x, y, index) in [(100, 40, 1), (90, 105, 0), (275, 105, 2)] {
+        for (x, y, index) in [(100, 40, 1), (90, 102, 0), (275, 102, 2)] {
             assert!(app.bounds.get().contains(x, y));
             app.controls.press(x, y);
             assert!(app.controls.release(x, y) == Some(Button::Invoke(42, index)));

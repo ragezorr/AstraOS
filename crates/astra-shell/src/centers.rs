@@ -126,6 +126,28 @@ impl OverlayGlass {
         }
     }
 
+    pub fn sync_glass_cards(&self, masks: &[(Rect, i32)], appearance: Appearance) {
+        if !self.enabled || appearance.reduced_transparency || masks.is_empty() {
+            self.clear();
+            return;
+        }
+        let tone = match appearance.mode {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        let mut command = format!("overlay-glass {} cards {}", self.namespace, tone);
+        for (Rect(x, y, w, h), radius) in masks {
+            let _ = write!(command, " {x} {y} {w} {h} {radius}");
+        }
+        if self.popup_cmd.borrow().as_deref() == Some(command.as_str()) {
+            return;
+        }
+        if send_ctl(&command) {
+            self.masks.borrow_mut().clear();
+            *self.popup_cmd.borrow_mut() = Some(command);
+        }
+    }
+
     pub fn sync_group(&self, masks: &[(Rect, i32)], appearance: Appearance) {
         self.sync(masks, Some(appearance.mode), appearance);
     }

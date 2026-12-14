@@ -264,6 +264,76 @@ pub fn probe_panel_clock(locale: &str) -> (String, String) {
     probe_local_clock(locale, true)
 }
 
+pub struct LocalCalendar {
+    pub time: String,
+    pub date: String,
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+}
+
+impl Default for LocalCalendar {
+    fn default() -> Self {
+        Self {
+            time: "--:--".to_owned(),
+            date: String::new(),
+            year: 2026,
+            month: 1,
+            day: 1,
+            hour: 10,
+            minute: 10,
+        }
+    }
+}
+
+pub fn probe_local_calendar(locale: &str) -> LocalCalendar {
+    let Ok(output) = Command::new("date")
+        .arg("+%H:%M %w %d %m %Y %H %M")
+        .output()
+    else {
+        return LocalCalendar::default();
+    };
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let mut parts = raw.split_whitespace();
+    let time = parts.next().unwrap_or("--:--").to_owned();
+    let weekday = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1);
+    let day = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1);
+    let month = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(1);
+    let year = parts
+        .next()
+        .and_then(|s| s.parse::<i32>().ok())
+        .unwrap_or(2026);
+    let hour = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(10);
+    let minute = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(10);
+    let date = astra_i18n::format_date_parts(locale, weekday as usize, day, month as usize);
+    LocalCalendar {
+        time,
+        date,
+        year,
+        month,
+        day,
+        hour,
+        minute,
+    }
+}
+
 pub fn probe_local_clock(locale: &str, compact: bool) -> (String, String) {
     let Ok(output) = Command::new("date").arg("+%H:%M %w %d %m").output() else {
         return (
