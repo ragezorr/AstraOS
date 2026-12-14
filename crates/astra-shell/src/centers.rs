@@ -75,6 +75,10 @@ impl ShellCache {
                 "net_avail" => cache.network.available = value == "1",
                 "net_wifi" => cache.network.wifi_enabled = value == "1",
                 "net_conn" => cache.network.wifi_connected = value == "1",
+                "net_wired" => cache.network.wired_connected = value == "1",
+                "net_wired_name" if !value.is_empty() => {
+                    cache.network.wired_name = Some(value.to_owned());
+                }
                 "net_sig" => cache.network.wifi_signal = value.parse().ok(),
                 "net_ssid" if !value.is_empty() => cache.network.wifi_ssid = Some(value.to_owned()),
                 "bt_avail" => cache.bluetooth.available = value == "1",
@@ -104,6 +108,11 @@ impl ShellCache {
         let _ = writeln!(out, "net_avail={}", b(self.network.available));
         let _ = writeln!(out, "net_wifi={}", b(self.network.wifi_enabled));
         let _ = writeln!(out, "net_conn={}", b(self.network.wifi_connected));
+        let _ = writeln!(out, "net_wired={}", b(self.network.wired_connected));
+        if let Some(name) = &self.network.wired_name {
+            let clean: String = name.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+            let _ = writeln!(out, "net_wired_name={clean}");
+        }
         if let Some(sig) = self.network.wifi_signal {
             let _ = writeln!(out, "net_sig={sig}");
         }

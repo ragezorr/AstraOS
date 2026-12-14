@@ -1,12 +1,7 @@
-use std::{ffi::OsStr, fs, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path};
+use std::{ffi::OsStr, mem::MaybeUninit, os::unix::ffi::OsStrExt, path::Path};
 
+use astra_files::trash_has_items;
 use rustix::{fd::AsFd, fs::inotify, io};
-
-pub(super) fn is_full(files: &Path) -> bool {
-    fs::read_dir(files)
-        .ok()
-        .is_some_and(|mut entries| entries.any(|entry| entry.is_ok()))
-}
 
 pub(super) fn watch(files: &Path, mut notify: impl FnMut(bool) -> bool) -> io::Result<()> {
     let root = files.parent().expect("trash files directory");
@@ -18,7 +13,7 @@ pub(super) fn watch(files: &Path, mut notify: impl FnMut(bool) -> bool) -> io::R
         root.parent()
             .and_then(|parent| watch_path(&fd, parent, root.file_name())),
     ];
-    let full = is_full(files);
+    let full = trash_has_items(files);
     if !notify(full) {
         return Ok(());
     }
@@ -74,7 +69,7 @@ pub(super) fn watch(files: &Path, mut notify: impl FnMut(bool) -> bool) -> io::R
                     .and_then(|parent| watch_path(&fd, parent, root.file_name())),
             ];
         }
-        let full = is_full(files);
+        let full = trash_has_items(files);
         if previous != Some(full) {
             if !notify(full) {
                 return Ok(());

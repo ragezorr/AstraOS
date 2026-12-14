@@ -2,8 +2,8 @@ use std::{cell::Cell, path::PathBuf, process::ExitCode, time::Duration};
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, Anchor, App, Appearance, Canvas, Event, Keysym, LayerPlacement, Metrics,
-    POPOVER_HEADER_HEIGHT, POPOVER_PADDING, PillSliderSpec, Pointer, PopoverRowSpec, PopoverSpec,
+    A11yTree, Action, Anchor, App, Appearance, Canvas, ControlState, Event, Keysym, LayerPlacement,
+    Metrics, POPOVER_HEADER_HEIGHT, POPOVER_PADDING, PillSliderSpec, Pointer, PopoverRowSpec, PopoverSpec,
     Rect, ScrollState, Theme, ToggleSpec, UiIcon, WidgetId, channel, draw_pill_slider,
     draw_popover_divider, draw_popover_glass, draw_popover_header, draw_popover_row,
     draw_popover_section, draw_popover_switch, draw_scrollbar, pill_slider_track,
@@ -456,6 +456,9 @@ impl StatusPopup {
         let body_h = match self.kind {
             StatusKind::Wifi => {
                 let mut h = div_h + footer_h + err_h;
+                if self.net.wired_connected {
+                    h += row_h + div_h;
+                }
                 if self.net.wifi_enabled {
                     let rows = self.wifi_rows();
                     h += sec_h + (rows[0] + rows[1]) as i32 * row_h + div_h + 30 + div_h;
@@ -538,7 +541,11 @@ impl StatusPopup {
                     badge_text: None,
                     badge_active: net.active,
                     badge_warning: false,
-                    trailing_icon: net.secured.then_some(UiIcon::Lock),
+                    trailing_icon: if net.active {
+                        Some(UiIcon::Check)
+                    } else {
+                        net.secured.then_some(UiIcon::Lock)
+                    },
                     trailing_text: None,
                     muted: false,
                     state: self.controls.state(control, control.id(), bounds, true),
@@ -592,6 +599,37 @@ impl StatusPopup {
 
         draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
         y += 11;
+
+        if self.net.wired_connected {
+            let wired_rect = Rect(inner.0, y, inner.2, WIFI_ROW_HEIGHT);
+            let wired_name = self
+                .net
+                .wired_name
+                .as_deref()
+                .unwrap_or("Ethernet");
+            let wired_status = self.messages.get("shell-wired-connected");
+            draw_popover_row(
+                canvas,
+                a11y,
+                wired_rect,
+                &PopoverRowSpec {
+                    id: WidgetId(99),
+                    label: wired_name,
+                    icon: Some(UiIcon::Ethernet),
+                    badge_text: None,
+                    badge_active: true,
+                    badge_warning: false,
+                    trailing_icon: Some(UiIcon::Check),
+                    trailing_text: Some(&wired_status),
+                    muted: false,
+                    state: ControlState::default(),
+                },
+                theme,
+            );
+            y += WIFI_ROW_HEIGHT;
+            draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
+            y += 11;
+        }
 
         if self.net.wifi_enabled {
             draw_popover_section(
@@ -1205,7 +1243,7 @@ impl App for StatusPopup {
         self.bounds.set(rect);
         self.glass.sync_popover(rect, self.appearance);
         self.controls.begin_frame();
-        let theme = Theme::for_mode(self.appearance.mode);
+        let theme = Theme::for_status_popover(self.appearance.mode);
         let mut a11y = A11yTree::default();
         let title = self.messages.get(self.kind.title_key());
         let material = self.glass.material(self.appearance);

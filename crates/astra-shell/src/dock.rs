@@ -28,6 +28,7 @@ mod trash;
 
 const HIDE_GRACE_SECS: f32 = 0.45;
 const TRIGGER_STRIP_PX: i32 = 4;
+pub(crate) const TRASH_MENU_TARGET: &str = "@trash";
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -118,7 +119,7 @@ struct AppSlot<'a> {
     separate_before: bool,
 }
 
-fn percent_decode(raw: &str) -> String {
+pub(crate) fn percent_decode(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -474,14 +475,20 @@ impl DockApp {
             activate_app(app.key, app.desktop_id, &self.locale);
             return should_bounce;
         }
-        if self.config.show_trash && index == self.slot_count().saturating_sub(1) {
+        if self.trash_slot() == Some(index) {
             spawn_app("astra-files", &["--trash"]);
         }
         false
     }
 
+    fn trash_slot(&self) -> Option<usize> {
+        self.config.show_trash.then(|| self.slot_count() - 1)
+    }
+
     fn open_context(&mut self, index: usize) -> Action {
-        let Some((app, indicator, desktop_id)) = (if let Some(pinned) = PINNED_SLOTS.get(index) {
+        let Some((app, indicator, desktop_id)) = (if self.trash_slot() == Some(index) {
+            Some((TRASH_MENU_TARGET, DockIndicator::None, None))
+        } else if let Some(pinned) = PINNED_SLOTS.get(index) {
             pinned.app.map(|key| (key, self.watch.pinned[index], None))
         } else {
             self.app_slots()
@@ -652,7 +659,14 @@ impl App for DockApp {
                     self.reveal_anim
                         .set_target(1.0, self.appearance.reduced_motion);
                     self.hide_timer = 0.0;
-                    self.focus.focus(WidgetId(0));
+                    let restore_trash = query_ctl("take-dock-trash-focus")
+                        .is_some_and(|reply| reply.trim() == "trash");
+                    let slot = if restore_trash {
+                        self.trash_slot()
+                    } else {
+                        None
+                    };
+                    self.focus.focus(WidgetId(slot.unwrap_or(0) as u64));
                     self.push_glass(self.layout.borrow().radius);
                     if self.reveal_anim.is_active() {
                         return Action::Animate;
@@ -1005,7 +1019,7 @@ pub(super) fn run_dock(
         app.rebuild_focus();
     }
     let files = astra_files::trash_root().join("files");
-    app.trash_full = trash::is_full(&files);
+    app.trash_full = astra_files::trash_has_items(&files);
     let (tx, rx) = channel::channel();
     if let Some(path) = snapshot {
         app.watch =

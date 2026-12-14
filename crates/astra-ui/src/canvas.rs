@@ -289,6 +289,23 @@ impl Theme {
         }
     }
 
+    /// Text and status indicators that stay legible over the translucent menu tint.
+    pub const fn for_status_popover(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self {
+                secondary: Color(82, 82, 88),
+                accent: Color(0, 106, 208),
+                ..Self::LIGHT
+            },
+            ThemeMode::Dark => Self {
+                secondary: Color(215, 215, 223),
+                accent: Color(98, 188, 255),
+                on_accent: Self::DARK.background,
+                ..Self::DARK
+            },
+        }
+    }
+
     pub fn is_dark(self) -> bool {
         self.background.relative_luminance() < 0.2
     }
@@ -361,11 +378,15 @@ fn read_appearance(path: &Path) -> Option<Appearance> {
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub enum Face {
     Interface,
+    InterfaceMedium,
+    InterfaceSemibold,
     Mono,
 }
 
 pub(crate) struct Fonts {
     sans: Font,
+    sans_medium: std::cell::OnceCell<Option<Font>>,
+    sans_semibold: std::cell::OnceCell<Option<Font>>,
     mono: std::cell::OnceCell<Font>,
     cache: HashMap<(Face, char, u16), (GlyphMetrics, Vec<u8>)>,
 }
@@ -375,6 +396,10 @@ const SANS_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/inter/Inter.ttc",
     "/usr/share/fonts/noto/NotoSans-Regular.ttf",
 ];
+
+const INTER_TTC_PATH: &str = "/usr/share/fonts/inter/Inter.ttc";
+const INTER_TTC_MEDIUM_INDEX: u32 = 10;
+const INTER_TTC_SEMIBOLD_INDEX: u32 = 12;
 
 const MONO_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
@@ -402,9 +427,23 @@ impl Fonts {
             .into())
     }
 
+    fn load_ttc_face(index: u32) -> Option<Font> {
+        let bytes = std::fs::read(INTER_TTC_PATH).ok()?;
+        Font::from_bytes(
+            bytes,
+            FontSettings {
+                collection_index: index,
+                ..FontSettings::default()
+            },
+        )
+        .ok()
+    }
+
     pub(crate) fn load() -> Result<Self, Error> {
         Ok(Self {
             sans: Self::load_first(SANS_CANDIDATES)?,
+            sans_medium: std::cell::OnceCell::new(),
+            sans_semibold: std::cell::OnceCell::new(),
             mono: std::cell::OnceCell::new(),
             cache: HashMap::new(),
         })
@@ -413,10 +452,26 @@ impl Fonts {
     fn font_for(&self, face: Face) -> &Font {
         match face {
             Face::Interface => &self.sans,
+            Face::InterfaceMedium => self
+                .sans_medium
+                .get_or_init(|| Self::load_ttc_face(INTER_TTC_MEDIUM_INDEX))
+                .as_ref()
+                .unwrap_or(&self.sans),
+            Face::InterfaceSemibold => self
+                .sans_semibold
+                .get_or_init(|| Self::load_ttc_face(INTER_TTC_SEMIBOLD_INDEX))
+                .as_ref()
+                .unwrap_or(&self.sans),
             Face::Mono => self.mono.get_or_init(|| {
                 Self::load_first(MONO_CANDIDATES).unwrap_or_else(|_| self.sans.clone())
             }),
         }
+    }
+
+    fn has_semibold(&self) -> bool {
+        self.sans_semibold
+            .get_or_init(|| Self::load_ttc_face(INTER_TTC_SEMIBOLD_INDEX))
+            .is_some()
     }
 }
 
@@ -442,6 +497,10 @@ pub(crate) struct RenderScratch {
     blur_pass_tmp: Vec<u8>,
     wallpaper_key: Option<(i32, i32, i32, i32, bool)>,
     wallpaper_bgra: Vec<u8>,
+    shadow_buf: Vec<u8>,
+    shadow_alpha: Vec<u8>,
+    shadow_blur: Vec<u8>,
+    shadow_tmp: Vec<u8>,
 }
 
 /// Reusable font & pixel scratch cache for zero-allocation multi-frame offscreen rendering.
@@ -2938,12 +2997,14 @@ impl<'a> Canvas<'a> {
             | UiIcon::WifiOff
             | UiIcon::WifiSignal(_)
             | UiIcon::WifiAlert
+            | UiIcon::Ethernet
             | UiIcon::Volume
             | UiIcon::VolumeMid
             | UiIcon::VolumeLow
             | UiIcon::VolumeZero
             | UiIcon::VolumeMute
             | UiIcon::Battery(_, _)
+            | UiIcon::BatteryWithLevel(_, _)
             | UiIcon::BatteryLow
             | UiIcon::ControlCenter
             | UiIcon::InputMenu
@@ -3376,43 +3437,164 @@ impl<'a> Canvas<'a> {
     }
 
     pub fn label(&mut self, rect: Rect, label: &str, size: u16, color: Color) {
-        self.label_alpha(rect, label, size, color, 255);
+        self.label_with_face_alpha(rect, label, Face::Interface, size, color, 255);
+    }
+
+    pub fn label_with_face(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        face: Face,
+        size: u16,
+        color: Color,
+    ) {
+        self.label_with_face_alpha(rect, label, face, size, color, 255);
     }
 
     /// Semibold-emphasized single-line label for notification headers and widget titles.
     pub fn label_semibold(&mut self, rect: Rect, label: &str, size: u16, color: Color) {
-        self.label_alpha(rect, label, size, color, 255);
-        self.label_alpha(
-            Rect(rect.0 + 1, rect.1, rect.2.saturating_sub(1), rect.3),
-            label,
-            size,
-            color,
-            115,
-        );
+        if self.fonts.has_semibold() {
+            self.label_with_face_alpha(rect, label, Face::InterfaceSemibold, size, color, 255);
+        } else {
+            self.label_alpha(rect, label, size, color, 255);
+            self.label_alpha(
+                Rect(rect.0 + 1, rect.1, rect.2.saturating_sub(1), rect.3),
+                label,
+                size,
+                color,
+                115,
+            );
+        }
     }
 
     pub fn label_alpha(&mut self, rect: Rect, label: &str, size: u16, color: Color, alpha: u8) {
+        self.label_with_face_alpha(rect, label, Face::Interface, size, color, alpha);
+    }
+
+    pub fn label_with_face_alpha(
+        &mut self,
+        rect: Rect,
+        label: &str,
+        face: Face,
+        size: u16,
+        color: Color,
+        alpha: u8,
+    ) {
         if alpha == 0 {
             return;
         }
-        let font = &self.fonts.sans;
-        let pixel_size = f32::from(size) * self.scale as f32;
-        let available = (rect.2 * self.scale) as f32;
-        let ellipsis = font.metrics('…', pixel_size).advance_width;
-        let mut width = 0.0;
-        let mut cut = 0;
-        for (index, character) in label.char_indices() {
-            width += font.metrics(character, pixel_size).advance_width;
-            if width > available {
-                let shortened = format!("{}…", &label[..cut]);
-                self.text_alpha(rect, &shortened, Face::Interface, size, color, alpha);
-                return;
+        let shortened = {
+            let font = self.fonts.font_for(face);
+            let pixel_size = f32::from(size) * self.scale as f32;
+            let available = (rect.2 * self.scale) as f32;
+            let ellipsis = font.metrics('…', pixel_size).advance_width;
+            let mut width = 0.0;
+            let mut cut = 0;
+            let mut overflow = false;
+            for (index, character) in label.char_indices() {
+                width += font.metrics(character, pixel_size).advance_width;
+                if width > available {
+                    overflow = true;
+                    break;
+                }
+                if width + ellipsis <= available {
+                    cut = index + character.len_utf8();
+                }
             }
-            if width + ellipsis <= available {
-                cut = index + character.len_utf8();
+            overflow.then(|| format!("{}…", &label[..cut]))
+        };
+        let text = shortened.as_deref().unwrap_or(label);
+        self.text_alpha(rect, text, face, size, color, alpha);
+    }
+
+    /// Renders `draw` at `bounds` with a soft Gaussian-like blurred black drop shadow underneath.
+    pub fn draw_with_soft_shadow(
+        &mut self,
+        bounds: Rect,
+        blur_px: i32,
+        offset_y: i32,
+        shadow_alpha: u8,
+        mut draw: impl FnMut(&mut Canvas<'_>, i32, i32),
+    ) {
+        if shadow_alpha == 0 || blur_px <= 0 || bounds.2 <= 0 || bounds.3 <= 0 {
+            draw(self, bounds.0, bounds.1);
+            return;
+        }
+        let pad = blur_px * 2 + offset_y.abs() + 2;
+        let lw = bounds.2 + pad * 2;
+        let lh = bounds.3 + pad * 2;
+        let pw = (lw * self.scale) as usize;
+        let ph = (lh * self.scale) as usize;
+        let mut mask_pixels = std::mem::take(&mut self.scratch.shadow_buf);
+        mask_pixels.resize(pw * ph * 4, 0);
+        mask_pixels.fill(0);
+        {
+            let mut off = Canvas::new(
+                &mut mask_pixels,
+                self.fonts,
+                self.scratch,
+                pw as i32,
+                ph as i32,
+                self.scale,
+            );
+            draw(&mut off, pad, pad);
+        }
+        let mut alpha_in = std::mem::take(&mut self.scratch.shadow_alpha);
+        let mut alpha_blur = std::mem::take(&mut self.scratch.shadow_blur);
+        let mut alpha_tmp = std::mem::take(&mut self.scratch.shadow_tmp);
+        alpha_in.resize(pw * ph, 0);
+        alpha_blur.resize(pw * ph, 0);
+        alpha_tmp.resize(pw * ph, 0);
+        for (dst, px) in alpha_in.iter_mut().zip(mask_pixels.as_chunks::<4>().0) {
+            *dst = px[3];
+        }
+        let r = (blur_px * self.scale).clamp(1, 8);
+        box_blur_alpha_pass(&alpha_in, &mut alpha_blur, &mut alpha_tmp, pw, ph, r);
+        if shadow_alpha < 120 {
+            box_blur_alpha_pass(&alpha_blur, &mut alpha_in, &mut alpha_tmp, pw, ph, r);
+        } else {
+            // Tighter 1px second pass preserves soft edges while keeping high contrast on white/black splits.
+            let r2 = self.scale.clamp(1, 4);
+            box_blur_alpha_pass(&alpha_blur, &mut alpha_in, &mut alpha_tmp, pw, ph, r2);
+        }
+
+        let dst_x0 = (bounds.0 - pad) * self.scale;
+        let dst_y0 = (bounds.1 - pad + offset_y) * self.scale;
+        let x0 = dst_x0.max(self.clip.0);
+        let y0 = dst_y0.max(self.clip.1);
+        let x1 = (dst_x0 + pw as i32).min(self.clip.0 + self.clip.2);
+        let y1 = (dst_y0 + ph as i32).min(self.clip.1 + self.clip.3);
+        let gain = if shadow_alpha >= 120 { 3u16 } else { 1u16 };
+        let scale_a = u16::from(shadow_alpha);
+        for py in y0..y1 {
+            let sy = (py - dst_y0) as usize;
+            let src_row = sy * pw;
+            let dst_row = (py * self.width) as usize;
+            for px in x0..x1 {
+                let sx = (px - dst_x0) as usize;
+                let ma = (u16::from(alpha_in[src_row + sx]) * gain).min(255);
+                if ma == 0 {
+                    continue;
+                }
+                let a = (ma * scale_a + 127) / 255;
+                if a == 0 {
+                    continue;
+                }
+                let inv = 255 - a;
+                let di = (dst_row + px as usize) * 4;
+                self.pixels[di] = ((u16::from(self.pixels[di]) * inv + 127) / 255) as u8;
+                self.pixels[di + 1] = ((u16::from(self.pixels[di + 1]) * inv + 127) / 255) as u8;
+                self.pixels[di + 2] = ((u16::from(self.pixels[di + 2]) * inv + 127) / 255) as u8;
+                self.pixels[di + 3] =
+                    ((u16::from(self.pixels[di + 3]) * inv + 255 * a + 127) / 255) as u8;
             }
         }
-        self.text_alpha(rect, label, Face::Interface, size, color, alpha);
+
+        self.scratch.shadow_buf = mask_pixels;
+        self.scratch.shadow_alpha = alpha_in;
+        self.scratch.shadow_blur = alpha_blur;
+        self.scratch.shadow_tmp = alpha_tmp;
+        draw(self, bounds.0, bounds.1);
     }
 
     pub fn text(&mut self, rect: Rect, text: &str, face: Face, size: u16, color: Color) {
@@ -3446,19 +3628,15 @@ impl<'a> Canvas<'a> {
             if fonts.cache.len() >= 2048 {
                 fonts.cache.clear();
             }
-            let (metrics, bitmap) = fonts
-                .cache
-                .entry((face, character, pixel_size))
-                .or_insert_with(|| {
-                    let font = match face {
-                        Face::Interface => &fonts.sans,
-                        Face::Mono => fonts.mono.get_or_init(|| {
-                            Fonts::load_first(MONO_CANDIDATES)
-                                .unwrap_or_else(|_| fonts.sans.clone())
-                        }),
-                    };
-                    font.rasterize(character, f32::from(pixel_size))
-                });
+            let key = (face, character, pixel_size);
+            let (metrics, bitmap) = if let Some(entry) = fonts.cache.get(&key) {
+                entry
+            } else {
+                let rendered = fonts
+                    .font_for(face)
+                    .rasterize(character, f32::from(pixel_size));
+                fonts.cache.entry(key).or_insert(rendered)
+            };
             let x = pen.round() as i32 + metrics.xmin;
             let y = baseline - metrics.ymin - metrics.height as i32;
             for (row, alpha_row) in bitmap.chunks(metrics.width.max(1)).enumerate() {
@@ -3606,6 +3784,47 @@ fn box_blur_pass(
     }
 }
 
+fn box_blur_alpha_pass(
+    src: &[u8],
+    dst: &mut [u8],
+    temp: &mut [u8],
+    width: usize,
+    height: usize,
+    radius: i32,
+) {
+    let r = radius as isize;
+    let win = (2 * r + 1) as u32;
+    let w = width as isize;
+    let h = height as isize;
+
+    for row in 0..height {
+        let row_off = row * width;
+        let mut sum = 0u32;
+        for k in -r..=r {
+            sum += u32::from(src[row_off + k.clamp(0, w - 1) as usize]);
+        }
+        for col in 0..width {
+            temp[row_off + col] = (sum / win) as u8;
+            let lx = (col as isize - r).clamp(0, w - 1) as usize;
+            let rx = (col as isize + r + 1).clamp(0, w - 1) as usize;
+            sum = sum + u32::from(src[row_off + rx]) - u32::from(src[row_off + lx]);
+        }
+    }
+
+    for col in 0..width {
+        let mut sum = 0u32;
+        for k in -r..=r {
+            sum += u32::from(temp[k.clamp(0, h - 1) as usize * width + col]);
+        }
+        for row in 0..height {
+            dst[row * width + col] = (sum / win) as u8;
+            let ty = (row as isize - r).clamp(0, h - 1) as usize;
+            let by = (row as isize + r + 1).clamp(0, h - 1) as usize;
+            sum = sum + u32::from(temp[by * width + col]) - u32::from(temp[ty * width + col]);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShadowLevel {
     #[default]
@@ -3690,12 +3909,14 @@ pub enum UiIcon {
     WifiOff,
     WifiSignal(u8),
     WifiAlert,
+    Ethernet,
     Volume,
     VolumeMid,
     VolumeLow,
     VolumeZero,
     VolumeMute,
     Battery(u8, bool),
+    BatteryWithLevel(u8, bool),
     BatteryLow,
     ControlCenter,
     InputMenu,
@@ -3730,11 +3951,13 @@ impl UiIcon {
     pub const fn logical_width(self) -> i32 {
         match self {
             Self::Battery(_, _) => 24,
+            Self::BatteryWithLevel(_, _) => 32,
             Self::BatteryLow
             | Self::Wifi
             | Self::WifiOff
             | Self::WifiSignal(_)
             | Self::WifiAlert
+            | Self::Ethernet
             | Self::Volume
             | Self::VolumeMid
             | Self::VolumeLow
@@ -4150,6 +4373,37 @@ mod tests {
     }
 
     #[test]
+    fn dock_tray_keeps_its_highlight_on_the_upper_edge() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            for scale in [1, 2] {
+                let tray = Rect(12, 12, 120, 52);
+                let frame = render_offscreen(144, 76, scale, |canvas| {
+                    canvas.clear_transparent();
+                    canvas.dock_glass(
+                        tray,
+                        16,
+                        None,
+                        None,
+                        Appearance {
+                            mode,
+                            ..Appearance::default()
+                        },
+                        false,
+                    );
+                })
+                .unwrap();
+                let center_x = (tray.0 + tray.2 / 2) * scale;
+                let gray = |y| i32::from(frame.pixels[((y * frame.width + center_x) * 4) as usize]);
+                let center = gray((tray.1 + tray.3 / 2) * scale);
+                let upper_highlight = gray(tray.1 * scale) - center;
+                let lower_highlight = gray((tray.1 + tray.3) * scale - 1) - center;
+                assert!(upper_highlight > 24);
+                assert!(lower_highlight * 5 < upper_highlight);
+            }
+        }
+    }
+
+    #[test]
     fn translucent_glass_surface_has_no_top_or_bottom_shadow_bands() {
         for theme in [Theme::light(), Theme::dark()] {
             let tint = if theme.is_dark() {
@@ -4242,5 +4496,53 @@ mod tests {
         })
         .unwrap();
         assert_eq!((surface.width, surface.height), (120, 80));
+    }
+
+    #[test]
+    fn inter_medium_semibold_weights_and_soft_shadow_render() {
+        let render_text = |face| {
+            render_offscreen(90, 30, 1, |canvas| {
+                canvas.clear_transparent();
+                canvas.label_with_face(Rect(8, 0, 74, 30), "Astra", face, 13, Color(255, 255, 255));
+            })
+            .unwrap()
+        };
+        let regular = render_text(Face::Interface);
+        let medium = render_text(Face::InterfaceMedium);
+        let semibold = render_text(Face::InterfaceSemibold);
+        let coverage = |s: &OffscreenSurface| -> u64 {
+            s.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|px| u64::from(px[3]))
+                .sum()
+        };
+        if Path::new(INTER_TTC_PATH).exists() {
+            assert!(coverage(&medium) > coverage(&regular));
+            assert!(coverage(&semibold) > coverage(&medium));
+        }
+
+        let shadowed = render_offscreen(60, 30, 1, |canvas| {
+            canvas.fill(Rect(0, 0, 60, 30), Color(245, 241, 238));
+            canvas.draw_with_soft_shadow(Rect(10, 0, 40, 30), 2, 1, 135, |canvas, ox, oy| {
+                canvas.label_with_face(
+                    Rect(ox, oy, 40, 30),
+                    "EN",
+                    Face::InterfaceSemibold,
+                    13,
+                    Color(255, 255, 255),
+                );
+            });
+        })
+        .unwrap();
+        let min_luma = shadowed
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| Color(px[2], px[1], px[0]).relative_luminance())
+            .fold(1.0_f32, f32::min);
+        assert!(min_luma < 0.72, "soft shadow must darken around white glyphs, got min luma {min_luma}");
     }
 }

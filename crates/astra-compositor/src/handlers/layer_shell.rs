@@ -79,7 +79,8 @@ impl WlrLayerShellHandler for Astra {
             .get_keyboard()
             .and_then(|kb| kb.current_focus())
             .is_some_and(|focus| focus == destroyed_wl);
-        if had_focus && !self.lock_active {
+        let restored_dock = self.restore_dock_trash_focus(&destroyed_wl, had_focus);
+        if had_focus && !self.lock_active && !restored_dock {
             self.restore_window_focus();
         }
         self.needs_redraw = true;

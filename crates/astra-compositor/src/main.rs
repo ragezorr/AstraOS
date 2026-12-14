@@ -7,6 +7,7 @@ mod grabs;
 mod handlers;
 mod input;
 mod nested;
+mod panel_contrast;
 mod rounded_window;
 mod screenshot;
 mod state;
@@ -61,6 +62,7 @@ struct CalloopData {
     lock_child: Option<Child>,
     lock_respawn_attempts: u8,
     system_menu_child: Option<Child>,
+    app_menu_child: Option<(String, Child)>,
     dock_menu_child: Option<Child>,
     quick_settings_child: Option<Child>,
     notification_center_child: Option<Child>,
@@ -101,6 +103,13 @@ impl CalloopData {
             }
         }
         if self
+            .app_menu_child
+            .as_mut()
+            .is_some_and(|(_, child)| !matches!(child.try_wait(), Ok(None)))
+        {
+            self.app_menu_child = None;
+        }
+        if self
             .status_popup_child
             .as_mut()
             .is_some_and(|(_, child)| !matches!(child.try_wait(), Ok(None)))
@@ -123,6 +132,9 @@ impl CalloopData {
                 to_kill.push(child);
             }
         }
+        if let Some((_, child)) = self.app_menu_child.take() {
+            to_kill.push(child);
+        }
         if let Some((_, child)) = self.status_popup_child.take() {
             to_kill.push(child);
         }
@@ -137,6 +149,8 @@ impl CalloopData {
     fn active_panel_overlay_name(&self) -> Option<String> {
         if self.system_menu_child.is_some() {
             Some("system-menu".to_owned())
+        } else if self.app_menu_child.is_some() {
+            Some("app-menu".to_owned())
         } else if self.quick_settings_child.is_some() {
             Some("control-center".to_owned())
         } else if self.notification_center_child.is_some() {
@@ -325,6 +339,26 @@ impl CalloopData {
                 match self.state.spawn_shell_mode("--system-menu") {
                     Ok(process) => self.system_menu_child = Some(process),
                     Err(error) => eprintln!("Could not launch AstraOS System Menu: {error}"),
+                }
+            }
+        }
+        if let Some((key, anchor_x)) = self.state.open_app_menu.take()
+            && can_open_overlay
+        {
+            let same_open = self
+                .app_menu_child
+                .as_ref()
+                .is_some_and(|(active, _)| *active == key);
+            self.close_panel_overlays();
+            if !same_open {
+                let args = vec![
+                    "--app-menu".to_owned(),
+                    key.clone(),
+                    anchor_x.to_string(),
+                ];
+                match self.state.spawn_shell_args(&args) {
+                    Ok(child) => self.app_menu_child = Some((key, child)),
+                    Err(err) => eprintln!("Could not launch AstraOS App Menu: {err}"),
                 }
             }
         }
@@ -608,6 +642,7 @@ fn main() -> AppResult {
         lock_child: None,
         lock_respawn_attempts: 0,
         system_menu_child: None,
+        app_menu_child: None,
         dock_menu_child: None,
         quick_settings_child: None,
         notification_center_child: None,

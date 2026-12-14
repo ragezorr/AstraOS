@@ -37,6 +37,7 @@ enum Mode {
     Dock,
     Launcher,
     SystemMenu,
+    AppMenu(String, i32),
     DockMenu(system_menu::DockMenu),
     About,
     ControlCenter,
@@ -91,6 +92,18 @@ fn parse_cli() -> Result<Cli, String> {
             "--system-menu" => {
                 cli.mode = Mode::SystemMenu;
                 i += 1;
+            }
+            "--app-menu" => {
+                let key = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("missing --app-menu key")?;
+                let anchor_x = args
+                    .get(i + 2)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("missing --app-menu anchor x")?;
+                cli.mode = Mode::AppMenu(key, anchor_x);
+                i += 3;
             }
             "--about" => {
                 cli.mode = Mode::About;
@@ -228,6 +241,9 @@ fn main() -> ExitCode {
             system_menu::run_dock_menu(request, appearance, &locale, cli.snapshot)
         }
         Mode::SystemMenu => system_menu::run_system_menu(appearance, &locale, cli.snapshot),
+        Mode::AppMenu(key, anchor_x) => {
+            system_menu::run_app_menu(&key, anchor_x, appearance, &locale, cli.snapshot)
+        }
         Mode::About => system_menu::run_about(appearance, &locale, cli.snapshot),
         Mode::ControlCenter => {
             control_center::run_control_center(appearance, &locale, cli.snapshot)

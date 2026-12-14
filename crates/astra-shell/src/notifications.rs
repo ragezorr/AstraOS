@@ -276,7 +276,7 @@ impl History {
 struct Shared {
     history: Mutex<History>,
     timer: Condvar,
-    on_count: Box<dyn Fn(usize) + Send + Sync>,
+    on_count: Box<dyn Fn(usize, bool) + Send + Sync>,
 }
 
 #[derive(Clone)]
@@ -286,9 +286,10 @@ impl Store {
     fn update<R>(&self, f: impl FnOnce(&mut History) -> R) -> R {
         let mut state = self.0.history.lock().unwrap();
         let before = state.entries.len();
+        let before_dnd = state.dnd;
         let result = f(&mut state);
-        if before != state.entries.len() {
-            (self.0.on_count)(state.entries.len());
+        if before != state.entries.len() || before_dnd != state.dnd {
+            (self.0.on_count)(state.entries.len(), state.dnd);
         }
         self.0.timer.notify_one();
         result
@@ -312,9 +313,10 @@ impl Store {
                 continue;
             }
             let before = state.entries.len();
+            let before_dnd = state.dnd;
             let (changed, expired) = state.close(now);
-            if before != state.entries.len() {
-                on_count(state.entries.len());
+            if before != state.entries.len() || before_dnd != state.dnd {
+                on_count(state.entries.len(), state.dnd);
             }
             drop(state);
             for id in expired {
@@ -600,7 +602,7 @@ impl Center {
     async fn changed(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 }
 
-pub fn start(on_count: impl Fn(usize) + Send + Sync + 'static) -> zbus::Result<Connection> {
+pub fn start(on_count: impl Fn(usize, bool) + Send + Sync + 'static) -> zbus::Result<Connection> {
     let store = Store(Arc::new(Shared {
         history: Mutex::default(),
         timer: Condvar::new(),

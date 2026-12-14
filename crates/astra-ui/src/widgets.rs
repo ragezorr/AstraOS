@@ -1225,6 +1225,28 @@ pub enum MenuPlacement {
     Right,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct MenuMetrics {
+    min_width: i32,
+    row_height: i32,
+    padding: i32,
+    edge_margin: i32,
+}
+
+const BUTTON_MENU: MenuMetrics = MenuMetrics {
+    min_width: 216,
+    row_height: 32,
+    padding: 6,
+    edge_margin: 6,
+};
+const COMPACT_MENU: MenuMetrics = MenuMetrics {
+    min_width: 192,
+    row_height: 26,
+    padding: 5,
+    edge_margin: 8,
+};
+const MENU_SEPARATOR_HEIGHT: i32 = 9;
+
 #[derive(Debug)]
 pub struct MenuState {
     pub open: bool,
@@ -1233,6 +1255,7 @@ pub struct MenuState {
     pub highlighted: Option<usize>,
     pub pointer: Option<(i32, i32)>,
     placement: MenuPlacement,
+    metrics: MenuMetrics,
     open_anim: AnimatedValue,
 }
 
@@ -1245,6 +1268,7 @@ impl Default for MenuState {
             highlighted: None,
             pointer: None,
             placement: MenuPlacement::Auto,
+            metrics: BUTTON_MENU,
             open_anim: AnimatedValue::new(0.0),
         }
     }
@@ -1252,11 +1276,11 @@ impl Default for MenuState {
 
 impl MenuState {
     pub fn open_at(&mut self, anchor: Rect, items: Vec<MenuItem>) {
-        self.open_inner(anchor, items, MenuPlacement::Auto);
+        self.open_inner(anchor, items, MenuPlacement::Auto, BUTTON_MENU);
     }
 
     pub fn open_at_settled(&mut self, anchor: Rect, items: Vec<MenuItem>) {
-        self.open_inner(anchor, items, MenuPlacement::Auto);
+        self.open_at(anchor, items);
     }
 
     pub fn open_context_at(
@@ -1266,14 +1290,21 @@ impl MenuState {
         placement: MenuPlacement,
         _reduced_motion: bool,
     ) {
-        self.open_inner(anchor, items, placement);
+        self.open_inner(anchor, items, placement, COMPACT_MENU);
     }
 
-    fn open_inner(&mut self, anchor: Rect, items: Vec<MenuItem>, placement: MenuPlacement) {
+    fn open_inner(
+        &mut self,
+        anchor: Rect,
+        items: Vec<MenuItem>,
+        placement: MenuPlacement,
+        metrics: MenuMetrics,
+    ) {
         // Never pre-highlight an item on mouse open; keyboard Up/Down picks the first/last enabled item.
         self.highlighted = None;
         self.anchor = anchor;
         self.placement = placement;
+        self.metrics = metrics;
         self.items = items;
         self.open = true;
         // All menus open instantaneously with no slide/scale/fade delay.
@@ -1467,7 +1498,7 @@ pub fn draw_select(
 }
 
 pub fn menu_bounds(canvas: &Canvas<'_>, anchor: Rect, items: &[MenuItem]) -> Rect {
-    placed_menu_bounds(canvas, anchor, items, MenuPlacement::Auto)
+    placed_menu_bounds(canvas, anchor, items, MenuPlacement::Auto, BUTTON_MENU)
 }
 
 fn placed_menu_bounds(
@@ -1475,10 +1506,11 @@ fn placed_menu_bounds(
     anchor: Rect,
     items: &[MenuItem],
     placement: MenuPlacement,
+    metrics: MenuMetrics,
 ) -> Rect {
     let (win_w, win_h) = canvas.logical_size();
     let has_gutter = items.iter().any(|item| item.checked || item.icon.is_some());
-    let extra_w = if has_gutter { 52 } else { 32 };
+    let extra_w = if has_gutter { 38 } else { 20 } + metrics.padding * 2;
     let max_label = items
         .iter()
         .map(|item| {
@@ -1490,10 +1522,16 @@ fn placed_menu_bounds(
             label_w + shortcut_w + extra_w
         })
         .max()
-        .unwrap_or(192);
-    let width = max_label.max(192).max(anchor.2).min((win_w - 16).max(120));
+        .unwrap_or(metrics.min_width);
+    let margin = metrics.edge_margin;
+    let width = max_label
+        .max(metrics.min_width)
+        .max(anchor.2)
+        .min((win_w - 2 * margin).max(1));
     let sep_count = items.iter().filter(|i| i.separator_before).count() as i32;
-    let height = 10 + (items.len() as i32) * 26 + sep_count * 9;
+    let height = 2 * metrics.padding
+        + (items.len() as i32) * metrics.row_height
+        + sep_count * MENU_SEPARATOR_HEIGHT;
 
     if placement != MenuPlacement::Auto {
         let (x, y) = match placement {
@@ -1502,23 +1540,23 @@ fn placed_menu_bounds(
             _ => (anchor.0 + anchor.2 + 4, anchor.1 + (anchor.3 - height) / 2),
         };
         return Rect(
-            x.clamp(8, (win_w - width - 8).max(8)),
-            y.clamp(8, (win_h - height - 8).max(8)),
+            x.clamp(margin, (win_w - width - margin).max(margin)),
+            y.clamp(margin, (win_h - height - margin).max(margin)),
             width,
-            height.min((win_h - 16).max(40)),
+            height.min((win_h - margin * 2).max(1)),
         );
     }
 
-    let x = anchor.0.clamp(8, (win_w - width - 8).max(8));
+    let x = anchor.0.clamp(margin, (win_w - width - margin).max(margin));
     let below_y = anchor.1 + anchor.3 + 4;
-    let y = if below_y + height <= win_h - 8 {
+    let y = if below_y + height <= win_h - margin {
         below_y
-    } else if anchor.1 - 4 - height >= 8 {
+    } else if anchor.1 - 4 - height >= margin {
         anchor.1 - 4 - height
     } else {
-        (win_h - height - 8).max(8)
+        (win_h - height - margin).max(margin)
     };
-    Rect(x, y, width, height.min((win_h - 16).max(40)))
+    Rect(x, y, width, height.min((win_h - margin * 2).max(1)))
 }
 
 pub fn draw_menu(
@@ -1534,7 +1572,16 @@ pub fn draw_menu(
         refraction: true,
         ..popover_style(Metrics::RADIUS_MENU, state.pointer, theme, appearance)
     };
-    draw_menu_with_style(canvas, a11y, base_id, state, theme, style, None)
+    draw_menu_with_style(
+        canvas,
+        a11y,
+        base_id,
+        state,
+        theme,
+        style,
+        state.metrics,
+        None,
+    )
 }
 
 pub fn draw_panel_menu(
@@ -1565,6 +1612,7 @@ pub fn draw_panel_menu_with_glass(
         state,
         theme,
         style,
+        COMPACT_MENU,
         Some((appearance, compositor_glass)),
     )
 }
@@ -1627,7 +1675,7 @@ pub fn draw_dock_menu_with_glass(
     appearance: Appearance,
     compositor_glass: bool,
 ) -> Option<DockMenuLayout> {
-    const ROW_HEIGHT: i32 = 26;
+    const ROW_HEIGHT: i32 = COMPACT_MENU.row_height;
     const SEPARATOR_HEIGHT: i32 = 12;
     const MINIMUM_ROW_WIDTH: i32 = 158;
     const CONTENT_MARGIN: i32 = 5;
@@ -1912,6 +1960,7 @@ pub fn draw_dock_menu_with_glass(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_menu_with_style(
     canvas: &mut Canvas<'_>,
     a11y: &mut A11yTree,
@@ -1919,6 +1968,7 @@ fn draw_menu_with_style(
     state: &MenuState,
     theme: Theme,
     style: GlassStyle,
+    metrics: MenuMetrics,
     liquid_glass: Option<(Appearance, bool)>,
 ) -> Option<(Rect, Vec<Rect>)> {
     if !state.is_visible() || state.items.is_empty() {
@@ -1928,7 +1978,7 @@ fn draw_menu_with_style(
     if p <= 0.005 {
         return None;
     }
-    let target = placed_menu_bounds(canvas, state.anchor, &state.items, state.placement);
+    let target = placed_menu_bounds(canvas, state.anchor, &state.items, state.placement, metrics);
     let bounds = if state.placement == MenuPlacement::Auto && p < 0.999 {
         let opens_above = target.1 + target.3 <= state.anchor.1 + 2;
         let align_right = state.anchor.0 > target.0 + target.2 / 2;
@@ -1981,16 +2031,21 @@ fn draw_menu_with_style(
 
     let mut row_rects = Vec::with_capacity(state.items.len());
     canvas.with_clip(bounds.inset(0, 2), |canvas| {
-        let mut y = bounds.1 + 5;
+        let mut y = bounds.1 + metrics.padding;
         for (idx, item) in state.items.iter().enumerate() {
             if item.separator_before {
                 let sa = (if dark { 34.0 } else { 28.0 } * content_p).round() as u8;
                 if sa > 0 {
                     canvas.alpha_fill(Rect(bounds.0 + 13, y + 4, bounds.2 - 26, 1), sep_col, sa);
                 }
-                y += 9;
+                y += MENU_SEPARATOR_HEIGHT;
             }
-            let row = Rect(bounds.0 + 5, y, bounds.2 - 10, 26);
+            let row = Rect(
+                bounds.0 + metrics.padding,
+                y,
+                (bounds.2 - 2 * metrics.padding).max(0),
+                metrics.row_height,
+            );
             let highlighted = state.highlighted == Some(idx) && !item.disabled;
 
             if highlighted {
@@ -2010,7 +2065,7 @@ fn draw_menu_with_style(
                 };
                 if item.checked {
                     canvas.icon(
-                        Rect(row.0 + 7, row.1 + 5, 16, 16),
+                        Rect(row.0 + 7, row.1 + (metrics.row_height - 16) / 2, 16, 16),
                         UiIcon::Check,
                         if highlighted {
                             theme.on_accent
@@ -2020,7 +2075,7 @@ fn draw_menu_with_style(
                     );
                 } else if let Some(icon) = item.icon {
                     canvas.icon(
-                        Rect(row.0 + 7, row.1 + 5, 16, 16),
+                        Rect(row.0 + 7, row.1 + (metrics.row_height - 16) / 2, 16, 16),
                         icon,
                         if highlighted {
                             theme.on_accent
@@ -2077,7 +2132,7 @@ fn draw_menu_with_style(
                 invalid: false,
             });
             row_rects.push(row);
-            y += 26;
+            y += metrics.row_height;
         }
     });
 
@@ -3327,18 +3382,61 @@ pub const PANEL_HEIGHT: i32 = Metrics::CONTROL_COMPACT + 2;
 pub struct PanelStyle {
     theme: Theme,
     opaque: bool,
+    shadow_alpha: u8,
 }
 
 impl PanelStyle {
+    pub const STATUS_GAP: i32 = 2;
+    pub const CLOCK_GAP: i32 = 6;
+
     pub fn new(appearance: Appearance) -> Self {
+        Self::for_backdrop(appearance, false, 0)
+    }
+
+    pub fn for_backdrop(appearance: Appearance, is_light: bool, shadow_alpha: u8) -> Self {
         Self {
-            // Stock wallpaper has a dark upper edge in both window themes.
             theme: if appearance.reduced_transparency {
                 Theme::for_mode(appearance.mode)
+            } else if is_light {
+                Theme::light()
             } else {
                 Theme::dark()
             },
             opaque: appearance.reduced_transparency,
+            shadow_alpha: if appearance.reduced_transparency {
+                0
+            } else {
+                shadow_alpha
+            },
+        }
+    }
+
+    pub fn for_group(
+        appearance: Appearance,
+        light_mask: u32,
+        dark_mask: u32,
+        span: u32,
+    ) -> Self {
+        if appearance.reduced_transparency {
+            return Self::for_backdrop(appearance, false, 0);
+        }
+        let span = if span == 0 { u32::MAX } else { span };
+        let total = span.count_ones();
+        let light_hits = (light_mask & span).count_ones();
+        let dark_hits = (dark_mask & span).count_ones();
+        if light_hits == total {
+            Self::for_backdrop(appearance, true, 0)
+        } else if dark_hits == total {
+            Self::for_backdrop(appearance, false, 0)
+        } else if light_hits == 0 {
+            Self::for_backdrop(appearance, false, 56)
+        } else if dark_hits == 0 && light_hits * 2 >= total {
+            Self::for_backdrop(appearance, true, 0)
+        } else if dark_hits == 0 {
+            Self::for_backdrop(appearance, false, 68)
+        } else {
+            // High-contrast split behind a single group: keep unified white ink with a soft shadow.
+            Self::for_backdrop(appearance, false, 185)
         }
     }
 
@@ -3349,17 +3447,23 @@ impl PanelStyle {
     }
 
     pub fn draw_label(self, canvas: &mut Canvas<'_>, bounds: Rect, text: &str) {
-        self.draw_label_with_ink(canvas, bounds, text, self.theme.text);
+        self.draw_label_with_ink(canvas, bounds, text, self.theme.text, false);
     }
 
-    fn draw_label_with_ink(self, canvas: &mut Canvas<'_>, bounds: Rect, text: &str, ink: Color) {
-        if !self.opaque {
-            for offset in [-1, 1] {
-                let shadow = Rect(bounds.0, bounds.1 + offset, bounds.2, bounds.3);
-                canvas.label(shadow, text, Metrics::FONT_SECONDARY, self.theme.background);
-            }
-        }
-        canvas.label(bounds, text, Metrics::FONT_SECONDARY, ink);
+    fn draw_label_with_ink(
+        self,
+        canvas: &mut Canvas<'_>,
+        bounds: Rect,
+        text: &str,
+        ink: Color,
+        bold: bool,
+    ) {
+        let face = if bold {
+            Face::InterfaceSemibold
+        } else {
+            Face::InterfaceMedium
+        };
+        canvas.label_with_face(bounds, text, face, Metrics::FONT_SECONDARY, ink);
     }
 }
 
@@ -3371,29 +3475,61 @@ pub struct PanelItemSpec<'a> {
     pub active: bool,
     pub label_before_icon: bool,
     pub badge_label: bool,
+    pub bold: bool,
+    pub dnd: bool,
+    pub badge_count: usize,
     pub state: ControlState,
 }
 
+fn panel_badge_count_width(canvas: &Canvas<'_>, count: usize) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    let text = count.to_string();
+    (canvas.measure_text(&text, Face::InterfaceSemibold, 11) + 10).max(16)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn panel_item_content_width(
-    canvas: &mut Canvas<'_>,
+    canvas: &Canvas<'_>,
     label: Option<&str>,
     icon: Option<UiIcon>,
     badge_label: bool,
+    bold: bool,
+    dnd: bool,
+    badge_count: usize,
 ) -> i32 {
+    let face = if bold {
+        Face::InterfaceSemibold
+    } else {
+        Face::InterfaceMedium
+    };
     let label_width = label.map_or(0, |text| {
         if badge_label {
-            canvas.measure_text(text, Face::Interface, 10) + 8
+            canvas.measure_text(text, Face::InterfaceSemibold, 11) + 9
         } else {
-            canvas.measure_text(text, Face::Interface, Metrics::FONT_SECONDARY)
+            canvas.measure_text(text, face, Metrics::FONT_SECONDARY)
         }
     });
     let icon_width = icon.map_or(0, UiIcon::logical_width);
-    let gap = if label.is_some() && icon.is_some() {
+    let icon_gap = if label.is_some() && icon.is_some() {
         Metrics::SPACE_XS
     } else {
         0
     };
-    label_width + icon_width + gap
+    let dnd_width = if dnd { UiIcon::Moon.logical_width() } else { 0 };
+    let dnd_gap = if dnd && (badge_count > 0 || label.is_some()) {
+        Metrics::SPACE_XS
+    } else {
+        0
+    };
+    let count_width = panel_badge_count_width(canvas, badge_count);
+    let count_gap = if badge_count > 0 && label.is_some() {
+        6
+    } else {
+        0
+    };
+    label_width + icon_width + icon_gap + dnd_width + dnd_gap + count_width + count_gap
 }
 
 pub fn panel_item_width(canvas: &mut Canvas<'_>, label: Option<&str>, icon: Option<UiIcon>) -> i32 {
@@ -3406,12 +3542,24 @@ pub fn panel_item_width_ex(
     icon: Option<UiIcon>,
     badge_label: bool,
 ) -> i32 {
-    let pad = if label.is_none() && icon.is_some() {
+    panel_item_width_full(canvas, label, icon, badge_label, false, false, 0)
+}
+
+pub fn panel_item_width_full(
+    canvas: &Canvas<'_>,
+    label: Option<&str>,
+    icon: Option<UiIcon>,
+    badge_label: bool,
+    bold: bool,
+    dnd: bool,
+    badge_count: usize,
+) -> i32 {
+    let pad = if badge_label || (label.is_none() && icon.is_some()) {
         14
     } else {
         Metrics::SPACE_MD
     };
-    (panel_item_content_width(canvas, label, icon, badge_label) + pad)
+    (panel_item_content_width(canvas, label, icon, badge_label, bold, dnd, badge_count) + pad)
         .max(Metrics::CONTROL_COMPACT + 2)
 }
 
@@ -3423,9 +3571,8 @@ pub fn draw_panel_item(
     style: PanelStyle,
 ) {
     let theme = style.theme;
-    // Horizontal rounded-rectangle highlight (not a circle).
     let capsule = bounds.inset(0, 3);
-    let radius = 6;
+    let radius = capsule.3 / 2;
     if !spec.state.disabled {
         let alpha = if spec.active {
             if theme.is_dark() { 54 } else { 36 }
@@ -3449,61 +3596,94 @@ pub fn draw_panel_item(
     } else {
         theme.text
     };
-    let content_width = panel_item_content_width(canvas, spec.label, spec.icon, spec.badge_label);
-    let mut x = bounds.0 + (bounds.2 - content_width) / 2;
+    let content_width = panel_item_content_width(
+        canvas,
+        spec.label,
+        spec.icon,
+        spec.badge_label,
+        spec.bold,
+        spec.dnd,
+        spec.badge_count,
+    );
+    let x_offset = (bounds.2 - content_width) / 2;
 
-    let draw_icon_part = |canvas: &mut Canvas<'_>, x: &mut i32, icon: UiIcon| {
-        let iw = icon.logical_width();
-        let ih = Metrics::ICON_SMALL;
-        let y = bounds.1 + (bounds.3 - ih) / 2;
-        if !style.opaque {
-            canvas.icon(Rect(*x, y + 1, iw, ih), icon, theme.background);
+    canvas.draw_with_soft_shadow(bounds, 2, 1, style.shadow_alpha, |canvas, ox, oy| {
+        let b = Rect(ox, oy, bounds.2, bounds.3);
+        let mut x = b.0 + x_offset;
+
+        let draw_icon_part = |canvas: &mut Canvas<'_>, x: &mut i32, icon: UiIcon| {
+            let iw = icon.logical_width();
+            let icon_bounds = Rect(*x, b.1, iw, b.3);
+            canvas.icon(icon_bounds, icon, ink);
+            *x += iw + Metrics::SPACE_XS;
+        };
+
+        let draw_label_part = |canvas: &mut Canvas<'_>, x: &mut i32, label: &str| {
+            if spec.badge_label {
+                let text_w = canvas.measure_text(label, Face::InterfaceSemibold, 11);
+                let bw = text_w + 9;
+                let bh = 16;
+                let by = b.1 + (b.3 - bh) / 2;
+                let badge = Rect(*x, by, bw, bh);
+                canvas.alpha_stroke_rounded(badge, 4, 1, ink, 215);
+                canvas.text_centered(badge, label, Face::InterfaceSemibold, 11, ink);
+                *x += bw + Metrics::SPACE_XS;
+            } else {
+                let face = if spec.bold {
+                    Face::InterfaceSemibold
+                } else {
+                    Face::InterfaceMedium
+                };
+                let lw = canvas.measure_text(label, face, Metrics::FONT_SECONDARY);
+                let avail = (b.0 + b.2 - *x).max(0);
+                style.draw_label_with_ink(canvas, Rect(*x, b.1, avail, b.3), label, ink, spec.bold);
+                *x += lw + Metrics::SPACE_XS;
+            }
+        };
+
+        if spec.dnd {
+            let mw = UiIcon::Moon.logical_width();
+            canvas.icon(Rect(x, b.1, mw, b.3), UiIcon::Moon, ink);
+            x += mw + Metrics::SPACE_XS;
         }
-        canvas.icon(Rect(*x, y, iw, ih), icon, ink);
-        *x += iw + Metrics::SPACE_XS;
-    };
-
-    let draw_label_part = |canvas: &mut Canvas<'_>, x: &mut i32, label: &str| {
-        if spec.badge_label {
-            let text_w = canvas.measure_text(label, Face::Interface, 10);
-            let bw = text_w + 8;
-            let bh = 13;
-            let by = bounds.1 + (bounds.3 - bh) / 2;
-            let badge = Rect(*x, by, bw, bh);
-            if !style.opaque {
-                canvas.stroke_rounded(
-                    Rect(badge.0, badge.1 + 1, badge.2, badge.3),
-                    3,
-                    1,
-                    theme.background,
+        if spec.badge_count > 0 {
+            let count_str = spec.badge_count.to_string();
+            let pw = panel_badge_count_width(canvas, spec.badge_count);
+            let ph = 16;
+            let py = b.1 + (b.3 - ph) / 2;
+            let pill = Rect(x, py, pw, ph);
+            if spec.dnd {
+                canvas.alpha_rounded(pill, ph / 2, ink, 52);
+                canvas.text_centered(pill, &count_str, Face::InterfaceSemibold, 11, ink);
+            } else {
+                canvas.rounded(pill, ph / 2, theme.accent);
+                canvas.text_centered(
+                    pill,
+                    &count_str,
+                    Face::InterfaceSemibold,
+                    11,
+                    Color(255, 255, 255),
                 );
             }
-            canvas.stroke_rounded(badge, 3, 1, ink);
-            canvas.text_centered(badge, label, Face::Interface, 10, ink);
-            *x += bw + Metrics::SPACE_XS;
-        } else {
-            let lw = canvas.measure_text(label, Face::Interface, Metrics::FONT_SECONDARY);
-            let avail = (bounds.0 + bounds.2 - *x).max(0);
-            style.draw_label_with_ink(canvas, Rect(*x, bounds.1, avail, bounds.3), label, ink);
-            *x += lw + Metrics::SPACE_XS;
+            x += pw + 6;
         }
-    };
 
-    if spec.label_before_icon {
-        if let Some(label) = spec.label {
-            draw_label_part(canvas, &mut x, label);
+        if spec.label_before_icon {
+            if let Some(label) = spec.label {
+                draw_label_part(canvas, &mut x, label);
+            }
+            if let Some(icon) = spec.icon {
+                draw_icon_part(canvas, &mut x, icon);
+            }
+        } else {
+            if let Some(icon) = spec.icon {
+                draw_icon_part(canvas, &mut x, icon);
+            }
+            if let Some(label) = spec.label {
+                draw_label_part(canvas, &mut x, label);
+            }
         }
-        if let Some(icon) = spec.icon {
-            draw_icon_part(canvas, &mut x, icon);
-        }
-    } else {
-        if let Some(icon) = spec.icon {
-            draw_icon_part(canvas, &mut x, icon);
-        }
-        if let Some(label) = spec.label {
-            draw_label_part(canvas, &mut x, label);
-        }
-    }
+    });
     a11y.push(A11yNode {
         id: spec.id,
         role: Role::Button,
@@ -6614,6 +6794,35 @@ mod tests {
     }
 
     #[test]
+    fn translucent_panel_uses_backdrop_contrast_in_both_window_themes() {
+        for mode in [crate::ThemeMode::Light, crate::ThemeMode::Dark] {
+            let appearance = Appearance {
+                mode,
+                ..Appearance::default()
+            };
+            for (backdrop, light) in [(Color(255, 255, 255), true), (Color(17, 22, 29), false)] {
+                let style = PanelStyle::for_backdrop(appearance, light, 0);
+                assert!(style.theme.text.contrast_ratio(backdrop) >= 4.5);
+                assert_ne!(style.theme.is_dark(), light);
+                let opaque = PanelStyle::for_backdrop(
+                    Appearance {
+                        reduced_transparency: true,
+                        ..appearance
+                    },
+                    light,
+                    145,
+                );
+                assert_eq!(opaque.theme.text, Theme::for_mode(mode).text);
+                assert_eq!(opaque.shadow_alpha, 0);
+
+                let split = PanelStyle::for_group(appearance, 0x0000_ffff, 0xffff_0000, u32::MAX);
+                assert!(split.theme.is_dark());
+                assert!(split.shadow_alpha > 100);
+            }
+        }
+    }
+
+    #[test]
     fn focus_manager_tabs_skips_disabled_and_restores_after_trap() {
         let mut fm = FocusManager::default();
         fm.begin_frame();
@@ -6673,6 +6882,49 @@ mod tests {
     }
 
     #[test]
+    fn status_popover_keeps_text_and_focus_visible_over_wallpapers() {
+        for (mode, pressed_tint, pressed_alpha) in [
+            (crate::ThemeMode::Light, Color(0, 0, 0), 32),
+            (crate::ThemeMode::Dark, Color(255, 255, 255), 50),
+        ] {
+            let theme = Theme::for_status_popover(mode);
+            let appearance = Appearance {
+                mode,
+                ..Appearance::default()
+            };
+            for wallpaper in [Color(0, 0, 0), Color(255, 255, 255), Color(18, 116, 255)] {
+                let surface = render_offscreen(240, 180, 1, |canvas| {
+                    canvas.alpha_fill(Rect(0, 0, 240, 180), wallpaper, 255);
+                    draw_popover(
+                        canvas,
+                        &mut A11yTree::default(),
+                        Rect(24, 24, 192, 132),
+                        &PopoverSpec {
+                            id: WidgetId(1),
+                            name: "Sound",
+                            pointer: None,
+                        },
+                        theme,
+                        appearance,
+                    );
+                })
+                .unwrap();
+                let center = (90 * 240 + 120) * 4;
+                let body = Color(
+                    surface.pixels[center + 2],
+                    surface.pixels[center + 1],
+                    surface.pixels[center],
+                );
+                let pressed = body.mix(pressed_tint, pressed_alpha);
+                assert!(theme.text.contrast_ratio(pressed) >= 4.5);
+                assert!(theme.secondary.contrast_ratio(pressed) >= 4.5);
+                assert!(theme.accent.contrast_ratio(pressed) >= 3.0);
+                assert!(theme.on_accent.contrast_ratio(theme.accent) >= 3.0);
+            }
+        }
+    }
+
+    #[test]
     fn menu_clamps_inside_window_and_skips_disabled_items() {
         let items = vec![
             MenuItem {
@@ -6719,10 +6971,28 @@ mod tests {
         assert_eq!(menu.selected_item().map(|i| i.id), Some(3));
 
         let surface = render_offscreen(800, 600, 1, |canvas| {
-            let bounds = menu_bounds(canvas, Rect(700, 560, 220, 32), &items);
+            let anchor = Rect(700, 560, 28, 1);
+            let bounds = menu_bounds(canvas, anchor, &items);
             assert!(bounds.0 + bounds.2 <= 800);
             assert!(bounds.1 + bounds.3 <= 600);
             assert!(bounds.1 < 560, "menu should flip above bottom-edge anchor");
+
+            let appearance = Appearance::default();
+            let theme = Theme::for_mode(appearance.mode);
+            let mut a11y = A11yTree::default();
+            menu.open_at(anchor, items.clone());
+            let (button_bounds, button_rows) =
+                draw_menu(canvas, &mut a11y, WidgetId(1), &menu, theme, appearance).unwrap();
+            assert_eq!(button_bounds, bounds);
+            assert_eq!(button_bounds.2, 216);
+            assert!(button_rows.iter().all(|row| row.3 == 32));
+
+            menu.open_context_at(anchor, items, MenuPlacement::Auto, false);
+            let (context_bounds, context_rows) =
+                draw_menu(canvas, &mut a11y, WidgetId(1), &menu, theme, appearance).unwrap();
+            assert_eq!(context_bounds.2, 192);
+            assert!(context_rows.iter().all(|row| row.3 == 26));
+            assert!(context_bounds.1 + context_bounds.3 < anchor.1);
         })
         .unwrap();
         assert_eq!(surface.width, 800);

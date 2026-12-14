@@ -21,7 +21,7 @@ pub struct Battery {
 
 impl Battery {
     pub fn icon(self) -> UiIcon {
-        UiIcon::Battery(self.percent, self.state == ChargeState::Charging)
+        UiIcon::BatteryWithLevel(self.percent, self.state == ChargeState::Charging)
     }
 
     pub fn on_ac_power(self) -> bool {

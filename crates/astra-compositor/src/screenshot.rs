@@ -34,10 +34,24 @@ pub struct PendingScreenshot {
 }
 
 pub(crate) struct CapturedFrame {
-    width: u32,
-    height: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
     pixels: Vec<u8>,
     is_rgba: bool,
+}
+
+impl CapturedFrame {
+    pub(crate) fn color_at(&self, x: u32, y: u32) -> astra_ui::Color {
+        let index = ((y as usize * self.width as usize) + x as usize) * 4;
+        let first = self.pixels[index];
+        let green = self.pixels[index + 1];
+        let third = self.pixels[index + 2];
+        if self.is_rgba {
+            astra_ui::Color(first, green, third)
+        } else {
+            astra_ui::Color(third, green, first)
+        }
+    }
 }
 
 pub(crate) trait ScreenshotRenderer: RoundedWindowRenderer {

@@ -33,7 +33,7 @@ uniform float glass_profile;
 uniform float glass_displacement;
 uniform float glass_chroma;
 uniform float glass_saturation;
-uniform float glass_rim;
+uniform vec2 glass_rim; // Upper and lower edge strength.
 uniform vec4 glass_tint;
 // (edge: 0=none, 1=bottom, 2=left, 3=right; pos_px along edge; width_px; length_px)
 uniform vec4 bubble_arrow;
@@ -278,9 +278,11 @@ void main() {
     }
 
     // Crisp rim hairline, headroom-clamped inner glow, and subtle outer edge shade.
-    if (glass_rim > 0.001) {
+    if (max(glass_rim.x, glass_rim.y) > 0.001) {
         vec2 outward = outward_at(inside_lens(p, half_size, radius), half_size, radius);
-        float lit = abs(outward.y) * mix(1.0, 0.35, 0.5 + 0.5 * outward.y);
+        float toward_bottom = 0.5 + 0.5 * outward.y;
+        float lit = abs(outward.y) * mix(glass_rim.x, glass_rim.y * 0.35, toward_bottom);
+        float rim_strength = mix(glass_rim.x, glass_rim.y, toward_bottom);
         float inset = -sd_shape;
         float px_scale = max(1.0, output_scale);
         float lit_w = max(0.75 * px_scale, 1.0);
@@ -290,11 +292,11 @@ void main() {
         float glow = exp(-max(inset - lit_start - lit_w, 0.0) / (1.7 * px_scale))
                    * clamp(inset + 0.5 - lit_start, 0.0, 1.0);
         float headroom = 1.0 - smoothstep(0.88, 1.0, dot(color, vec3(0.2126, 0.7152, 0.0722)));
-        color += glass_rim * lit * headroom * 0.075 * glow;
-        color = 1.0 - (1.0 - color) * (1.0 - glass_rim * lit * 0.43 * hairline);
+        color += lit * headroom * 0.075 * glow;
+        color = 1.0 - (1.0 - color) * (1.0 - lit * 0.43 * hairline);
         float shade = (0.3 + 0.7 * outward.x * outward.x)
                     * (1.0 - smoothstep(shade_w - 0.5, shade_w + 0.5, inset));
-        color = mix(color, color * (1.0 - 0.1 * glass_rim) - 0.05 * glass_rim, shade);
+        color = mix(color, color * (1.0 - 0.1 * rim_strength) - 0.05 * rim_strength, shade);
         color = clamp(color, 0.0, 1.0);
     }
 

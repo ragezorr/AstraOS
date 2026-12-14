@@ -24,6 +24,7 @@ use crate::{
     AppResult, CalloopData,
     cursor::CursorCache,
     dock_glass::{GlassCache, OutputElement, insert_backdrop, insert_overlay_backdrop},
+    panel_contrast::PanelContrast,
     rounded_window::{RoundedWindowCache, build_scene_elements},
     screenshot::fulfill_pending_screenshot,
     state::{BACKGROUND, build_wallpaper_buffer},
@@ -51,6 +52,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
     let mut tracker = OutputDamageTracker::from_output(&output);
     let mut dock_glass = GlassCache::default();
     let mut overlay_glass = GlassCache::default();
+    let mut panel_contrast = PanelContrast::default();
     let mut rounded_windows = RoundedWindowCache::default();
     let mut cursor_cache = CursorCache::default();
     let wallpaper_size = (640, 360).into();
@@ -103,6 +105,13 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
         .unwrap_or_else(std::time::Instant::now);
     let mut deferred_frame_deadline: Option<std::time::Instant> = None;
     while data.state.running {
+        if !data.state.lock_active
+            && panel_contrast
+                .deadline
+                .is_some_and(|deadline| deadline <= std::time::Instant::now())
+        {
+            data.state.needs_redraw = true;
+        }
         if let Some(deadline) = deferred_frame_deadline
             && std::time::Instant::now() >= deadline
         {
@@ -186,6 +195,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                     {
                         elements.push(OutputElement::Memory(background));
                     }
+                    panel_contrast.update(&mut data.state, renderer, &output, &elements);
                     insert_backdrop(
                         renderer,
                         &mut dock_glass,
@@ -236,7 +246,15 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                 deferred_frame_deadline = Some(last_frame_sent + frame_interval);
             }
         }
+        let panel_deadline = if data.state.lock_active {
+            None
+        } else {
+            panel_contrast.deadline
+        };
         let timeout = deferred_frame_deadline
+            .into_iter()
+            .chain(panel_deadline)
+            .min()
             .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
         event_loop.dispatch(timeout, data)?;
         data.update_clients()?;

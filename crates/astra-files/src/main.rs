@@ -15,11 +15,11 @@ use std::{
 use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, Action, AlertKind, App, Appearance, ButtonSpec, ButtonVariant, Canvas, Color,
-    ControlSize, ControlState, DialogSpec, Event, Face, KeyEvent, Keysym, MenuItem, MenuState,
-    Metrics, ModalSpec, Modifiers, PathBarItem, Pointer, ProgressSpec, Rect, ScrollState,
-    SearchFieldSpec, SidebarGroup, SidebarItem, SidebarSpec, SidebarStyle, TextFieldSpec,
-    TextInputState, TextKeyResult, Theme, ThemeMode, ToolbarItemSpec, UiIcon, WidgetId,
-    WindowControlsSpec, WindowOptions, WindowSidebar,
+    ControlSize, ControlState, DialogSpec, Event, Face, KeyEvent, Keysym, MenuItem, MenuPlacement,
+    MenuState, Metrics, ModalSpec, Modifiers, PathBarItem, Pointer, ProgressSpec, Rect,
+    ScrollState, SearchFieldSpec, SidebarGroup, SidebarItem, SidebarSpec, SidebarStyle,
+    TextFieldSpec, TextInputState, TextKeyResult, Theme, ThemeMode, ToolbarItemSpec, UiIcon,
+    WidgetId, WindowControlsSpec, WindowOptions, WindowSidebar,
     channel::{self, Sender},
     draw_alert, draw_button, draw_dialog, draw_menu, draw_modal, draw_path_bar, draw_progress,
     draw_scroll_edge, draw_scrollbar, draw_search_field, draw_sidebar, draw_text_field,
@@ -84,6 +84,7 @@ const ACT_DELETE_PERM: u32 = 9;
 const ACT_EMPTY_TRASH: u32 = 10;
 const ACT_REFRESH: u32 = 11;
 const ACT_HIDDEN: u32 = 12;
+const ACT_FOLDER_TERMINAL: u32 = 13;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -97,6 +98,13 @@ enum FocusTarget {
     List,
     Search,
     Path,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FilesMenu {
+    Selection,
+    Background,
+    Toolbar,
 }
 
 enum Modal {
@@ -247,6 +255,7 @@ struct CliOptions {
     view: ViewMode,
     open_context_menu: bool,
     open_trash: bool,
+    confirm_empty_trash: bool,
     snapshot_dialog: Option<SnapshotDialog>,
 }
 
@@ -267,6 +276,7 @@ fn parse_cli<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<CliO
         view: ViewMode::List,
         open_context_menu: false,
         open_trash: false,
+        confirm_empty_trash: false,
         snapshot_dialog: None,
     };
     while let Some(arg) = iter.next() {
@@ -313,6 +323,10 @@ fn parse_cli<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<CliO
             }
             "--open-context-menu" => opts.open_context_menu = true,
             "--trash" => opts.open_trash = true,
+            "--confirm-empty-trash" => {
+                opts.open_trash = true;
+                opts.confirm_empty_trash = true;
+            }
             "--snapshot-dialog" => {
                 let value = iter.next().and_then(|arg| arg.into_string().ok());
                 opts.snapshot_dialog = Some(match value.as_deref() {
@@ -372,14 +386,27 @@ fn main() -> ExitCode {
     let (tx, rx) = channel::channel();
     let mut app = FilesApp::new(start, appearance, messages, tx);
     app.view = opts.view;
+    if opts.confirm_empty_trash {
+        app.execute_menu_action(ACT_EMPTY_TRASH);
+    }
 
     if let Some(path) = opts.snapshot {
         if let Some(dialog) = opts.snapshot_dialog {
             app.prepare_snapshot_dialog(dialog);
         }
         if opts.open_context_menu {
-            app.open_context_menu(Rect(480, 210, 1, 1), !app.entries.is_empty());
-            app.menu.set_anim_preview(1.0, 0.0);
+            let item = app
+                .entries
+                .iter()
+                .position(|entry| !entry.is_dir)
+                .or(app.cursor);
+            let target = if let Some(index) = item {
+                app.select_entry(index, false);
+                FilesMenu::Selection
+            } else {
+                FilesMenu::Background
+            };
+            app.open_menu(Rect(480, 210, 1, 1), target);
         }
         let surface = match render_offscreen(WIDTH, HEIGHT, 1, |c| app.draw(c)) {
             Ok(s) => s,
@@ -433,6 +460,7 @@ struct FilesApp {
     columns_preview: RefCell<Option<(PathBuf, bool, Vec<FileEntry>)>>,
     selected: BTreeSet<usize>,
     cursor: Option<usize>,
+    selection_anchor: Option<usize>,
     clipboard: Vec<PathBuf>,
     show_hidden: bool,
     view: ViewMode,
@@ -463,7 +491,7 @@ impl FilesApp {
                     .position(|entry| entry.name == "README.md")
                     .or_else(|| (!self.entries.is_empty()).then_some(0))
                 {
-                    self.selected.insert(index);
+                    self.select_entry(index, false);
                     self.open_rename_modal();
                 }
             }
@@ -475,7 +503,7 @@ impl FilesApp {
                 }));
             }
             SnapshotDialog::EmptyTrash => {
-                self.execute_menu_action(ACT_EMPTY_TRASH);
+                self.show_empty_trash_confirmation();
             }
         }
     }
@@ -504,6 +532,7 @@ impl FilesApp {
             columns_preview: RefCell::new(None),
             selected: BTreeSet::new(),
             cursor: None,
+            selection_anchor: None,
             clipboard: Vec::new(),
             show_hidden: false,
             view: ViewMode::List,
@@ -526,6 +555,16 @@ impl FilesApp {
 
     fn is_in_trash(&self) -> bool {
         self.cwd == trash_files_dir(&self.trash_dir)
+    }
+
+    fn can_empty_trash(&self) -> bool {
+        self.is_in_trash() && self.active_op.is_none() && astra_files::trash_has_items(&self.cwd)
+    }
+
+    fn show_empty_trash_confirmation(&mut self) {
+        self.modal = Some(Modal::EmptyTrash {
+            focus_confirm: false,
+        });
     }
 
     fn places(&self) -> (Vec<PlaceEntry>, Vec<PlaceEntry>) {
@@ -644,6 +683,7 @@ impl FilesApp {
     }
 
     fn reload_dir(&mut self) {
+        self.menu.close();
         if self.is_in_trash() {
             let _ = std::fs::create_dir_all(&self.cwd);
         }
@@ -663,6 +703,7 @@ impl FilesApp {
                 self.entries.clear();
                 self.selected.clear();
                 self.cursor = None;
+                self.selection_anchor = None;
                 let msg = self
                     .messages
                     .get_with_args("files-err-read-dir", &[("detail", &err.to_string())]);
@@ -685,6 +726,7 @@ impl FilesApp {
         }
         self.selected.clear();
         self.cursor = (!self.entries.is_empty()).then_some(0);
+        self.selection_anchor = None;
         self.scroll.get_mut().offset = 0;
         self.columns_preview.borrow_mut().take();
     }
@@ -729,6 +771,25 @@ impl FilesApp {
         }
     }
 
+    fn select_entry(&mut self, index: usize, extend: bool) {
+        let anchor = if extend {
+            self.selection_anchor.or(self.cursor).unwrap_or(index)
+        } else {
+            index
+        };
+        self.selection_anchor = Some(anchor);
+        self.cursor = Some(index);
+        self.selected = (anchor.min(index)..=anchor.max(index)).collect();
+    }
+
+    fn single_entry(&self) -> Option<&FileEntry> {
+        if self.selected.len() > 1 {
+            return None;
+        }
+        self.entries
+            .get(self.selected.first().copied().or(self.cursor)?)
+    }
+
     fn selected_entries(&self) -> Vec<FileEntry> {
         let mut out = Vec::new();
         for &idx in &self.selected {
@@ -746,8 +807,7 @@ impl FilesApp {
     }
 
     fn open_selected(&mut self) {
-        let items = self.selected_entries();
-        let Some(first) = items.first() else {
+        let Some(first) = self.single_entry() else {
             return;
         };
         if first.is_dir {
@@ -760,14 +820,16 @@ impl FilesApp {
         }
     }
 
-    fn open_terminal_here(&mut self) {
-        let dir = self
-            .selected_entries()
-            .first()
-            .filter(|e| e.is_dir)
-            .map(|e| e.path.clone())
-            .unwrap_or_else(|| self.cwd.clone());
-        let cmd = terminal_command_for_dir(&dir);
+    fn open_terminal_here(&mut self, in_selected_folder: bool) {
+        let directory = if in_selected_folder {
+            let Some(folder) = self.single_entry().filter(|entry| entry.is_dir) else {
+                return;
+            };
+            folder.path.as_path()
+        } else {
+            self.cwd.as_path()
+        };
+        let cmd = terminal_command_for_dir(directory);
         if let Err(err) = spawn_detached(cmd) {
             let msg = self
                 .messages
@@ -926,180 +988,136 @@ impl FilesApp {
     }
 
     fn open_rename_modal(&mut self) {
-        let Some(entry) = self.selected_entries().into_iter().next() else {
+        let Some(entry) = self.single_entry() else {
             return;
         };
         let mut input = TextInputState::new(&entry.name, false);
         input.select_all();
         self.modal = Some(Modal::Rename {
-            target: entry.path,
-            original_name: entry.name,
+            target: entry.path.clone(),
+            original_name: entry.name.clone(),
             input,
             error: None,
         });
     }
 
-    fn open_context_menu(&mut self, anchor: Rect, on_item: bool) {
+    fn open_menu(&mut self, anchor: Rect, target: FilesMenu) {
         let in_trash = self.is_in_trash();
-        let items = if on_item && !in_trash {
-            vec![
-                MenuItem {
-                    id: ACT_OPEN,
-                    label: self.messages.get("files-action-open"),
-                    shortcut: Some("Enter".to_owned()),
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: false,
-                },
-                MenuItem {
-                    id: ACT_TERMINAL,
-                    label: self.messages.get("files-action-terminal"),
-                    shortcut: None,
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: false,
-                },
-                MenuItem {
-                    id: ACT_COPY,
-                    label: self.messages.get("files-action-copy"),
-                    shortcut: Some("Ctrl+C".to_owned()),
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: true,
-                },
-                MenuItem {
-                    id: ACT_RENAME,
-                    label: self.messages.get("files-action-rename"),
-                    shortcut: Some("F2".to_owned()),
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: false,
-                },
-                MenuItem {
-                    id: ACT_TRASH,
-                    label: self.messages.get("files-action-trash"),
-                    shortcut: Some("Del".to_owned()),
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: true,
-                },
-            ]
-        } else if on_item && in_trash {
-            vec![
-                MenuItem {
-                    id: ACT_RESTORE,
-                    label: self.messages.get("files-action-restore"),
-                    shortcut: None,
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: false,
-                },
-                MenuItem {
-                    id: ACT_DELETE_PERM,
-                    label: self.messages.get("files-action-delete-perm"),
-                    shortcut: Some("Del".to_owned()),
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: true,
-                },
-            ]
-        } else if in_trash {
-            vec![
-                MenuItem {
-                    id: ACT_REFRESH,
-                    label: self.messages.get("files-action-refresh"),
-                    shortcut: Some("F5".to_owned()),
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: false,
-                },
-                MenuItem {
-                    id: ACT_EMPTY_TRASH,
-                    label: self.messages.get("files-action-empty-trash"),
-                    shortcut: None,
-                    icon: None,
-                    checked: false,
-                    disabled: self.entries.is_empty(),
-                    separator_before: true,
-                },
-            ]
-        } else {
-            vec![
-                MenuItem {
-                    id: ACT_NEW_FOLDER,
-                    label: self.messages.get("files-action-new-folder"),
-                    shortcut: Some("Ctrl+Shift+N".to_owned()),
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: false,
-                },
-                MenuItem {
-                    id: ACT_PASTE,
-                    label: self.messages.get("files-action-paste"),
-                    shortcut: Some("Ctrl+V".to_owned()),
-                    icon: None,
-                    checked: false,
-                    disabled: self.clipboard.is_empty(),
-                    separator_before: false,
-                },
-                MenuItem {
-                    id: ACT_TERMINAL,
-                    label: self.messages.get("files-action-terminal"),
-                    shortcut: None,
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: true,
-                },
-                MenuItem {
-                    id: ACT_REFRESH,
-                    label: self.messages.get("files-action-refresh"),
-                    shortcut: Some("F5".to_owned()),
-                    icon: None,
-                    checked: false,
-                    disabled: false,
-                    separator_before: false,
-                },
-                MenuItem {
-                    id: ACT_HIDDEN,
-                    label: self.messages.get("files-action-hidden"),
-                    shortcut: Some("Ctrl+H".to_owned()),
-                    icon: None,
-                    checked: self.show_hidden,
-                    disabled: false,
-                    separator_before: true,
-                },
-            ]
+        let toolbar = target == FilesMenu::Toolbar;
+        let item = |id, label, shortcut: Option<&str>, separator_before| MenuItem {
+            id,
+            label: self.messages.get(label),
+            shortcut: shortcut.filter(|_| toolbar).map(str::to_owned),
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before,
         };
 
-        self.menu.open_at(anchor, items);
+        let mut items = Vec::new();
+        let with_selection =
+            target == FilesMenu::Selection || (toolbar && !self.selected.is_empty());
+        if with_selection {
+            if in_trash {
+                items.push(item(ACT_RESTORE, "files-action-restore", None, false));
+            } else {
+                let single = self.single_entry();
+                if let Some(entry) = single {
+                    items.push(item(ACT_OPEN, "files-action-open", Some("Enter"), false));
+                    if entry.is_dir && !toolbar {
+                        items.push(item(
+                            ACT_FOLDER_TERMINAL,
+                            "files-action-terminal",
+                            None,
+                            false,
+                        ));
+                    }
+                }
+                items.push(item(
+                    ACT_COPY,
+                    "files-action-copy",
+                    Some("Ctrl+C"),
+                    single.is_some(),
+                ));
+                if single.is_some() {
+                    items.push(item(ACT_RENAME, "files-action-rename", Some("F2"), false));
+                }
+            }
+        }
+
+        if target != FilesMenu::Selection {
+            let separate = !items.is_empty();
+            if in_trash {
+                items.push(item(
+                    ACT_REFRESH,
+                    "files-action-refresh",
+                    Some("F5"),
+                    separate,
+                ));
+                items.push(MenuItem {
+                    disabled: !self.can_empty_trash(),
+                    ..item(ACT_EMPTY_TRASH, "files-action-empty-trash", None, true)
+                });
+            } else {
+                items.extend([
+                    item(
+                        ACT_NEW_FOLDER,
+                        "files-action-new-folder",
+                        Some("Ctrl+Shift+N"),
+                        separate,
+                    ),
+                    MenuItem {
+                        disabled: self.clipboard.is_empty() || self.active_op.is_some(),
+                        ..item(ACT_PASTE, "files-action-paste", Some("Ctrl+V"), false)
+                    },
+                    item(ACT_TERMINAL, "files-action-terminal", None, true),
+                    item(ACT_REFRESH, "files-action-refresh", Some("F5"), false),
+                    MenuItem {
+                        checked: self.show_hidden,
+                        ..item(ACT_HIDDEN, "files-action-hidden", Some("Ctrl+H"), true)
+                    },
+                ]);
+            }
+        }
+
+        if with_selection {
+            items.push(if in_trash {
+                item(
+                    ACT_DELETE_PERM,
+                    "files-action-delete-perm",
+                    Some("Del"),
+                    !toolbar,
+                )
+            } else {
+                item(ACT_TRASH, "files-action-trash", Some("Del"), true)
+            });
+        }
+
+        if toolbar {
+            self.menu.open_at(anchor, items);
+        } else {
+            self.menu.open_context_at(
+                anchor,
+                items,
+                MenuPlacement::Auto,
+                self.appearance.reduced_motion,
+            );
+        }
     }
 
     fn execute_menu_action(&mut self, action_id: u32) -> Action {
         self.menu.close();
         match action_id {
             ACT_OPEN => self.open_selected(),
-            ACT_TERMINAL => self.open_terminal_here(),
+            ACT_TERMINAL => self.open_terminal_here(false),
+            ACT_FOLDER_TERMINAL => self.open_terminal_here(true),
             ACT_COPY => self.copy_selected(),
             ACT_PASTE => self.start_paste(ConflictPolicy::Fail),
             ACT_RENAME => self.open_rename_modal(),
             ACT_NEW_FOLDER => self.open_new_folder_modal(),
             ACT_TRASH | ACT_DELETE_PERM => self.trash_selected(),
             ACT_RESTORE => self.restore_selected(),
-            ACT_EMPTY_TRASH => {
-                self.modal = Some(Modal::EmptyTrash {
-                    focus_confirm: false,
-                });
-            }
+            ACT_EMPTY_TRASH if self.can_empty_trash() => self.show_empty_trash_confirmation(),
             ACT_REFRESH => self.reload_dir(),
             ACT_HIDDEN => {
                 self.show_hidden = !self.show_hidden;
@@ -1348,19 +1366,35 @@ impl FilesApp {
 
         // List / Grid navigation & shortcuts
         if (key.keysym == Keysym::F10 && mods.shift) || key.keysym == Keysym::Menu {
-            let anchor = self
-                .cursor
-                .and_then(|c| {
-                    self.hits
-                        .borrow()
-                        .entry_rects
+            if self.selected.is_empty()
+                && let Some(cursor) = self.cursor
+            {
+                self.select_entry(cursor, false);
+            }
+            let (anchor, target) = {
+                let hits = self.hits.borrow();
+                let anchor = self.cursor.and_then(|cursor| {
+                    hits.entry_rects
                         .iter()
-                        .find(|(idx, _)| *idx == c)
-                        .map(|(_, r)| Rect(r.0 + 40, r.1 + 16, 1, 1))
-                })
-                .unwrap_or(Rect(320, 120, 1, 1));
-            self.open_context_menu(anchor, self.cursor.is_some());
-            return Action::Animate;
+                        .find(|(idx, _)| *idx == cursor)
+                        .map(|(_, bounds)| Rect(bounds.0 + 24, bounds.1 + bounds.3 / 2, 1, 1))
+                });
+                (
+                    anchor.unwrap_or(Rect(
+                        hits.content_rect.0 + 24,
+                        hits.content_rect.1 + 16,
+                        1,
+                        1,
+                    )),
+                    if self.cursor.is_some() {
+                        FilesMenu::Selection
+                    } else {
+                        FilesMenu::Background
+                    },
+                )
+            };
+            self.open_menu(anchor, target);
+            return Action::Redraw;
         }
 
         if mods.alt && key.keysym == Keysym::Left {
@@ -1377,6 +1411,11 @@ impl FilesApp {
         }
         if mods.ctrl && matches!(key.keysym, Keysym::v | Keysym::V) {
             self.start_paste(ConflictPolicy::Fail);
+            return Action::Redraw;
+        }
+        if mods.ctrl && matches!(key.keysym, Keysym::a | Keysym::A) {
+            self.selected = (0..self.entries.len()).collect();
+            self.selection_anchor = self.cursor;
             return Action::Redraw;
         }
 
@@ -1434,9 +1473,7 @@ impl FilesApp {
                     let next = (cur as isize + step)
                         .clamp(0, self.entries.len().saturating_sub(1) as isize)
                         as usize;
-                    self.cursor = Some(next);
-                    self.selected.clear();
-                    self.selected.insert(next);
+                    self.select_entry(next, mods.shift);
                     let (row_top, item_h) = match self.view {
                         ViewMode::List => (next as i32 * ROW_H, ROW_H),
                         ViewMode::Columns => (COLUMN_INSET + next as i32 * ROW_H, ROW_H),
@@ -1499,6 +1536,9 @@ impl FilesApp {
 
         match pointer {
             Pointer::Scroll(amount) => {
+                if self.menu.is_visible() {
+                    return Action::Ignore;
+                }
                 if self.modal.is_none()
                     && !self.menu.is_visible()
                     && hits.content_rect.contains(x, y)
@@ -1515,17 +1555,20 @@ impl FilesApp {
                     return Action::Ignore;
                 }
                 if hits.content_rect.contains(x, y) {
-                    if let Some((idx, _)) = hits.entry_rects.iter().find(|(_, r)| r.contains(x, y))
+                    self.focus = FocusTarget::List;
+                    let target = if let Some((idx, _)) =
+                        hits.entry_rects.iter().find(|(_, r)| r.contains(x, y))
                     {
                         if !self.selected.contains(idx) {
-                            self.selected.clear();
-                            self.selected.insert(*idx);
+                            self.select_entry(*idx, false);
+                        } else {
+                            self.cursor = Some(*idx);
                         }
-                        self.cursor = Some(*idx);
-                        self.open_context_menu(Rect(x, y, 1, 1), true);
+                        FilesMenu::Selection
                     } else {
-                        self.open_context_menu(Rect(x, y, 1, 1), false);
-                    }
+                        FilesMenu::Background
+                    };
+                    self.open_menu(Rect(x, y, 1, 1), target);
                     return Action::Redraw;
                 }
                 Action::Ignore
@@ -1561,10 +1604,12 @@ impl FilesApp {
                 if self.menu.open {
                     if let Some(idx) = hits.menu_rows.iter().position(|r| r.contains(x, y))
                         && let Some(item) = self.menu.items.get(idx)
-                        && !item.disabled
                     {
-                        let id = item.id;
-                        return self.execute_menu_action(id);
+                        return if item.disabled {
+                            Action::Ignore
+                        } else {
+                            self.execute_menu_action(item.id)
+                        };
                     }
                     self.menu.close();
                     return Action::Redraw;
@@ -1606,8 +1651,8 @@ impl FilesApp {
                     }
                 }
                 if hits.menu_btn.contains(x, y) {
-                    self.open_context_menu(hits.menu_btn, false);
-                    return Action::Animate;
+                    self.open_menu(hits.menu_btn, FilesMenu::Toolbar);
+                    return Action::Redraw;
                 }
                 if hits.search.contains(x, y) {
                     self.focus = FocusTarget::Search;
@@ -1658,9 +1703,7 @@ impl FilesApp {
                     let is_double = self.last_click.is_some_and(|(prev, t)| {
                         prev == *idx && now.duration_since(t).as_millis() < 420
                     });
-                    self.selected.clear();
-                    self.selected.insert(*idx);
-                    self.cursor = Some(*idx);
+                    self.select_entry(*idx, false);
                     self.last_click = Some((*idx, now));
                     if is_double {
                         self.open_selected();
@@ -1670,6 +1713,7 @@ impl FilesApp {
 
                 self.focus = FocusTarget::List;
                 self.selected.clear();
+                self.selection_anchor = None;
                 Action::Redraw
             }
             _ => Action::Ignore,
@@ -1692,6 +1736,9 @@ impl App for FilesApp {
             }
             Event::Focus(focused) => {
                 self.window_focused = focused;
+                if !focused {
+                    self.menu.close();
+                }
                 Action::Redraw
             }
             Event::Pointer(p, x, y) => self.handle_pointer(p, x, y),
@@ -1981,7 +2028,7 @@ impl App for FilesApp {
                 label: &self.messages.get("files-menu"),
                 show_label: false,
                 icon: Some(UiIcon::More),
-                active: self.menu.is_visible(),
+                active: self.menu.is_visible() && self.menu.anchor == prev_hits.menu_btn,
                 state: ControlState {
                     hovered: hovered(prev_hits.menu_btn),
                     ..Default::default()
@@ -2994,6 +3041,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_trash_request_only_opens_confirmation_for_nonempty_trash() {
+        let opts = parse_cli(["--confirm-empty-trash".into()]).unwrap();
+        assert!(opts.open_trash && opts.confirm_empty_trash);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = channel::channel();
+        let mut app = FilesApp::new(
+            dir.path().to_path_buf(),
+            Appearance::default(),
+            Messages::new("en"),
+            tx,
+        );
+        app.trash_dir = dir.path().join("Trash");
+        let trash = trash_files_dir(&app.trash_dir);
+        std::fs::create_dir_all(&trash).unwrap();
+        app.cwd = trash.clone();
+        app.execute_menu_action(ACT_EMPTY_TRASH);
+        assert!(app.modal.is_none());
+
+        let item = trash.join(".hidden");
+        std::fs::write(&item, b"test fixture").unwrap();
+        app.execute_menu_action(ACT_EMPTY_TRASH);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::EmptyTrash {
+                focus_confirm: false
+            })
+        ));
+        app.submit_modal();
+        assert!(app.modal.is_none() && app.active_op.is_none());
+        assert!(item.is_file());
+
+        app.cwd = dir.path().to_path_buf();
+        app.execute_menu_action(ACT_EMPTY_TRASH);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
     fn wheel_scroll_uses_rendered_viewport_and_keeps_rows_below_headers() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, _rx) = channel::channel();
@@ -3114,6 +3199,108 @@ mod tests {
     }
 
     #[test]
+    fn files_menu_tracks_clicked_target_and_keyboard_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = channel::channel();
+        let mut app = FilesApp::new(
+            dir.path().to_path_buf(),
+            Appearance::default(),
+            Messages::new("en"),
+            tx,
+        );
+        app.entries = [("Folder", true), ("README.md", false)]
+            .into_iter()
+            .map(|(name, is_dir)| FileEntry {
+                name: name.into(),
+                path: dir.path().join(name),
+                is_dir,
+                is_symlink: false,
+                size: 0,
+                hidden: false,
+            })
+            .collect();
+        render_offscreen(WIDTH, HEIGHT, 1, |canvas| app.draw(canvas)).unwrap();
+        let hits = app.hits.borrow().clone();
+        let actions = |app: &FilesApp| {
+            app.menu
+                .items
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>()
+        };
+        let key = |keysym| KeyEvent {
+            raw_code: 0,
+            keysym,
+            utf8: None,
+            time: 0,
+        };
+
+        let Rect(x, y, _, _) = hits.entry_rects[0].1;
+        app.handle_pointer(Pointer::SecondaryPress, x + 2, y + 2);
+        assert_eq!(
+            actions(&app),
+            [
+                ACT_OPEN,
+                ACT_FOLDER_TERMINAL,
+                ACT_COPY,
+                ACT_RENAME,
+                ACT_TRASH
+            ]
+        );
+        app.handle_key(key(Keysym::Escape), Modifiers::default());
+        assert!(!app.menu.is_visible());
+        assert_eq!(app.selected, BTreeSet::from([0]));
+
+        let Rect(x, y, _, _) = hits.entry_rects[1].1;
+        app.handle_pointer(Pointer::SecondaryPress, x + 2, y + 2);
+        assert_eq!(actions(&app), [ACT_OPEN, ACT_COPY, ACT_RENAME, ACT_TRASH]);
+        assert!(app.menu.items.iter().all(|item| item.shortcut.is_none()));
+        app.handle_key(key(Keysym::Escape), Modifiers::default());
+
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::default()
+        };
+        app.handle_key(key(Keysym::Up), shift);
+        app.handle_key(key(Keysym::F10), shift);
+        assert_eq!(actions(&app), [ACT_COPY, ACT_TRASH]);
+        assert_eq!(app.selected, BTreeSet::from([0, 1]));
+        app.handle_key(key(Keysym::Escape), Modifiers::default());
+        app.handle_key(key(Keysym::Down), shift);
+        assert_eq!(app.selected, BTreeSet::from([1]));
+
+        let Rect(x, y, _, h) = hits.content_rect;
+        app.handle_pointer(Pointer::SecondaryPress, x + 2, y + h - 6);
+        assert_eq!(
+            actions(&app),
+            [
+                ACT_NEW_FOLDER,
+                ACT_PASTE,
+                ACT_TERMINAL,
+                ACT_REFRESH,
+                ACT_HIDDEN
+            ]
+        );
+        app.handle_key(key(Keysym::Down), Modifiers::default());
+        app.handle_key(key(Keysym::Down), Modifiers::default());
+        assert_eq!(
+            app.menu.selected_item().map(|item| item.id),
+            Some(ACT_TERMINAL)
+        );
+        app.handle_key(key(Keysym::Escape), Modifiers::default());
+
+        let Rect(x, y, _, _) = hits.menu_btn;
+        app.handle_pointer(Pointer::Press, x + 2, y + 2);
+        assert!(
+            app.menu
+                .items
+                .iter()
+                .any(|item| item.id == ACT_RENAME && item.shortcut.as_deref() == Some("F2"))
+        );
+        assert_eq!(app.menu.items.last().map(|item| item.id), Some(ACT_TRASH));
+    }
+
+    #[test]
     fn renders_files_offscreen_list_grid_and_context_menu_across_locales_and_themes() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir(tmp.path().join("Документи Київ")).unwrap();
@@ -3137,7 +3324,7 @@ mod tests {
                 );
                 assert_eq!(app.entries.len(), 3);
                 app.selected.insert(0);
-                app.open_context_menu(Rect(480, 210, 1, 1), true);
+                app.open_menu(Rect(480, 210, 1, 1), FilesMenu::Selection);
                 app.menu.set_anim_preview(1.0, 0.0);
                 let s_list = render_offscreen(WIDTH, HEIGHT, 1, |c| app.draw(c)).unwrap();
                 assert_eq!(s_list.width, WIDTH);

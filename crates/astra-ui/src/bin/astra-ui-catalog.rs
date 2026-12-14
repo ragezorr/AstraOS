@@ -2275,10 +2275,12 @@ fn render_panel_catalog(
         astra_i18n::format_date_parts(locale, 1, 14, 12)
     );
     let clock_name = messages.get("shell-notification-center");
+    let app_name = messages.get("shell-app-files");
     let names = [
-        messages.get("shell-apps"),
+        messages.get("shell-system-menu"),
+        app_name.clone(),
         messages.get("shell-layout"),
-        messages.get("shell-network"),
+        messages.get("shell-wired-network"),
         messages.get("shell-network"),
         messages.get("shell-wifi-off"),
         messages.get("shell-volume"),
@@ -2288,30 +2290,75 @@ fn render_panel_catalog(
         messages.get("shell-control-center"),
         clock_name,
     ];
-    render_offscreen(740, 124, scale, |canvas| {
+    render_offscreen(740, 224, scale, |canvas| {
         let mut a11y = A11yTree::default();
-        canvas.showcase_wallpaper(Rect(0, 0, 740, 124), 0);
-        for (index, reduced_transparency) in [false, true].into_iter().enumerate() {
-            let y = 18 + index as i32 * 56;
-            let row = Rect(16, y, 708, PANEL_HEIGHT);
-            let style = PanelStyle::new(Appearance {
+        for (index, (left_bg, right_bg, reduced_transparency, dnd, badge_count, full_bat)) in [
+            (
+                Color(24, 33, 48),
+                Color(24, 33, 48),
+                false,
+                false,
+                3usize,
+                true,
+            ),
+            (
+                Color(245, 241, 234),
+                Color(245, 241, 234),
+                false,
+                true,
+                0usize,
+                false,
+            ),
+            (
+                Color(245, 241, 234),
+                Color(24, 33, 48),
+                false,
+                false,
+                2usize,
+                true,
+            ),
+            (
+                Color(110, 124, 143),
+                Color(110, 124, 143),
+                true,
+                false,
+                0usize,
+                false,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let y = index as i32 * 56;
+            if left_bg == right_bg {
+                canvas.fill(Rect(0, y, 740, 56), left_bg);
+            } else {
+                canvas.fill(Rect(0, y, 370, 56), left_bg);
+                canvas.fill(Rect(370, y, 370, 56), right_bg);
+            }
+            let row = Rect(16, y + 13, 708, PANEL_HEIGHT);
+            let appearance = Appearance {
                 mode,
                 reduced_transparency,
                 ..Appearance::default()
-            });
-            style.draw_background(canvas, row);
+            };
+            let left_style = if left_bg != right_bg {
+                PanelStyle::for_group(appearance, 0x0000_ffff, 0xffff_0000, 0x0000_00ff)
+            } else {
+                PanelStyle::for_backdrop(appearance, left_bg.relative_luminance() > 0.30, 0)
+            };
+            let right_style = if left_bg != right_bg {
+                PanelStyle::for_group(appearance, 0x0000_ffff, 0xffff_0000, u32::MAX)
+            } else {
+                left_style
+            };
+            left_style.draw_background(canvas, row);
             let mut x = row.0 + Metrics::SPACE_SM;
-            type PanelPreviewItem<'a> = (
-                Option<&'a str>,
-                Option<UiIcon>,
-                bool,
-                bool,
-                bool,
-                ControlState,
-            );
-            let specs: [PanelPreviewItem<'_>; 10] = [
+            type PanelPreviewItem<'a> =
+                (Option<&'a str>, Option<UiIcon>, bool, bool, bool, ControlState);
+            let specs: [PanelPreviewItem<'_>; 11] = [
                 (
-                    Some("AstraOS"),
+                    None,
                     Some(UiIcon::AstraMark),
                     false,
                     false,
@@ -2319,11 +2366,20 @@ fn render_panel_catalog(
                     ControlState::default(),
                 ),
                 (
-                    Some("EN"),
+                    Some(app_name.as_str()),
                     None,
                     false,
                     false,
                     true,
+                    ControlState::default(),
+                ),
+                (Some("EN"), None, false, true, false, ControlState::default()),
+                (
+                    None,
+                    Some(UiIcon::Ethernet),
+                    false,
+                    false,
+                    false,
                     ControlState::default(),
                 ),
                 (
@@ -2347,14 +2403,6 @@ fn render_panel_catalog(
                 ),
                 (
                     None,
-                    Some(UiIcon::WifiOff),
-                    false,
-                    false,
-                    false,
-                    ControlState::default(),
-                ),
-                (
-                    None,
                     Some(UiIcon::Volume),
                     false,
                     false,
@@ -2374,17 +2422,21 @@ fn render_panel_catalog(
                 ),
                 (
                     None,
-                    Some(UiIcon::Battery(12, false)),
+                    Some(if full_bat {
+                        UiIcon::BatteryWithLevel(100, false)
+                    } else {
+                        UiIcon::BatteryWithLevel(12, false)
+                    }),
                     false,
                     false,
                     false,
                     ControlState::default(),
                 ),
                 (
-                    Some("67%"),
-                    Some(UiIcon::Battery(67, true)),
+                    None,
+                    Some(UiIcon::BatteryWithLevel(67, true)),
                     false,
-                    true,
+                    false,
                     false,
                     ControlState::default(),
                 ),
@@ -2400,49 +2452,63 @@ fn render_panel_catalog(
                     },
                 ),
             ];
-            for (i, (label, icon, active, label_before_icon, badge_label, state)) in
-                specs.into_iter().enumerate()
-            {
-                let width = astra_ui::panel_item_width_ex(canvas, label, icon, badge_label);
+            for (i, (label, icon, active, badge_label, bold, state)) in specs.into_iter().enumerate() {
+                let width =
+                    astra_ui::panel_item_width_full(canvas, label, icon, badge_label, bold, false, 0);
+                let item_style = if i < 2 { left_style } else { right_style };
                 draw_panel_item(
                     canvas,
                     &mut a11y,
-                    Rect(x, y, width, PANEL_HEIGHT),
+                    Rect(x, row.1, width, PANEL_HEIGHT),
                     &PanelItemSpec {
                         id: WidgetId(1 + (index * names.len() + i) as u64),
                         name: &names[i],
                         label,
                         icon,
                         active,
-                        label_before_icon,
+                        label_before_icon: false,
                         badge_label,
+                        bold,
+                        dnd: false,
+                        badge_count: 0,
                         state,
                     },
-                    style,
+                    item_style,
                 );
-                x += width + Metrics::SPACE_XS;
+                x += width + PanelStyle::STATUS_GAP;
             }
-            let clock_w = astra_ui::panel_item_width_ex(canvas, Some(&clock_label), None, false);
+            let clock_w = astra_ui::panel_item_width_full(
+                canvas,
+                Some(&clock_label),
+                None,
+                false,
+                false,
+                dnd,
+                badge_count,
+            );
             draw_panel_item(
                 canvas,
                 &mut a11y,
                 Rect(
                     row.0 + row.2 - Metrics::SPACE_SM - clock_w,
-                    y,
+                    row.1,
                     clock_w,
                     PANEL_HEIGHT,
                 ),
                 &PanelItemSpec {
-                    id: WidgetId(1 + (index * names.len() + 10) as u64),
-                    name: &names[10],
+                    id: WidgetId(1 + (index * names.len() + 11) as u64),
+                    name: &names[11],
                     label: Some(&clock_label),
                     icon: None,
                     active: false,
                     label_before_icon: false,
                     badge_label: false,
+                    bold: false,
+                    dnd,
+                    badge_count,
                     state: ControlState::default(),
                 },
-                style,
+                right_style,
             );
         }
     })
@@ -2460,6 +2526,7 @@ fn render_status_icons_catalog(
         ("wifi-3", UiIcon::WifiSignal(3)),
         ("wifi-off", UiIcon::WifiOff),
         ("wifi-alert", UiIcon::WifiAlert),
+        ("ethernet", UiIcon::Ethernet),
         ("bluetooth", UiIcon::Bluetooth),
         ("battery 0%", UiIcon::Battery(0, false)),
         ("battery 12%", UiIcon::Battery(12, false)),

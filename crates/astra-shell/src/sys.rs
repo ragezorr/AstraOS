@@ -19,6 +19,8 @@ pub struct NetworkSummary {
     pub wifi_connected: bool,
     pub wifi_signal: Option<u8>,
     pub wifi_ssid: Option<String>,
+    pub wired_connected: bool,
+    pub wired_name: Option<String>,
     pub label: String,
 }
 
@@ -36,6 +38,14 @@ impl NetworkSummary {
             _ => 1,
         };
         UiIcon::WifiSignal(bars)
+    }
+
+    pub fn panel_icon(&self) -> UiIcon {
+        if self.wired_connected && !self.wifi_connected {
+            UiIcon::Ethernet
+        } else {
+            self.wifi_icon()
+        }
     }
 }
 
@@ -384,6 +394,30 @@ pub fn probe_local_clock(locale: &str, compact: bool) -> (String, String) {
     )
 }
 
+pub fn parse_wired_connection(device_status: &str) -> Option<String> {
+    for line in device_status.lines() {
+        let Some((kind, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((state, connection)) = rest.split_once(':') else {
+            continue;
+        };
+        let kind = kind.trim();
+        let state = state.trim();
+        if matches!(kind, "ethernet" | "802-3-ethernet")
+            && (state == "connected" || state.starts_with("connected "))
+        {
+            let name = connection.trim();
+            return Some(if name.is_empty() || name == "--" {
+                "Ethernet".to_owned()
+            } else {
+                name.to_owned()
+            });
+        }
+    }
+    None
+}
+
 pub fn probe_network() -> NetworkSummary {
     let radio_out = Command::new("nmcli")
         .env("LC_ALL", "C")
@@ -405,14 +439,24 @@ pub fn probe_network() -> NetworkSummary {
         (None, None)
     };
     let wifi_connected = wifi_ssid.is_some();
+    let wired_name = Command::new("nmcli")
+        .env("LC_ALL", "C")
+        .args(["-t", "-e", "no", "-f", "TYPE,STATE,CONNECTION", "device", "status"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_wired_connection(&String::from_utf8_lossy(&o.stdout)));
+    let wired_connected = wired_name.is_some();
 
     NetworkSummary {
         available: true,
-        connected: wifi_connected,
+        connected: wifi_connected || wired_connected,
         wifi_enabled,
         wifi_connected,
         wifi_signal,
         wifi_ssid,
+        wired_connected,
+        wired_name,
         label: String::new(),
     }
 }
@@ -1580,5 +1624,29 @@ Video
         assert_eq!(called, Some(("intel_backlight".to_owned(), 400)));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_wired_ethernet_for_panel_icon_when_wifi_is_off() {
+        assert_eq!(
+            parse_wired_connection("wifi:disconnected:--\nethernet:connected:Wired connection 1\n"),
+            Some("Wired connection 1".to_owned())
+        );
+        assert_eq!(
+            parse_wired_connection("ethernet:unavailable:--\n"),
+            None
+        );
+
+        let net = NetworkSummary {
+            available: true,
+            connected: true,
+            wifi_enabled: false,
+            wifi_connected: false,
+            wired_connected: true,
+            wired_name: Some("Wired connection 1".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(net.panel_icon(), UiIcon::Ethernet);
+        assert_eq!(net.wifi_icon(), UiIcon::WifiOff);
     }
 }

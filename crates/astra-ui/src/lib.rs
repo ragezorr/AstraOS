@@ -11,6 +11,7 @@ mod wayland;
 pub mod widgets;
 
 pub use anim::{AnimatedValue, SpringValue, ease_out_cubic, lerp, mix_color};
+pub use canvas::dock_glass::{DOCK_RIM_STRENGTH, menu_glass_tint};
 pub use canvas::{
     AppBadgeKind, AppIconImage, Appearance, Canvas, Color, Face, FrameCache, GlassStyle, Metrics,
     OffscreenSurface, Rect, ShadowLevel, Theme, ThemeMode, ToolbarIcon, UiIcon, WindowSidebar,
@@ -75,7 +76,8 @@ pub use widgets::{
     draw_step_sidebar, draw_switch, draw_switch_row, draw_tab_bar, draw_text_field,
     draw_toolbar_group, draw_toolbar_title, draw_tooltip, draw_window_controls, menu_bounds,
     notification_action_bounds, notification_clear_bounds, notification_dismiss_bounds,
-    notification_widget_rects, panel_item_width, panel_item_width_ex, pill_slider_track,
+    notification_widget_rects, panel_item_width, panel_item_width_ex, panel_item_width_full,
+    pill_slider_track,
     pill_slider_value_from_x, slider_key_step, slider_value_from_x, ssd_controls_layout,
 };
 

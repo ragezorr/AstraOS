@@ -108,7 +108,7 @@ fn friendly_label(app_id: &str, title: &str) -> String {
     "Application".to_owned()
 }
 
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -190,9 +190,75 @@ fn dock_target<T>(
     Some(DockTarget::Raise(visible.next().unwrap_or(top)))
 }
 
+fn window_app_identity(surface: &ToplevelSurface) -> Option<(String, String)> {
+    if let Some(app) = DockApp::of(surface) {
+        return Some((app.key().to_owned(), app.app_id().to_owned()));
+    }
+    with_states(surface.wl_surface(), |states| {
+        let data = states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()?
+            .lock()
+            .ok()?;
+        let app_id = data.app_id.as_deref().unwrap_or("").trim();
+        let title = data.title.as_deref().unwrap_or("").trim();
+        if app_id.eq_ignore_ascii_case("org.astraos.About") {
+            return Some(("org.astraos.about".to_owned(), "org.astraos.About".to_owned()));
+        }
+        if app_id.eq_ignore_ascii_case("org.astraos.Installer") {
+            return Some((
+                "org.astraos.installer".to_owned(),
+                "org.astraos.Installer".to_owned(),
+            ));
+        }
+        if app_id.is_empty() && title.is_empty() {
+            return None;
+        }
+        let key_src = if !app_id.is_empty() { app_id } else { title };
+        Some((sanitize_key(key_src), friendly_label(app_id, title)))
+    })
+}
+
 impl Astra {
     pub(crate) fn dock_changed(&mut self) {
         self.dock.dirty = true;
+    }
+
+    fn focused_app_identity(&self) -> Option<(String, String)> {
+        let keyboard = self.seat.get_keyboard().and_then(|kb| kb.current_focus())?;
+        for window in self.space.elements() {
+            let Some(surface) = window.toplevel() else {
+                continue;
+            };
+            if surface.wl_surface() == &keyboard {
+                return window_app_identity(surface);
+            }
+        }
+        // Keep the active app while focus temporarily rests on the panel or an open menu/overlay.
+        let is_layer = self.space.outputs().any(|output| {
+            smithay::desktop::layer_map_for_output(output)
+                .layers()
+                .any(|layer| layer.wl_surface() == &keyboard)
+        });
+        if is_layer {
+            if let Some((key, label)) = &self.panel_active_app {
+                let still_mapped = self
+                    .space
+                    .elements()
+                    .filter_map(Window::toplevel)
+                    .any(|surface| matches_app(surface, key));
+                if still_mapped {
+                    return Some((key.clone(), label.clone()));
+                }
+            }
+            return self
+                .space
+                .elements()
+                .last()
+                .and_then(Window::toplevel)
+                .and_then(window_app_identity);
+        }
+        None
     }
 
     pub(crate) fn dock_app_id_changed(&mut self, surface: &ToplevelSurface) {
@@ -279,7 +345,16 @@ impl Astra {
     }
 
     pub(crate) fn publish_dock(&mut self) {
-        if !std::mem::take(&mut self.dock.dirty) || self.dock.watchers.is_empty() {
+        if !std::mem::take(&mut self.dock.dirty) {
+            return;
+        }
+        // Smithay holds the keyboard lock during focus_changed. Read focus after dispatch.
+        let next_app = self.focused_app_identity();
+        if self.panel_active_app != next_app {
+            self.panel_active_app = next_app;
+            self.panel_dirty = true;
+        }
+        if self.dock.watchers.is_empty() {
             return;
         }
         let snapshot = self.dock_snapshot();

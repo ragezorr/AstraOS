@@ -397,12 +397,12 @@ impl DockMetrics {
         let icon = i32::from(icon_size.clamp(DOCK_ICON_MIN, DOCK_ICON_MAX));
         let scale = f32::from(icon as u16) / f32::from(DOCK_ICON_DEFAULT);
         let scaled = |base: i32| ((base as f32 * scale + 0.5).floor() as i32).max(1);
-        let gap = scaled(16);
+        let gap = scaled(11);
         let pad = scaled(16);
         let dot_gap = scaled(8);
         let dot_size = scaled(4);
         let foot = scaled(4);
-        let divider = ((gap as f32 * 1.5) + 0.5).floor() as i32;
+        let divider = scaled(24);
         let thickness = pad + icon + dot_gap + dot_size + foot;
         let radius = (thickness as f32 * 28.0 / 86.0).round() as i32;
         Self {
@@ -861,6 +861,8 @@ pub fn draw_dock_with_motion(
             0
         };
         let center = s0 + item_stride / 2;
+        // Enlarge the artwork by about 11%, using at most half of the gap on each side.
+        let art_outset = ((item_side + 9) / 18).min(gap / 2);
         let icon = match config.position {
             DockPosition::Bottom => {
                 // Anchor icon bottom baseline so magnification and bounce grow upward.
@@ -886,7 +888,9 @@ pub fn draw_dock_with_motion(
                     item_side,
                 )
             }
-        };
+        }
+        .inset(-art_outset, -art_outset);
+        let art_side = icon.2;
         let dimmed = item.state.pressed || motion.menu_open_slot == Some(idx);
         canvas.with_clip(viewport, |canvas| {
             if let Some(icon_img) = item.icon_image {
@@ -900,14 +904,14 @@ pub fn draw_dock_with_motion(
 
             // 40% dark mask while pressed or while the item's context menu is open.
             if dimmed {
-                let pad_i = (item_side * 3 / 44).max(1);
-                let tile_r = ((item_side as f32) * (10.0 / 38.0)).round().max(4.0) as i32;
+                let pad_i = (art_side * 3 / 44).max(1);
+                let tile_r = ((art_side as f32) * (10.0 / 38.0)).round().max(4.0) as i32;
                 canvas.rounded_aa(icon.inset(pad_i, pad_i), tile_r, Color(0, 0, 0), 102);
             }
 
             if item.state.focused {
-                let pad_i = (item_side * 3 / 44).max(1);
-                let tile_r = ((item_side as f32) * (10.0 / 38.0)).round().max(4.0) as i32;
+                let pad_i = (art_side * 3 / 44).max(1);
+                let tile_r = ((art_side as f32) * (10.0 / 38.0)).round().max(4.0) as i32;
                 let ring_rect = icon.inset(pad_i - 3, pad_i - 3);
                 let ring_r = tile_r + 3;
                 canvas.alpha_stroke_rounded(ring_rect, ring_r, 2, theme.accent, 235);
@@ -1177,40 +1181,60 @@ mod tests {
 
     #[test]
     fn dock_fits_narrow_viewports_and_keeps_trash_separate() {
+        let items: [DockItem<'_>; 5] = std::array::from_fn(|i| DockItem {
+            id: WidgetId(i as u64),
+            name: if i == 4 { "Trash" } else { "App" },
+            icon: if i == 4 { UiIcon::Trash } else { UiIcon::Apps },
+            badge: None,
+            icon_image: None,
+            indicator: DockIndicator::None,
+            separate_before: i == 4,
+            state: ControlState::default(),
+        });
         for width in [170, 390, 448] {
-            let items: [DockItem<'_>; 5] = std::array::from_fn(|i| DockItem {
-                id: WidgetId(i as u64),
-                name: if i == 4 { "Trash" } else { "App" },
-                icon: if i == 4 { UiIcon::Trash } else { UiIcon::Apps },
-                badge: None,
-                icon_image: None,
-                indicator: DockIndicator::None,
-                separate_before: i == 4,
-                state: ControlState::default(),
-            });
-            crate::render_offscreen(width, DOCK_SURFACE_HEIGHT, 1, |canvas| {
-                let mut tree = A11yTree::default();
-                let viewport = Rect(0, 0, width, DOCK_SURFACE_HEIGHT);
-                let layout = draw_dock(canvas, &mut tree, viewport, &items, Appearance::default());
-                assert_eq!(layout.bounds.intersection(viewport), layout.bounds);
-                assert_eq!(layout.items.len(), items.len());
-                assert_eq!(tree.nodes().len(), items.len());
-                let last_app = layout.items[3];
-                assert!(layout.items[4].0 > last_app.0 + last_app.2);
-                if width >= 390 {
-                    assert_eq!(layout.bounds.2, 390);
-                    assert_eq!(layout.bounds.3, 86);
-                    assert_eq!(layout.items[0].2, 70);
-                    assert_eq!(layout.items[4].0 - (last_app.0 + last_app.2), 24);
-                }
-                assert!(
-                    layout
-                        .items
-                        .windows(2)
-                        .all(|pair| pair[0].intersection(pair[1]).2 == 0)
-                );
-            })
-            .unwrap();
+            for (icon_size, length, thickness, stride, divider, art_side) in
+                [(36, 246, 58, 43, 16, 40), (54, 370, 86, 65, 24, 60)]
+            {
+                let config = DockConfig {
+                    icon_size,
+                    ..DockConfig::default()
+                };
+                crate::render_offscreen(width, DOCK_SURFACE_HEIGHT, 1, |canvas| {
+                    let mut tree = A11yTree::default();
+                    let viewport = Rect(0, 0, width, DOCK_SURFACE_HEIGHT);
+                    let layout = draw_dock_with_config(
+                        canvas,
+                        &mut tree,
+                        viewport,
+                        &items,
+                        Appearance::default(),
+                        config,
+                    );
+                    assert_eq!(layout.bounds.intersection(viewport), layout.bounds);
+                    assert_eq!(layout.items.len(), items.len());
+                    assert_eq!(tree.nodes().len(), items.len());
+                    let last_app = layout.items[3];
+                    let group_gap = layout.items[4].0 - (last_app.0 + last_app.2);
+                    assert!(group_gap > 0);
+                    if width >= length {
+                        assert_eq!(layout.bounds.2, length);
+                        assert_eq!(layout.bounds.3, thickness);
+                        assert_eq!(layout.items[0].2, stride);
+                        assert_eq!(group_gap, divider);
+                        assert_eq!(layout.icon_rects[0].2, art_side);
+                    }
+                    for (&slot, &icon) in layout.items.iter().zip(&layout.icon_rects) {
+                        assert_eq!(icon.intersection(slot), icon);
+                    }
+                    assert!(
+                        layout
+                            .items
+                            .windows(2)
+                            .all(|pair| pair[0].intersection(pair[1]).2 == 0)
+                    );
+                })
+                .unwrap();
+            }
         }
     }
 

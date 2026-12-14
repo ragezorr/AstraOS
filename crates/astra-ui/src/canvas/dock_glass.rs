@@ -181,12 +181,17 @@ fn dock_tint(intensity: u8, dark: bool) -> (Color, u8) {
     (Color(c, c, c), a)
 }
 
-fn popup_tint(dark: bool) -> (Color, u8) {
-    if dark {
-        (Color(43, 43, 48), 153) // (0.17, 0.17, 0.19, 0.60)
+/// Strength of the upper and lower edges of the Dock tray in the CPU and GLES renderers.
+pub const DOCK_RIM_STRENGTH: (f32, f32) = (0.86, 0.24);
+
+/// Tint shared by the CPU and compositor paths for text-bearing overlay menus.
+pub fn menu_glass_tint(dark: bool) -> (Color, u8) {
+    let tint = if dark {
+        Theme::dark().panel
     } else {
-        (Color(255, 255, 255), 153) // (1.0, 1.0, 1.0, 0.60)
-    }
+        Color(255, 255, 255)
+    };
+    (tint, 230)
 }
 
 impl Canvas<'_> {
@@ -260,8 +265,20 @@ impl Canvas<'_> {
         } else {
             match surface {
                 DockGlassSurface::Tray => dock_tint(appearance.glass_intensity, dark),
-                DockGlassSurface::Tooltip | DockGlassSurface::Menu => popup_tint(dark),
+                DockGlassSurface::Tooltip => {
+                    let tint = if dark {
+                        Color(43, 43, 48)
+                    } else {
+                        Color(255, 255, 255)
+                    };
+                    (tint, 153)
+                }
+                DockGlassSurface::Menu => menu_glass_tint(dark),
             }
+        };
+        let (rim_top, rim_bottom) = match surface {
+            DockGlassSurface::Tray => DOCK_RIM_STRENGTH,
+            DockGlassSurface::Menu | DockGlassSurface::Tooltip => (1.0, 1.0),
         };
 
         if has_backdrop {
@@ -458,10 +475,10 @@ impl Canvas<'_> {
                     continue;
                 }
 
-                // Exact 1-to-1 rim hairline matching `dock_glass.glsl`:
-                //   lit = abs(outward.y) * mix(1.0, 0.35, 0.5 + 0.5 * outward.y)
-                //   hairline inside edge, outer shade strongest at horizontal sides.
-                let lit = ny.abs() * (1.0 + (0.35 - 1.0) * (0.5 + 0.5 * ny));
+                // Match the directional rim lighting in `dock_glass.glsl`.
+                let toward_bottom = 0.5 + 0.5 * ny;
+                let lit = ny.abs() * (rim_top + (0.35 * rim_bottom - rim_top) * toward_bottom);
+                let rim_strength = rim_top + (rim_bottom - rim_top) * toward_bottom;
                 let inner_d = -distance;
                 if inner_d >= 0.0 {
                     // Subtle inner glow near the rim (0.075 * lit)
@@ -482,7 +499,7 @@ impl Canvas<'_> {
                     }
                     // Subtle outer edge darkening strongest at horizontal flanks
                     let shade_band = 1.0 - (inner_d / shade_w).clamp(0.0, 1.0);
-                    let shade = shade_band * (0.3 + 0.7 * nx * nx) * 0.14;
+                    let shade = shade_band * (0.3 + 0.7 * nx * nx) * 0.14 * rim_strength;
                     let shade_a = (shade * fill * 255.0).clamp(0.0, 255.0).round() as u8;
                     if shade_a > 0 {
                         self.alpha_fill_scaled(px, py, 1, 1, Color(0, 0, 0), shade_a);

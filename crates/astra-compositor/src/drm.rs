@@ -40,6 +40,7 @@ use crate::{
     cursor::CursorCache,
     dock_glass::{DockGlassRenderer, OutputElement, insert_backdrop, insert_overlay_backdrop},
     input::keyboard_leds,
+    panel_contrast::PanelContrast,
     rounded_window::build_scene_elements,
     screenshot::{ScreenshotRenderer, fulfill_pending_screenshot},
     state::{BACKGROUND, build_wallpaper_buffer},
@@ -217,6 +218,7 @@ where
     let mut tracker = OutputDamageTracker::from_output(&output);
     let mut dock_glass = R::Glass::default();
     let mut overlay_glass = R::Glass::default();
+    let mut panel_contrast = PanelContrast::default();
     let mut rounded_windows = R::RoundedCache::default();
     let mut cursor_cache = CursorCache::default();
     let wallpaper = build_wallpaper_buffer(mode.size.to_logical(1));
@@ -281,6 +283,15 @@ where
             last_frame_sent = std::time::Instant::now();
             data.state.send_frames(&output);
         }
+        if active
+            && !pending
+            && !data.state.lock_active
+            && panel_contrast
+                .deadline
+                .is_some_and(|deadline| deadline <= std::time::Instant::now())
+        {
+            data.state.needs_redraw = true;
+        }
         if active && !pending && std::mem::take(&mut data.state.needs_redraw) {
             let point = data
                 .state
@@ -334,6 +345,7 @@ where
                 ) {
                     elements.push(OutputElement::Memory(bg));
                 }
+                panel_contrast.update(&mut data.state, &mut renderer, &output, &elements);
                 insert_backdrop(
                     &mut renderer,
                     &mut dock_glass,
@@ -391,7 +403,16 @@ where
             break;
         }
         let mut timeout = data.exit_with_client.then_some(Duration::from_millis(120));
-        if let Some(deadline) = deferred_frame_deadline {
+        let panel_deadline = if active && !pending && !data.state.lock_active {
+            panel_contrast.deadline
+        } else {
+            None
+        };
+        if let Some(deadline) = deferred_frame_deadline
+            .into_iter()
+            .chain(panel_deadline)
+            .min()
+        {
             let wait = deadline.saturating_duration_since(std::time::Instant::now());
             timeout = Some(match timeout {
                 Some(t) => t.min(wait),

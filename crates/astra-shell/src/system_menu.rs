@@ -13,7 +13,10 @@ use astra_ui::{
 use crate::{
     centers::{OverlayGlass, popup_layer_options},
     dock::{self, pins},
-    sys::{SystemInfo, dock_desktop_id, power_action, probe_system_info, send_ctl, spawn_app},
+    sys::{
+        SystemInfo, dock_desktop_id, power_action, probe_system_info, query_ctl, send_ctl,
+        spawn_app,
+    },
 };
 
 const MENU_ABOUT: u32 = 1;
@@ -28,6 +31,7 @@ const DOCK_NEW: u32 = 22;
 const DOCK_CLOSE: u32 = 23;
 const DOCK_PIN: u32 = 24;
 const DOCK_MINIMIZE: u32 = 25;
+const DOCK_EMPTY_TRASH: u32 = 26;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DockWindows {
@@ -36,11 +40,16 @@ enum DockWindows {
     Minimized,
 }
 
+enum DockMenuKind {
+    App(DockWindows),
+    Trash { full: bool },
+}
+
 pub struct DockMenu {
     pub app: String,
     pub anchor: Rect,
     pub placement: MenuPlacement,
-    windows: DockWindows,
+    kind: DockMenuKind,
     desktop_id: Option<String>,
 }
 
@@ -75,10 +84,16 @@ impl DockMenu {
                 app: app.to_owned(),
                 anchor: Rect(number(x)?, number(y)?, number(width)?, number(height)?),
                 placement,
-                windows: match state.as_str() {
-                    "visible" | "yes" => DockWindows::Visible,
-                    "minimized" => DockWindows::Minimized,
-                    _ => DockWindows::Closed,
+                kind: if app == dock::TRASH_MENU_TARGET {
+                    DockMenuKind::Trash {
+                        full: state == "full",
+                    }
+                } else {
+                    DockMenuKind::App(match state.as_str() {
+                        "visible" | "yes" => DockWindows::Visible,
+                        "minimized" => DockWindows::Minimized,
+                        _ => DockWindows::Closed,
+                    })
                 },
                 desktop_id,
             },
@@ -87,7 +102,7 @@ impl DockMenu {
     }
 
     fn pin_action(&self, locale: &str) -> Option<(pins::DockPin, bool)> {
-        if dock::is_builtin(&self.app) {
+        if matches!(self.kind, DockMenuKind::Trash { .. }) || dock::is_builtin(&self.app) {
             return None;
         }
         if let Some(pin) = pins::current().into_iter().find(|pin| pin.key == self.app) {
@@ -107,7 +122,6 @@ impl DockMenu {
     }
 
     fn items(&self, messages: &Messages, pinned: Option<bool>) -> Vec<MenuItem> {
-        let mut items = Vec::new();
         let item = |id, key, separator_before| MenuItem {
             id,
             label: messages.get(key),
@@ -117,20 +131,32 @@ impl DockMenu {
             disabled: false,
             separator_before,
         };
-        items.push(item(
+        let windows = match self.kind {
+            DockMenuKind::App(windows) => windows,
+            DockMenuKind::Trash { full } => {
+                return vec![
+                    item(DOCK_OPEN, "shell-dock-open-trash", false),
+                    MenuItem {
+                        disabled: !full,
+                        ..item(DOCK_EMPTY_TRASH, "shell-dock-empty-trash", false)
+                    },
+                ];
+            }
+        };
+        let mut items = vec![item(
             DOCK_OPEN,
-            match self.windows {
+            match windows {
                 DockWindows::Closed => "shell-dock-open",
                 DockWindows::Visible => "shell-dock-show",
                 DockWindows::Minimized => "shell-dock-restore",
             },
             false,
-        ));
-        if self.windows != DockWindows::Closed {
+        )];
+        if windows != DockWindows::Closed {
             if dock::is_builtin(&self.app) {
                 items.push(item(DOCK_NEW, "shell-dock-new-window", false));
             }
-            if self.windows == DockWindows::Visible {
+            if windows == DockWindows::Visible {
                 items.push(item(DOCK_MINIMIZE, "shell-dock-minimize", false));
             }
             items.push(item(DOCK_CLOSE, "shell-dock-close-windows", true));
@@ -229,12 +255,36 @@ struct SystemMenuHits {
     rows: Vec<Rect>,
 }
 
+fn app_menu_items(key: &str, messages: &Messages) -> Vec<MenuItem> {
+    let item = |id, label_key, separator_before| MenuItem {
+        id,
+        label: messages.get(label_key),
+        shortcut: None,
+        icon: None,
+        checked: false,
+        disabled: false,
+        separator_before,
+    };
+    let mut items = Vec::new();
+    if matches!(key, "files" | "terminal" | "settings") {
+        items.push(item(DOCK_NEW, "shell-dock-new-window", false));
+    }
+    items.push(item(
+        DOCK_MINIMIZE,
+        "shell-dock-minimize",
+        !items.is_empty(),
+    ));
+    items.push(item(DOCK_CLOSE, "shell-dock-close-windows", true));
+    items
+}
+
 pub(super) struct SystemMenuApp {
     size: (i32, i32),
     appearance: Appearance,
     theme: Theme,
     menu: MenuState,
     dock_app: Option<DockMenuActions>,
+    app_menu: Option<(String, i32)>,
     glass: OverlayGlass,
     hits: RefCell<SystemMenuHits>,
 }
@@ -244,13 +294,34 @@ impl SystemMenuApp {
         let messages = Messages::new(locale);
         let mut menu = MenuState::default();
         menu.open_at_settled(menu_anchor(), system_menu_items(&messages));
-        Self::with_menu(appearance, menu, None, instant)
+        Self::with_menu(appearance, menu, None, None, instant)
+    }
+
+    pub(super) fn new_app_menu(
+        key: &str,
+        anchor_x: i32,
+        appearance: Appearance,
+        locale: &str,
+        instant: bool,
+    ) -> Self {
+        let messages = Messages::new(locale);
+        let mut menu = MenuState::default();
+        let anchor = Rect(anchor_x.max(PANEL_POPOVER_MARGIN), PANEL_HEIGHT, 40, 1);
+        menu.open_at_settled(anchor, app_menu_items(key, &messages));
+        Self::with_menu(
+            appearance,
+            menu,
+            None,
+            Some((key.to_owned(), anchor_x)),
+            instant,
+        )
     }
 
     fn with_menu(
         appearance: Appearance,
         mut menu: MenuState,
         dock_app: Option<DockMenuActions>,
+        app_menu: Option<(String, i32)>,
         instant: bool,
     ) -> Self {
         menu.highlighted = None;
@@ -265,6 +336,7 @@ impl SystemMenuApp {
             appearance,
             menu,
             dock_app,
+            app_menu,
             glass: OverlayGlass::new(namespace, !instant),
             hits: RefCell::new(SystemMenuHits::default()),
         }
@@ -285,8 +357,24 @@ impl SystemMenuApp {
     }
 
     fn activate(&mut self, id: u32) -> Action {
+        if let Some((key, _)) = &self.app_menu {
+            let command = match id {
+                DOCK_NEW => "new-dock",
+                DOCK_MINIMIZE => "minimize-dock",
+                DOCK_CLOSE => "close-dock",
+                _ => return Action::Ignore,
+            };
+            send_ctl(&format!("{command} {key}"));
+            return self.begin_close();
+        }
         if let Some(actions) = &self.dock_app {
             match id {
+                DOCK_OPEN if actions.app == dock::TRASH_MENU_TARGET => {
+                    spawn_app("astra-files", &["--trash"]);
+                }
+                DOCK_EMPTY_TRASH if actions.app == dock::TRASH_MENU_TARGET => {
+                    spawn_app("astra-files", &["--confirm-empty-trash"]);
+                }
                 DOCK_OPEN => dock::activate_app(
                     &actions.app,
                     actions
@@ -416,7 +504,16 @@ impl App for SystemMenuApp {
                     return Action::Ignore;
                 }
                 match key.keysym {
-                    Keysym::Escape => self.begin_close(),
+                    Keysym::Escape => {
+                        if self
+                            .dock_app
+                            .as_ref()
+                            .is_some_and(|actions| actions.app == dock::TRASH_MENU_TARGET)
+                        {
+                            query_ctl("restore-dock-trash-focus");
+                        }
+                        self.begin_close()
+                    }
                     Keysym::Down | Keysym::Tab => {
                         self.menu.move_down();
                         Action::Redraw
@@ -502,13 +599,27 @@ pub(super) fn run_system_menu(
     run_menu(app, snapshot)
 }
 
+pub(super) fn run_app_menu(
+    key: &str,
+    anchor_x: i32,
+    appearance: Appearance,
+    locale: &str,
+    snapshot: Option<PathBuf>,
+) -> ExitCode {
+    let app = SystemMenuApp::new_app_menu(key, anchor_x, appearance, locale, snapshot.is_some());
+    run_menu(app, snapshot)
+}
+
 pub(super) fn run_dock_menu(
-    request: DockMenu,
+    mut request: DockMenu,
     appearance: Appearance,
     locale: &str,
     snapshot: Option<PathBuf>,
 ) -> ExitCode {
     let instant = snapshot.is_some();
+    if !instant && let DockMenuKind::Trash { full } = &mut request.kind {
+        *full = astra_files::trash_has_items(&astra_files::trash_root().join("files"));
+    }
     let pin = request.pin_action(locale);
     let items = request.items(
         &Messages::new(locale),
@@ -527,7 +638,7 @@ pub(super) fn run_dock_menu(
         placement: request.placement,
         pin,
     };
-    let app = SystemMenuApp::with_menu(appearance, menu, Some(actions), instant);
+    let app = SystemMenuApp::with_menu(appearance, menu, Some(actions), None, instant);
     run_menu(app, snapshot)
 }
 
@@ -576,6 +687,18 @@ fn run_menu(mut app: SystemMenuApp, snapshot: Option<PathBuf>) -> ExitCode {
             Anchor::TOP | Anchor::LEFT,
             (surf_w as u32, surf_h as u32),
             (surf_y, 0, 0, surf_x),
+        )
+    } else if let Some((_, anchor_x)) = app.app_menu {
+        let surf_w = 300_i32.min(screen_w);
+        let surf_h = 240_i32.min(screen_h);
+        let surf_x = (anchor_x - PANEL_POPOVER_MARGIN).clamp(0, (screen_w - surf_w).max(0));
+        app.menu.anchor.0 = (anchor_x.max(PANEL_POPOVER_MARGIN) - surf_x).max(0);
+        app.size = (surf_w, surf_h);
+        popup_layer_options(
+            namespace,
+            Anchor::TOP | Anchor::LEFT,
+            (surf_w as u32, surf_h as u32),
+            (0, 0, 0, surf_x),
         )
     } else {
         let size = (300, 340);
@@ -972,7 +1095,7 @@ mod tests {
             app: "astra-terminal".into(),
             anchor: Rect(420, 740, 48, 48),
             placement: MenuPlacement::Above,
-            windows: DockWindows::Visible,
+            kind: DockMenuKind::App(DockWindows::Visible),
             desktop_id: None,
         };
         let messages = Messages::new("en");
@@ -988,6 +1111,7 @@ mod tests {
                 placement: request.placement,
                 pin: None,
             }),
+            None,
             true,
         );
         assert!(!app.menu.is_animating());
@@ -1006,6 +1130,15 @@ mod tests {
         // Centered horizontally over anchor (420 + 48/2 = 444).
         let center_x = region.0 + region.2 / 2;
         assert!((center_x - 444).abs() <= 2);
+
+        let app_menu = SystemMenuApp::new_app_menu("files", 46, Appearance::default(), "ru", true);
+        assert_eq!(app_menu.menu.items.len(), 3);
+        assert_eq!(app_menu.menu.items[0].id, DOCK_NEW);
+        assert_eq!(app_menu.menu.items[1].id, DOCK_MINIMIZE);
+        assert_eq!(app_menu.menu.items[2].id, DOCK_CLOSE);
+        let custom_menu = SystemMenuApp::new_app_menu("studio", 46, Appearance::default(), "en", true);
+        assert_eq!(custom_menu.menu.items.len(), 2);
+        assert_eq!(custom_menu.menu.items[0].id, DOCK_MINIMIZE);
 
         let with_id: Vec<String> = [
             "org.example.App",
@@ -1029,6 +1162,62 @@ mod tests {
         let (parsed_legacy, consumed_legacy) = DockMenu::parse(&with_id[..7]).unwrap();
         assert_eq!(consumed_legacy, 7);
         assert_eq!(parsed_legacy.desktop_id, None);
+    }
+
+    #[test]
+    fn dock_trash_menu_skips_empty_action_and_stays_inside_the_output() {
+        for locale in ["en", "uk", "ru"] {
+            for full in [false, true] {
+                let request = DockMenu {
+                    app: dock::TRASH_MENU_TARGET.into(),
+                    anchor: Rect(1260, 739, 40, 57),
+                    placement: MenuPlacement::Left,
+                    kind: DockMenuKind::Trash { full },
+                    desktop_id: None,
+                };
+                assert!(request.pin_action(locale).is_none());
+                let messages = Messages::new(locale);
+                let items = request.items(&messages, None);
+                assert_eq!(items.len(), 2);
+                assert_eq!(items[1].id, DOCK_EMPTY_TRASH);
+                assert_eq!(items[1].disabled, !full);
+                assert!(items.iter().all(|item| !item.label.starts_with("shell-")));
+
+                let mut state = MenuState::default();
+                state.open_context_at(request.anchor, items, request.placement, true);
+                state.move_down();
+                assert_eq!(state.selected_item().unwrap().id, DOCK_OPEN);
+                state.move_down();
+                assert_eq!(
+                    state.selected_item().unwrap().id,
+                    if full { DOCK_EMPTY_TRASH } else { DOCK_OPEN }
+                );
+
+                for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                    let appearance = Appearance {
+                        mode,
+                        ..Appearance::default()
+                    };
+                    render_offscreen(1280, 800, 1, |canvas| {
+                        let layout = draw_dock_menu_with_glass(
+                            canvas,
+                            &mut A11yTree::default(),
+                            WidgetId(90),
+                            &state,
+                            Theme::for_mode(mode),
+                            appearance,
+                            false,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            layout.bounds.intersection(Rect(0, 0, 1280, 800)),
+                            layout.bounds
+                        );
+                    })
+                    .unwrap();
+                }
+            }
+        }
     }
 
     #[test]

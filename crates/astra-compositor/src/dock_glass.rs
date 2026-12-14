@@ -1,3 +1,4 @@
+use astra_ui::{Color, DOCK_RIM_STRENGTH, menu_glass_tint};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -115,13 +116,14 @@ struct GlassMaterial {
     displacement: f32,
     chroma: f32,
     saturation: f32,
-    rim: f32,
+    rim: (f32, f32),
     tint: (f32, f32, f32, f32),
 }
 
-fn dock_material(spec: DockGlassSpec) -> GlassMaterial {
+fn dock_material(spec: DockGlassSpec, tray_thickness: i32) -> GlassMaterial {
     let amount = glass_amount(spec.intensity);
     let blend = |c, m, t| glass_blend(amount, c, m, t);
+    let bevel = (tray_thickness as f32 * 0.17).clamp(4.0, 14.0);
     let alpha = if spec.dark {
         blend(0.12, 0.29, 0.50)
     } else {
@@ -138,19 +140,21 @@ fn dock_material(spec: DockGlassSpec) -> GlassMaterial {
     };
     GlassMaterial {
         blur_sigma: blend(0.6, 1.0, 8.0),
-        bevel: 14.0,
-        depth: 16.0,
+        bevel,
+        depth: bevel * 0.85,
         eta: 1.0 / 1.7,
         profile: 2.5,
-        displacement: blend(36.0, 36.0, 0.0),
+        displacement: bevel * blend(2.4, 1.8, 0.0),
         chroma: 0.0,
         saturation: blend(1.4, 1.3, 1.0),
-        rim: 1.0,
+        rim: DOCK_RIM_STRENGTH,
         tint: (val, val, val, alpha),
     }
 }
 
 fn popup_material(dark: bool) -> GlassMaterial {
+    let (Color(r, g, b), alpha) = menu_glass_tint(dark);
+    let normalized = |value| f32::from(value) / 255.0;
     GlassMaterial {
         blur_sigma: 6.0,
         bevel: 14.0,
@@ -160,12 +164,13 @@ fn popup_material(dark: bool) -> GlassMaterial {
         displacement: 20.0,
         chroma: 0.03,
         saturation: 1.2,
-        rim: 1.0,
-        tint: if dark {
-            (0.17, 0.17, 0.19, 0.60)
-        } else {
-            (1.0, 1.0, 1.0, 0.60)
-        },
+        rim: (1.0, 1.0),
+        tint: (
+            normalized(r),
+            normalized(g),
+            normalized(b),
+            normalized(alpha),
+        ),
     }
 }
 
@@ -181,7 +186,7 @@ fn overlay_card_material(intensity: u8) -> GlassMaterial {
         displacement: blend(36.0, 36.0, 0.0),
         chroma: 0.0,
         saturation: blend(1.3, 1.22, 1.08),
-        rim: 0.0,
+        rim: (0.0, 0.0),
         tint: (0.0, 0.0, 0.0, 0.0),
     }
 }
@@ -697,7 +702,7 @@ impl GlassCache {
                     UniformName::new("glass_displacement", UniformType::_1f),
                     UniformName::new("glass_chroma", UniformType::_1f),
                     UniformName::new("glass_saturation", UniformType::_1f),
-                    UniformName::new("glass_rim", UniformType::_1f),
+                    UniformName::new("glass_rim", UniformType::_2f),
                     UniformName::new("glass_tint", UniformType::_4f),
                     UniformName::new("bubble_arrow", UniformType::_4f),
                 ],
@@ -793,7 +798,7 @@ impl GlassCache {
         if needs_refilter {
             patch.spec = spec;
             let material = if is_dock {
-                dock_material(spec)
+                dock_material(spec, region.logical_size.w.min(region.logical_size.h))
             } else if region.popup {
                 popup_material(spec.dark)
             } else {
@@ -942,6 +947,39 @@ impl GlassCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dock_refraction_tracks_tray_thickness_and_tapers_with_tint() {
+        let spec = DockGlassSpec {
+            intensity: 50,
+            corner_radius: 0,
+            edge: 0,
+            dark: false,
+        };
+        let compact = dock_material(spec, 58);
+        let standard = dock_material(spec, 86);
+        assert!((9.0..11.0).contains(&compact.bevel));
+        assert_eq!(standard.bevel, 14.0);
+        assert!(compact.displacement < standard.displacement);
+
+        let clear = dock_material(
+            DockGlassSpec {
+                intensity: 0,
+                ..spec
+            },
+            58,
+        );
+        let tinted = dock_material(
+            DockGlassSpec {
+                intensity: 100,
+                ..spec
+            },
+            58,
+        );
+        assert!(clear.displacement > compact.displacement && compact.displacement > 0.0);
+        assert_eq!(tinted.displacement, 0.0);
+        assert_eq!(clear.bevel, tinted.bevel);
+    }
 
     #[test]
     fn parses_overlay_glass_commands_and_rejects_invalid_inputs() {

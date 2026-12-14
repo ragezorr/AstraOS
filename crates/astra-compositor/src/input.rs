@@ -383,8 +383,12 @@ impl Astra {
                 Some(Shortcut::Files) => self.open_files = true,
                 Some(Shortcut::Installer) => self.open_installer = true,
                 Some(Shortcut::Launcher) => self.open_launcher = true,
-                Some(Shortcut::Panel) => self.focus_shell_bar(crate::state::PANEL_NAMESPACE, true),
-                Some(Shortcut::Dock) => self.focus_shell_bar(crate::dock::DOCK_NAMESPACE, true),
+                Some(Shortcut::Panel) => {
+                    self.focus_shell_bar(crate::state::PANEL_NAMESPACE, true);
+                }
+                Some(Shortcut::Dock) => {
+                    self.focus_shell_bar(crate::dock::DOCK_NAMESPACE, true);
+                }
                 Some(Shortcut::Lock) => self.open_lock = true,
                 Some(Shortcut::Screenshot(mode)) => self.open_screenshot = Some(mode.to_owned()),
                 Some(Shortcut::Hardware(action)) => self.handle_hardware_key(action),

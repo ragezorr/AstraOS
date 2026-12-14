@@ -1,4 +1,4 @@
-use super::{Canvas, Color, Rect, UiIcon};
+use super::{Canvas, Color, Face, Rect, UiIcon};
 
 macro_rules! icon {
     ($name:literal) => {
@@ -34,6 +34,10 @@ pub(super) fn draw_svg_status(
     icon: UiIcon,
     ink: Color,
 ) -> bool {
+    if let UiIcon::BatteryWithLevel(percent, charging) = icon {
+        draw_battery_level(canvas, cx, cy, percent.min(100), charging, ink);
+        return true;
+    }
     if let UiIcon::Battery(percent, charging) = icon {
         let (shell, charge, bolt): (&[u8], &[u8], Option<&[u8]>) = if charging {
             (
@@ -63,6 +67,7 @@ pub(super) fn draw_svg_status(
         UiIcon::Wifi | UiIcon::WifiSignal(_) => icon!("wifi-3"),
         UiIcon::WifiOff => icon!("wifi-off"),
         UiIcon::WifiAlert => icon!("wifi-alert"),
+        UiIcon::Ethernet => icon!("ethernet"),
         UiIcon::BatteryLow => icon!("battery-low-power"),
         UiIcon::VolumeZero => icon!("volume-zero"),
         UiIcon::VolumeLow => icon!("volume-low"),
@@ -96,6 +101,79 @@ pub(super) fn draw_svg_status(
     };
     draw_mask(canvas, cx, cy, mask, ink);
     true
+}
+
+fn draw_battery_level(
+    canvas: &mut Canvas<'_>,
+    cx: i32,
+    cy: i32,
+    percent: u8,
+    charging: bool,
+    ink: Color,
+) {
+    let dark_ink = ink.relative_luminance() < 0.2;
+    let body = Rect(cx - 15, cy - 7, 27, 14);
+    let inside = body.inset(1, 1);
+    let track = body.inset(2, 2);
+    let terminal = Rect(body.0 + body.2 + 1, cy - 2, 2, 4);
+    let low = !charging && percent <= 15;
+    let accent_red = if dark_ink {
+        Color(215, 42, 54)
+    } else {
+        Color(255, 69, 58)
+    };
+    let accent_green = if dark_ink {
+        Color(34, 155, 82)
+    } else {
+        Color(48, 209, 88)
+    };
+    let border_color = if low { accent_red } else { ink };
+    let (fill_color, fill_alpha) = if charging {
+        (accent_green, if dark_ink { 92 } else { 104 })
+    } else if low {
+        (accent_red, if dark_ink { 96 } else { 112 })
+    } else {
+        (ink, if dark_ink { 54 } else { 68 })
+    };
+    let text_color = if low { accent_red } else { ink };
+    let bolt_color = if charging {
+        if dark_ink {
+            Color(18, 128, 64)
+        } else {
+            Color(74, 224, 114)
+        }
+    } else {
+        ink
+    };
+
+    // Subtle translucent shell interior plus crisp border and terminal cap.
+    canvas.alpha_rounded(inside, 3, border_color, if low { 26 } else { 18 });
+    canvas.alpha_stroke_rounded(body, 4, 1, border_color, 210);
+    canvas.alpha_rounded(terminal, 1, border_color, 185);
+
+    let fill_width = (track.2 * i32::from(percent) + 50) / 100;
+    if fill_width > 0 {
+        let filled = Rect(track.0, track.1, fill_width, track.3);
+        canvas.with_clip(filled, |canvas| {
+            canvas.alpha_rounded(track, 2, fill_color, fill_alpha);
+        });
+    }
+
+    let number = percent.to_string();
+    let label = Rect(
+        body.0,
+        body.1,
+        body.2 - if charging { 7 } else { 0 },
+        body.3,
+    );
+    canvas.text_centered(label, &number, Face::InterfaceSemibold, 10, text_color);
+    if charging {
+        let x = (body.0 + body.2 - 7) as f32;
+        let y = cy as f32;
+        canvas.capsule_line_aa(x + 1.0, y - 3.0, x - 0.5, y + 0.25, 1.15, bolt_color, 255);
+        canvas.capsule_line_aa(x - 0.5, y + 0.25, x + 2.0, y + 0.25, 1.15, bolt_color, 255);
+        canvas.capsule_line_aa(x + 2.0, y + 0.25, x + 0.5, y + 3.5, 1.15, bolt_color, 255);
+    }
 }
 
 fn draw_mask(canvas: &mut Canvas<'_>, cx: i32, cy: i32, atlas: &[u8], color: Color) {
@@ -274,6 +352,7 @@ mod tests {
             UiIcon::WifiSignal(3),
             UiIcon::WifiOff,
             UiIcon::WifiAlert,
+            UiIcon::Ethernet,
             UiIcon::Battery(0, false),
             UiIcon::Battery(80, true),
             UiIcon::BatteryLow,
@@ -343,5 +422,49 @@ mod tests {
             cutout_pixels >= 4,
             "expected transparent cutout halo around charging bolt, found {cutout_pixels} px"
         );
+    }
+
+    #[test]
+    fn battery_level_draws_contrasting_digits_inside_its_fixed_body() {
+        for ink in [Color(24, 24, 27), Color(255, 255, 255)] {
+            for scale in [1, 2] {
+                let draw = |percent, charging| {
+                    crate::render_offscreen(32, 20, scale, |canvas| {
+                        canvas.clear_transparent();
+                        canvas.icon(
+                            Rect(0, 0, 32, 20),
+                            UiIcon::BatteryWithLevel(percent, charging),
+                            ink,
+                        );
+                    })
+                    .unwrap()
+                };
+                let full = draw(100, false);
+                let empty = draw(0, false);
+                let low = draw(12, false);
+                let charging = draw(67, true);
+                let is_inside_body = |i: usize| {
+                    let x = i as i32 % full.width;
+                    let y = i as i32 / full.width;
+                    (4 * scale..24 * scale).contains(&x) && (6 * scale..14 * scale).contains(&y)
+                };
+                // Full battery keeps translucent fill so digits remain crisp and single-colored.
+                assert!(full.pixels.as_chunks::<4>().0.iter().enumerate().any(
+                    |(i, pixel)| {
+                        is_inside_body(i)
+                            && pixel[3] == 255
+                            && pixel[0].abs_diff(ink.2) <= 12
+                            && pixel[2].abs_diff(ink.0) <= 12
+                    }
+                ));
+                let center = ((10 * scale * empty.width) + 6 * scale) as usize * 4;
+                assert!(empty.pixels[center + 3] < full.pixels[center + 3]);
+                // Low battery tints the outline red.
+                let border_px = ((3 * scale * low.width) + 12 * scale) as usize * 4;
+                assert!(low.pixels[border_px + 2] > low.pixels[border_px + 1] + 80);
+                assert_ne!(full.pixels, charging.pixels);
+                assert_eq!(full.width, 32 * scale);
+            }
+        }
     }
 }

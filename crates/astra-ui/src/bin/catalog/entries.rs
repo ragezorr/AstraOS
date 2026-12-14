@@ -209,6 +209,42 @@ pub const CATEGORIES: &[Category] = &[
                 ),
             )
             .state("catalog-state-closed"),
+            Entry::new(
+                "dock-trash-empty",
+                "files-trash",
+                shell_popup(
+                    &[
+                        "--dock-menu",
+                        "@trash",
+                        "above",
+                        "613",
+                        "714",
+                        "54",
+                        "86",
+                        "empty",
+                    ],
+                    DOCK_MENU,
+                ),
+            )
+            .state("catalog-state-empty"),
+            Entry::new(
+                "dock-trash-full",
+                "files-trash",
+                shell_popup(
+                    &[
+                        "--dock-menu",
+                        "@trash",
+                        "above",
+                        "613",
+                        "714",
+                        "54",
+                        "86",
+                        "full",
+                    ],
+                    DOCK_MENU,
+                ),
+            )
+            .state("catalog-state-filled"),
         ],
     },
     Category {

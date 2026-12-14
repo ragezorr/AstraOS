@@ -102,7 +102,11 @@ pub fn menus(mode: ThemeMode, locale: &str) -> Result<OffscreenSurface, Box<dyn 
                 items[0].checked = true;
             }
             let mut state = MenuState::default();
-            state.open_context_at(anchor, items, placement, true);
+            if i < 2 {
+                state.open_at(anchor, items);
+            } else {
+                state.open_context_at(anchor, items, placement, true);
+            }
             state.set_highlighted(Some(1), true);
             if bubble {
                 draw_dock_menu(

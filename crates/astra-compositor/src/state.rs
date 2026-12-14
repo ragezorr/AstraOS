@@ -68,6 +68,11 @@ use crate::{
 
 pub(crate) const PANEL_NAMESPACE: &str = "astra-panel";
 pub(crate) const DOCK_MENU_NAMESPACE: &str = "astra-dock-menu";
+
+enum DockTrashFocus {
+    AfterClose(WlSurface),
+    Ready,
+}
 pub(crate) const DISMISSIBLE_OVERLAYS: &[&str] = &[
     DOCK_MENU_NAMESPACE,
     "astra-system-menu",
@@ -101,6 +106,7 @@ pub struct Astra {
     pub open_installer: bool,
     pub open_launcher: bool,
     pub open_system_menu: bool,
+    pub open_app_menu: Option<(String, i32)>,
     pub open_about: bool,
     pub open_quick_settings: bool,
     pub open_notification_center: bool,
@@ -109,12 +115,16 @@ pub struct Astra {
     pub pending_screenshot: Option<PendingScreenshot>,
     pub open_status_popup: Option<(String, i32)>,
     pub open_dock_menu: Option<Vec<String>>,
+    dock_trash_focus: Option<DockTrashFocus>,
     pub dismiss_overlays: bool,
     pub dismiss_dock_menu: bool,
     pub active_panel_overlay: Option<String>,
     pub panel_watchers: Vec<UnixStream>,
     pub panel_dirty: bool,
     pub panel_refresh_seq: u64,
+    panel_light_backdrop: u32,
+    panel_dark_backdrop: u32,
+    pub(crate) panel_active_app: Option<(String, String)>,
     pub open_dock: bool,
     pub dock_glass: Option<DockGlassSpec>,
     pub overlay_glass: Option<OverlayGlassSpec>,
@@ -212,6 +222,7 @@ impl Astra {
             open_installer: false,
             open_launcher: false,
             open_system_menu: false,
+            open_app_menu: None,
             open_about: false,
             open_quick_settings: false,
             open_notification_center: false,
@@ -220,12 +231,16 @@ impl Astra {
             pending_screenshot: None,
             open_status_popup: None,
             open_dock_menu: None,
+            dock_trash_focus: None,
             dismiss_overlays: false,
             dismiss_dock_menu: false,
             active_panel_overlay: None,
             panel_watchers: Vec::new(),
             panel_dirty: false,
             panel_refresh_seq: 0,
+            panel_light_backdrop: 0,
+            panel_dark_backdrop: u32::MAX,
+            panel_active_app: None,
             open_dock: false,
             dock_glass: None,
             overlay_glass: None,
@@ -385,6 +400,15 @@ impl Astra {
         self.panel_dirty = true;
     }
 
+    pub(crate) fn set_panel_backdrop(&mut self, light: u32, dark: u32) {
+        if self.panel_light_backdrop != light || self.panel_dark_backdrop != dark {
+            self.panel_light_backdrop = light;
+            self.panel_dark_backdrop = dark;
+            self.panel_dirty = true;
+            self.publish_panel();
+        }
+    }
+
     pub fn active_xkb(&self) -> &str {
         let group = self.seat.get_keyboard().map_or(0, |keyboard| {
             keyboard.modifier_state().serialized.layout_effective as usize
@@ -402,10 +426,18 @@ impl Astra {
         if !std::mem::take(&mut self.panel_dirty) || self.panel_watchers.is_empty() {
             return;
         }
+        let (app_key, app_label) = self
+            .panel_active_app
+            .as_ref()
+            .map_or(("-", "-"), |(k, l)| (k.as_str(), l.as_str()));
         let line = format!(
-            "{} {}\n",
+            "{} {} {:08x} {:08x} {} {}\n",
             self.active_panel_overlay.as_deref().unwrap_or("none"),
-            self.panel_refresh_seq
+            self.panel_refresh_seq,
+            self.panel_light_backdrop,
+            self.panel_dark_backdrop,
+            crate::dock::percent_encode(app_key),
+            crate::dock::percent_encode(app_label),
         );
         self.panel_watchers
             .retain_mut(|watcher| watcher.write_all(line.as_bytes()).is_ok());
@@ -598,15 +630,15 @@ impl Astra {
         self.needs_redraw = true;
     }
 
-    pub fn focus_shell_bar(&mut self, namespace: &str, focused: bool) {
+    pub fn focus_shell_bar(&mut self, namespace: &str, focused: bool) -> bool {
         if self.greeter_mode || self.lock_active {
-            return;
+            return false;
         }
         let Some(keyboard) = self.seat.get_keyboard() else {
-            return;
+            return false;
         };
         let Some(output) = self.space.outputs().next() else {
-            return;
+            return false;
         };
         let current = keyboard.current_focus();
         let panel = {
@@ -618,7 +650,7 @@ impl Astra {
                             == KeyboardInteractivity::Exclusive
                 })
             {
-                return;
+                return false;
             }
             map.layers_on(Layer::Top)
                 .find(|layer| layer.namespace() == namespace && layer.can_receive_keyboard_focus())
@@ -627,10 +659,49 @@ impl Astra {
         if let Some(panel) = panel {
             if focused {
                 keyboard.set_focus(self, Some(panel), SERIAL_COUNTER.next_serial());
+                return true;
             } else if current.as_ref() == Some(&panel) {
                 self.restore_window_focus();
+                return true;
             }
         }
+        false
+    }
+
+    fn request_dock_trash_focus(&mut self) {
+        if self.lock_active || self.greeter_mode {
+            return;
+        }
+        let current = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
+        let Some(surface) = current else {
+            return;
+        };
+        if self.space.outputs().any(|output| {
+            layer_map_for_output(output)
+                .layers_on(Layer::Overlay)
+                .any(|layer| {
+                    layer.namespace() == DOCK_MENU_NAMESPACE && *layer.wl_surface() == surface
+                })
+        }) {
+            self.dock_trash_focus = Some(DockTrashFocus::AfterClose(surface));
+        }
+    }
+
+    pub(crate) fn restore_dock_trash_focus(
+        &mut self,
+        destroyed: &WlSurface,
+        had_focus: bool,
+    ) -> bool {
+        if !matches!(&self.dock_trash_focus, Some(DockTrashFocus::AfterClose(menu)) if menu == destroyed)
+        {
+            return false;
+        }
+        self.dock_trash_focus = None;
+        if had_focus && self.focus_shell_bar(DOCK_NAMESPACE, true) {
+            self.dock_trash_focus = Some(DockTrashFocus::Ready);
+            return true;
+        }
+        false
     }
 
     pub fn spawn_terminal(&self) -> std::io::Result<Child> {
@@ -1033,6 +1104,13 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
             state.focus_shell_bar(PANEL_NAMESPACE, false);
         } else if trimmed == "unfocus-dock" {
             state.focus_shell_bar(DOCK_NAMESPACE, false);
+        } else if trimmed == "restore-dock-trash-focus" {
+            state.request_dock_trash_focus();
+        } else if trimmed == "take-dock-trash-focus" {
+            if matches!(state.dock_trash_focus, Some(DockTrashFocus::Ready)) {
+                state.dock_trash_focus = None;
+                let _ = writeln!(stream, "trash");
+            }
         } else if trimmed == "ensure-dock" {
             state.open_dock = true;
         } else if let Some(value) = trimmed.strip_prefix("dock-glass ") {
@@ -1229,6 +1307,16 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
             if !state.greeter_mode && !state.lock_active {
                 state.open_system_menu = true;
             }
+        } else if let Some(rest) = trimmed.strip_prefix("app-menu\t") {
+            let mut parts = rest.split('\t');
+            if let (Some(key), Some(anchor)) = (
+                parts.next().filter(|k| !k.is_empty()),
+                parts.next().and_then(|s| s.parse::<i32>().ok()),
+            ) && !state.greeter_mode
+                && !state.lock_active
+            {
+                state.open_app_menu = Some((key.to_owned(), anchor));
+            }
         } else if trimmed == "about" {
             if !state.greeter_mode && !state.lock_active {
                 state.open_about = true;
@@ -1361,7 +1449,52 @@ pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 
 #[cfg(test)]
 mod tests {
+    use smithay::reexports::wayland_server::{Resource, backend::ObjectId};
+
     use super::*;
+
+    #[test]
+    fn setting_keyboard_focus_keeps_the_compositor_responsive() {
+        let (done, completed) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut event_loop = EventLoop::try_new().unwrap();
+            let display = Display::new().unwrap();
+            let mut state = {
+                let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+                let runtime =
+                    std::env::temp_dir().join(format!("astra-focus-test-{}", std::process::id()));
+                fs::create_dir_all(&runtime).unwrap();
+                let previous_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+                // SAFETY: serialized by TEST_ENV_LOCK in unit tests.
+                unsafe { std::env::set_var("XDG_RUNTIME_DIR", &runtime) };
+                let state = Astra::new(&mut event_loop, display, None, false);
+                // SAFETY: still holding TEST_ENV_LOCK.
+                unsafe {
+                    if let Some(previous) = previous_runtime {
+                        std::env::set_var("XDG_RUNTIME_DIR", previous);
+                    } else {
+                        std::env::remove_var("XDG_RUNTIME_DIR");
+                    }
+                }
+                state.unwrap()
+            };
+
+            // An inert surface is enough to run the seat focus callback without a client.
+            let surface = WlSurface::from_id(&state.display_handle, ObjectId::null()).unwrap();
+            let keyboard = state.seat.get_keyboard().unwrap();
+            keyboard.set_focus(
+                &mut state,
+                Some(surface.clone()),
+                SERIAL_COUNTER.next_serial(),
+            );
+            assert_eq!(keyboard.current_focus(), Some(surface));
+            state.publish_dock();
+            done.send(()).unwrap();
+        });
+        completed
+            .recv_timeout(Duration::from_secs(5))
+            .expect("keyboard focus and dock publication must complete");
+    }
     use std::io::Read;
 
     #[test]
