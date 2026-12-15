@@ -1,6 +1,11 @@
 mod appearance_page;
 mod backend;
+mod bluetooth_backend;
+mod bluetooth_page;
 mod menubar_page;
+mod power_backend;
+mod power_page;
+mod updates_page;
 mod wallpaper_page;
 
 use std::{cell::RefCell, path::PathBuf, process::ExitCode};
@@ -9,15 +14,15 @@ use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, Action, AlertKind, App, Appearance, ButtonSpec, ButtonVariant, Canvas, Color,
     ControlSize, ControlState, DOCK_ICON_MAX, DOCK_ICON_MIN, DockConfig, DockPosition, DockStyle,
-    Event, Face, KeyEvent, Keysym, MenuItem, MenuState, Metrics, Modifiers, Pointer, Rect,
-    ScrollState, SearchFieldSpec, SegmentedSpec, SelectSpec, SidebarGroup, SidebarItem,
+    Event, Face, KeyEvent, Keysym, MenuItem, MenuState, Metrics, Modifiers, Pointer, PowerConfig,
+    Rect, ScrollState, SearchFieldSpec, SegmentedSpec, SelectSpec, SidebarGroup, SidebarItem,
     SidebarSpec, SidebarStyle, SliderSpec, SpringValue, TextInputState, TextKeyResult, Theme,
-    ThemeMode, ToggleSpec, ToolbarItemSpec, UiIcon, WidgetId, WindowControlsSpec, WindowOptions,
-    WindowSidebar, channel, draw_alert, draw_button, draw_menu, draw_preference_group,
-    draw_preference_heading, draw_scrollbar, draw_search_field, draw_segmented_control,
-    draw_select, draw_settings_divider, draw_sidebar, draw_slider, draw_switch_row,
-    draw_toolbar_group, draw_window_controls, render_offscreen, slider_key_step,
-    slider_value_from_x,
+    ThemeMode, ToggleSpec, ToolbarItemSpec, UiIcon, UpdateCache, UpdateCheckResult, UpdatesConfig,
+    WidgetId, WindowControlsSpec, WindowOptions, WindowSidebar, channel, check_system_updates,
+    draw_alert, draw_button, draw_menu, draw_preference_group, draw_preference_heading,
+    draw_scrollbar, draw_search_field, draw_segmented_control, draw_select, draw_settings_divider,
+    draw_sidebar, draw_slider, draw_switch_row, draw_toolbar_group, draw_window_controls,
+    render_offscreen, slider_key_step, slider_value_from_x,
 };
 use backend::{
     AudioState, NetworkState, OutputInfo, SessionLocaleConfig, load_session_locale_from,
@@ -65,19 +70,25 @@ enum Section {
     Language,
     Display,
     Network,
+    Bluetooth,
     Sound,
+    Power,
+    Updates,
 }
 
 impl Section {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 11] = [
         Self::Appearance,
         Self::Wallpaper,
         Self::Dock,
         Self::MenuBar,
         Self::Display,
         Self::Network,
+        Self::Bluetooth,
         Self::Sound,
+        Self::Power,
         Self::Language,
+        Self::Updates,
     ];
 
     fn personalization(self) -> bool {
@@ -100,7 +111,10 @@ impl Section {
             Self::Language => "settings-nav-language",
             Self::Display => "settings-nav-display",
             Self::Network => "settings-nav-network",
+            Self::Bluetooth => "settings-nav-bluetooth",
             Self::Sound => "settings-nav-sound",
+            Self::Power => "settings-nav-power",
+            Self::Updates => "settings-nav-updates",
         }
     }
 
@@ -113,7 +127,10 @@ impl Section {
             Self::Language => UiIcon::Globe,
             Self::Display => UiIcon::Display,
             Self::Network => UiIcon::Wifi,
+            Self::Bluetooth => UiIcon::Bluetooth,
             Self::Sound => UiIcon::Volume,
+            Self::Power => UiIcon::Power,
+            Self::Updates => UiIcon::Download,
         }
     }
 
@@ -126,7 +143,10 @@ impl Section {
             Self::Language => Color(0, 136, 255),
             Self::Display => Color(30, 178, 214),
             Self::Network => Color(10, 132, 255),
+            Self::Bluetooth => Color(10, 132, 255),
             Self::Sound => Color(255, 69, 96),
+            Self::Power => Color(52, 199, 89),
+            Self::Updates => Color(48, 176, 199),
         }
     }
 }
@@ -136,6 +156,10 @@ enum OpenMenu {
     None,
     Language,
     Layout,
+    PowerScreenOff,
+    PowerAutoLock,
+    PowerSuspend,
+    PowerLid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -217,9 +241,15 @@ struct SettingsHits {
     wifi_switch: Option<Rect>,
     net_refresh_btn: Option<Rect>,
     net_device_btns: Vec<(String, bool, Rect)>,
+    // Bluetooth
+    bluetooth: bluetooth_page::BluetoothHits,
     // Sound
     vol_slider: Option<Rect>,
     mute_switch: Option<Rect>,
+    // Power
+    power: power_page::PowerHits,
+    // Updates
+    updates: updates_page::UpdatesHits,
     // Open dropdown menu
     menu_rows: Vec<Rect>,
 }
@@ -258,7 +288,10 @@ fn parse_cli() -> Result<Cli, String> {
                     "language" => Section::Language,
                     "display" => Section::Display,
                     "network" => Section::Network,
+                    "bluetooth" => Section::Bluetooth,
                     "sound" => Section::Sound,
+                    "power" => Section::Power,
+                    "updates" => Section::Updates,
                     other => return Err(format!("unknown section: {other}")),
                 };
                 i += 2;
@@ -360,6 +393,25 @@ fn main() -> ExitCode {
             app.wallpaper.finish(WallpaperChange::Load.run());
         }
     }
+    if cli.section == Section::Bluetooth && cli.snapshot.is_some() && !app.bluetooth.available {
+        app.bluetooth = bluetooth_page::snapshot_mock_state();
+        app.bt_anim
+            .snap(if app.bluetooth.powered { 1.0 } else { 0.0 });
+    }
+    if cli.section == Section::Power && cli.snapshot.is_some() {
+        let (mock_profiles, mock_battery) = power_page::snapshot_mock();
+        if !app.power_profiles.available {
+            app.power_profiles = mock_profiles;
+            app.power_profile_anim.snap(1.0);
+        }
+        if !app.battery.present {
+            app.battery = mock_battery;
+        }
+    }
+    if cli.section == Section::Updates && cli.snapshot.is_some() {
+        app.updates_cache = updates_page::snapshot_mock_cache();
+        app.updates_checking = false;
+    }
 
     if let Some(path) = cli.snapshot {
         let surface = match render_offscreen(WIDTH, HEIGHT, 1, |c| app.draw(c)) {
@@ -398,7 +450,17 @@ fn main() -> ExitCode {
 
 enum SettingsMsg {
     Network(NetworkState),
+    Bluetooth(bluetooth_backend::BluetoothAdapterState),
+    BluetoothDone(
+        Result<(), String>,
+        bluetooth_backend::BluetoothAdapterState,
+    ),
     Audio(AudioState),
+    Power(
+        power_backend::PowerProfileState,
+        power_backend::BatterySummary,
+    ),
+    Updates(UpdateCheckResult),
     Output(OutputInfo),
     CommandError(String),
     Wallpaper(std::io::Result<WallpaperLoadedState>),
@@ -431,6 +493,15 @@ struct SettingsApp {
     dock: DockConfig,
     output: OutputInfo,
     network: NetworkState,
+    bluetooth: bluetooth_backend::BluetoothAdapterState,
+    bt_busy_path: Option<String>,
+    bt_scanning: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    power_config: PowerConfig,
+    power_profiles: power_backend::PowerProfileState,
+    battery: power_backend::BatterySummary,
+    updates_config: UpdatesConfig,
+    updates_cache: UpdateCache,
+    updates_checking: bool,
     audio: AudioState,
     dragging_vol: bool,
     dragging_vol_unmuted: bool,
@@ -451,7 +522,11 @@ struct SettingsApp {
     dock_trash_anim: SpringValue,
     dock_indicators_anim: SpringValue,
     wifi_anim: SpringValue,
+    bt_anim: SpringValue,
     mute_anim: SpringValue,
+    power_profile_anim: SpringValue,
+    lock_on_suspend_anim: SpringValue,
+    updates_auto_anim: SpringValue,
 
     banner: Option<(AlertKind, String)>,
     open_menu: OpenMenu,
@@ -464,10 +539,21 @@ impl SettingsApp {
     fn new(appearance: Appearance, locale: &str) -> Self {
         let mut app = Self::new_base(appearance, locale, None);
         app.network = probe_network();
+        app.bluetooth = bluetooth_backend::probe_bluetooth();
+        app.power_profiles = power_backend::probe_power_profiles();
+        app.battery = power_backend::probe_battery();
         app.audio = probe_audio();
         app.output = probe_output();
         app.wifi_anim
             .snap(if app.network.wifi_enabled { 1.0 } else { 0.0 });
+        app.bt_anim
+            .snap(if app.bluetooth.powered { 1.0 } else { 0.0 });
+        app.power_profile_anim.snap(
+            power_backend::PowerProfile::ALL
+                .iter()
+                .position(|p| *p == app.power_profiles.active)
+                .unwrap_or(1) as f32,
+        );
         app.mute_anim.snap(if app.audio.muted { 1.0 } else { 0.0 });
         app
     }
@@ -503,6 +589,12 @@ impl SettingsApp {
             .unwrap_or(0);
         let dock = DockConfig::current();
         let network = NetworkState::default();
+        let bluetooth = bluetooth_backend::BluetoothAdapterState::default();
+        let power_config = PowerConfig::current();
+        let power_profiles = power_backend::PowerProfileState::default();
+        let battery = power_backend::BatterySummary::default();
+        let updates_config = UpdatesConfig::load();
+        let updates_cache = UpdateCache::load();
         let audio = AudioState::default();
 
         Self {
@@ -565,8 +657,29 @@ impl SettingsApp {
             dock_trash_anim: SpringValue::gentle(if dock.show_trash { 1.0 } else { 0.0 }),
             dock_indicators_anim: SpringValue::gentle(if dock.show_indicators { 1.0 } else { 0.0 }),
             wifi_anim: SpringValue::gentle(0.0),
+            bt_anim: SpringValue::gentle(0.0),
             mute_anim: SpringValue::gentle(0.0),
+            power_profile_anim: SpringValue::snappy(1.0),
+            lock_on_suspend_anim: SpringValue::gentle(if power_config.lock_on_suspend {
+                1.0
+            } else {
+                0.0
+            }),
+            updates_auto_anim: SpringValue::gentle(if updates_config.auto_check {
+                1.0
+            } else {
+                0.0
+            }),
             network,
+            bluetooth,
+            bt_busy_path: None,
+            bt_scanning: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            power_config,
+            power_profiles,
+            battery,
+            updates_config,
+            updates_cache,
+            updates_checking: false,
             audio,
             dragging_vol: false,
             dragging_vol_unmuted: false,
@@ -609,6 +722,9 @@ impl SettingsApp {
 
     fn show_section(&mut self, section: Section) {
         if self.section != section {
+            if self.section == Section::Bluetooth {
+                self.stop_bluetooth_scan_if_active();
+            }
             self.wallpaper.leave();
             self.banner = None;
             self.scroll_offset = 0;
@@ -627,7 +743,18 @@ impl SettingsApp {
             }
             Section::Display => self.refresh_output_async(),
             Section::Network => self.refresh_network_async(),
+            Section::Bluetooth => self.refresh_bluetooth_async(),
             Section::Sound => self.refresh_audio_async(),
+            Section::Power => self.refresh_power_async(),
+            Section::Updates => {
+                if self.tx.is_some()
+                    && self
+                        .updates_cache
+                        .is_stale(astra_ui::now_epoch_secs(), 1)
+                {
+                    self.refresh_updates_async();
+                }
+            }
             Section::Appearance | Section::MenuBar | Section::Language => {}
         }
     }
@@ -679,11 +806,152 @@ impl SettingsApp {
                 s.spawn(move || {
                     let _ = tx_net.send(SettingsMsg::Network(probe_network()));
                 });
+                let tx_bt = tx.clone();
+                s.spawn(move || {
+                    let _ = tx_bt.send(SettingsMsg::Bluetooth(bluetooth_backend::probe_bluetooth()));
+                });
                 s.spawn(move || {
                     let _ = tx_aud.send(SettingsMsg::Audio(probe_audio()));
                 });
+                let tx_pwr = tx.clone();
+                s.spawn(move || {
+                    let _ = tx_pwr.send(SettingsMsg::Power(
+                        power_backend::probe_power_profiles(),
+                        power_backend::probe_battery(),
+                    ));
+                });
                 let _ = tx.send(SettingsMsg::Output(probe_output()));
             });
+        });
+    }
+
+    fn refresh_power_async(&mut self) {
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                let _ = tx.send(SettingsMsg::Power(
+                    power_backend::probe_power_profiles(),
+                    power_backend::probe_battery(),
+                ));
+            });
+        } else {
+            self.power_profiles = power_backend::probe_power_profiles();
+            self.battery = power_backend::probe_battery();
+            self.power_profile_anim.snap(
+                power_backend::PowerProfile::ALL
+                    .iter()
+                    .position(|p| *p == self.power_profiles.active)
+                    .unwrap_or(1) as f32,
+            );
+        }
+    }
+
+    fn save_power(&mut self) {
+        match self.power_config.save_user() {
+            Ok(()) => {
+                self.banner = None;
+                send_ctl("reload-power");
+            }
+            Err(err) => {
+                let msg = self
+                    .messages
+                    .get_with_args("settings-err-command", &[("detail", &err.to_string())]);
+                self.banner = Some((AlertKind::Error, msg));
+            }
+        }
+    }
+
+    fn refresh_updates_async(&mut self) {
+        if self.updates_checking {
+            return;
+        }
+        if let Some(tx) = self.tx.clone() {
+            self.updates_checking = true;
+            std::thread::spawn(move || {
+                let res = check_system_updates();
+                let mut cache = UpdateCache::load();
+                cache.result = res.clone();
+                let _ = cache.save();
+                let _ = tx.send(SettingsMsg::Updates(res));
+            });
+        } else {
+            let res = check_system_updates();
+            self.updates_cache.result = res;
+        }
+    }
+
+    fn install_updates(&mut self) {
+        let done_msg = self.messages.get("settings-updates-terminal-done");
+        let spawn = std::process::Command::new("astra-terminal")
+            .args([
+                "-e",
+                "/bin/sh",
+                "-c",
+                "sudo pacman -Syu; printf '\\n%s\\n' \"$1\"; read -r _",
+                "astra-update",
+                &done_msg,
+            ])
+            .spawn();
+        if let Err(err) = spawn {
+            let msg = self
+                .messages
+                .get_with_args("settings-err-command", &[("detail", &err.to_string())]);
+            self.banner = Some((AlertKind::Error, msg));
+        }
+    }
+
+    fn refresh_bluetooth_async(&mut self) {
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                let _ = tx.send(SettingsMsg::Bluetooth(bluetooth_backend::probe_bluetooth()));
+            });
+        } else {
+            self.bluetooth = bluetooth_backend::probe_bluetooth();
+            self.bt_anim
+                .snap(if self.bluetooth.powered { 1.0 } else { 0.0 });
+        }
+    }
+
+    fn stop_bluetooth_scan_if_active(&mut self) {
+        use std::sync::atomic::Ordering;
+        let was_scanning = self.bt_scanning.swap(false, Ordering::SeqCst);
+        if (was_scanning || self.bluetooth.discovering) && !self.bluetooth.adapter_path.is_empty() {
+            self.bluetooth.discovering = false;
+            let adapter = self.bluetooth.adapter_path.clone();
+            if let Some(tx) = self.tx.clone() {
+                std::thread::spawn(move || {
+                    let _ = bluetooth_backend::set_discovery(&adapter, false);
+                    let _ = tx.send(SettingsMsg::Bluetooth(bluetooth_backend::probe_bluetooth()));
+                });
+            } else {
+                let _ = bluetooth_backend::set_discovery(&adapter, false);
+            }
+        }
+    }
+
+    fn start_bluetooth_poll_while_scanning(&self) {
+        use std::sync::atomic::Ordering;
+        if self.bt_scanning.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let Some(tx) = self.tx.clone() else {
+            self.bt_scanning.store(false, Ordering::SeqCst);
+            return;
+        };
+        let active = self.bt_scanning.clone();
+        std::thread::spawn(move || {
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                if !active.load(Ordering::SeqCst) {
+                    break;
+                }
+                let state = bluetooth_backend::probe_bluetooth();
+                let still_scanning = state.powered && state.discovering;
+                if tx.send(SettingsMsg::Bluetooth(state)).is_err() || !still_scanning {
+                    active.store(false, Ordering::SeqCst);
+                    break;
+                }
+            }
+            active.store(false, Ordering::SeqCst);
         });
     }
 
@@ -757,7 +1025,11 @@ impl SettingsApp {
             || self.dock_trash_anim.is_active()
             || self.dock_indicators_anim.is_active()
             || self.wifi_anim.is_active()
+            || self.bt_anim.is_active()
             || self.mute_anim.is_active()
+            || self.power_profile_anim.is_active()
+            || self.lock_on_suspend_anim.is_active()
+            || self.updates_auto_anim.is_active()
     }
 
     fn action_for_state(&self) -> Action {
@@ -879,7 +1151,10 @@ impl SettingsApp {
                 DEVICES_TOP + self.network_devices_height()
             }
             Section::Network => 44,
+            Section::Bluetooth => bluetooth_page::content_height(&self.bluetooth),
             Section::Sound => SOUND_HEIGHT + if self.audio.available { 0 } else { 56 },
+            Section::Power => power_page::HEIGHT,
+            Section::Updates => updates_page::content_height(&self.updates_cache.result),
         };
         2 * CONTENT_PADDING + page + if self.banner.is_some() { 54 } else { 0 }
     }
@@ -990,6 +1265,58 @@ impl SettingsApp {
                     separator_before: false,
                 })
                 .collect(),
+            OpenMenu::PowerScreenOff => power_page::SCREEN_OFF_SECS
+                .iter()
+                .enumerate()
+                .map(|(i, &secs)| MenuItem {
+                    id: i as u32,
+                    label: power_page::timeout_label(&self.messages, secs),
+                    shortcut: None,
+                    icon: None,
+                    checked: secs == self.power_config.screen_off_secs,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
+            OpenMenu::PowerAutoLock => power_page::AUTO_LOCK_SECS
+                .iter()
+                .enumerate()
+                .map(|(i, &secs)| MenuItem {
+                    id: i as u32,
+                    label: power_page::timeout_label(&self.messages, secs),
+                    shortcut: None,
+                    icon: None,
+                    checked: secs == self.power_config.auto_lock_secs,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
+            OpenMenu::PowerSuspend => power_page::SUSPEND_SECS
+                .iter()
+                .enumerate()
+                .map(|(i, &secs)| MenuItem {
+                    id: i as u32,
+                    label: power_page::timeout_label(&self.messages, secs),
+                    shortcut: None,
+                    icon: None,
+                    checked: secs == self.power_config.suspend_secs,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
+            OpenMenu::PowerLid => power_page::LID_ACTIONS
+                .iter()
+                .enumerate()
+                .map(|(i, &action)| MenuItem {
+                    id: i as u32,
+                    label: power_page::lid_action_label(&self.messages, action),
+                    shortcut: None,
+                    icon: None,
+                    checked: action == self.power_config.lid_close_action,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
             OpenMenu::None => Vec::new(),
         };
         self.menu.open_at(anchor, items);
@@ -1004,6 +1331,22 @@ impl SettingsApp {
             OpenMenu::Layout if idx < LAYOUTS.len() => {
                 self.layout_idx = idx;
                 send_ctl(&format!("set-xkb {}", LAYOUTS[idx].0));
+            }
+            OpenMenu::PowerScreenOff if idx < power_page::SCREEN_OFF_SECS.len() => {
+                self.power_config.screen_off_secs = power_page::SCREEN_OFF_SECS[idx];
+                self.save_power();
+            }
+            OpenMenu::PowerAutoLock if idx < power_page::AUTO_LOCK_SECS.len() => {
+                self.power_config.auto_lock_secs = power_page::AUTO_LOCK_SECS[idx];
+                self.save_power();
+            }
+            OpenMenu::PowerSuspend if idx < power_page::SUSPEND_SECS.len() => {
+                self.power_config.suspend_secs = power_page::SUSPEND_SECS[idx];
+                self.save_power();
+            }
+            OpenMenu::PowerLid if idx < power_page::LID_ACTIONS.len() => {
+                self.power_config.lid_close_action = power_page::LID_ACTIONS[idx];
+                self.save_power();
             }
             _ => {}
         }
@@ -1575,6 +1918,145 @@ impl SettingsApp {
                         return Action::Redraw;
                     }
                 }
+                if h.bluetooth.power_switch.is_some_and(|r| r.contains(x, y)) {
+                    let next = !self.bluetooth.powered;
+                    self.bluetooth.powered = next;
+                    if !next {
+                        self.bluetooth.discovering = false;
+                        self.bt_scanning.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    self.bt_anim
+                        .set_target(if next { 1.0 } else { 0.0 }, reduced);
+                    self.banner = None;
+                    let adapter = self.bluetooth.adapter_path.clone();
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            let res = bluetooth_backend::set_powered(&adapter, next);
+                            let _ = tx.send(SettingsMsg::BluetoothDone(
+                                res,
+                                bluetooth_backend::probe_bluetooth(),
+                            ));
+                        });
+                    } else if let Err(err) = bluetooth_backend::set_powered(&adapter, next) {
+                        let msg = self
+                            .messages
+                            .get_with_args("settings-err-command", &[("detail", &err)]);
+                        self.banner = Some((AlertKind::Error, msg));
+                    }
+                    return self.action_for_state();
+                }
+                if h.bluetooth.scan_btn.is_some_and(|r| r.contains(x, y)) && self.bluetooth.powered {
+                    let target = !self.bluetooth.discovering;
+                    self.bluetooth.discovering = target;
+                    self.banner = None;
+                    let adapter = self.bluetooth.adapter_path.clone();
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            let res = bluetooth_backend::set_discovery(&adapter, target);
+                            let _ = tx.send(SettingsMsg::BluetoothDone(
+                                res,
+                                bluetooth_backend::probe_bluetooth(),
+                            ));
+                        });
+                        if target {
+                            self.start_bluetooth_poll_while_scanning();
+                        } else {
+                            self.bt_scanning.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    } else if let Err(err) = bluetooth_backend::set_discovery(&adapter, target) {
+                        let msg = self
+                            .messages
+                            .get_with_args("settings-err-command", &[("detail", &err)]);
+                        self.banner = Some((AlertKind::Error, msg));
+                    }
+                    return Action::Redraw;
+                }
+                for (path, is_conn, rect) in &h.bluetooth.connect_btns {
+                    if rect.contains(x, y) && self.bt_busy_path.is_none() {
+                        self.banner = None;
+                        self.bt_busy_path = Some(path.clone());
+                        let path_owned = path.clone();
+                        let conn_flag = *is_conn;
+                        if let Some(tx) = self.tx.clone() {
+                            std::thread::spawn(move || {
+                                let res = if conn_flag {
+                                    bluetooth_backend::disconnect_device(&path_owned)
+                                } else {
+                                    bluetooth_backend::connect_device(&path_owned)
+                                };
+                                let _ = tx.send(SettingsMsg::BluetoothDone(
+                                    res,
+                                    bluetooth_backend::probe_bluetooth(),
+                                ));
+                            });
+                        } else {
+                            let res = if conn_flag {
+                                bluetooth_backend::disconnect_device(&path_owned)
+                            } else {
+                                bluetooth_backend::connect_device(&path_owned)
+                            };
+                            self.bt_busy_path = None;
+                            if let Err(err) = res {
+                                let msg = self
+                                    .messages
+                                    .get_with_args("settings-err-command", &[("detail", &err)]);
+                                self.banner = Some((AlertKind::Error, msg));
+                            }
+                        }
+                        return Action::Redraw;
+                    }
+                }
+                for (path, rect) in &h.bluetooth.forget_btns {
+                    if rect.contains(x, y) && self.bt_busy_path.is_none() {
+                        self.banner = None;
+                        self.bt_busy_path = Some(path.clone());
+                        let adapter = self.bluetooth.adapter_path.clone();
+                        let path_owned = path.clone();
+                        if let Some(tx) = self.tx.clone() {
+                            std::thread::spawn(move || {
+                                let res = bluetooth_backend::remove_device(&adapter, &path_owned);
+                                let _ = tx.send(SettingsMsg::BluetoothDone(
+                                    res,
+                                    bluetooth_backend::probe_bluetooth(),
+                                ));
+                            });
+                        } else {
+                            self.bt_busy_path = None;
+                            if let Err(err) = bluetooth_backend::remove_device(&adapter, &path_owned) {
+                                let msg = self
+                                    .messages
+                                    .get_with_args("settings-err-command", &[("detail", &err)]);
+                                self.banner = Some((AlertKind::Error, msg));
+                            }
+                        }
+                        return Action::Redraw;
+                    }
+                }
+                for (path, rect) in &h.bluetooth.pair_btns {
+                    if rect.contains(x, y) && self.bt_busy_path.is_none() {
+                        self.banner = None;
+                        self.bt_busy_path = Some(path.clone());
+                        let path_owned = path.clone();
+                        if let Some(tx) = self.tx.clone() {
+                            std::thread::spawn(move || {
+                                let res = bluetooth_backend::pair_and_connect(&path_owned);
+                                let _ = tx.send(SettingsMsg::BluetoothDone(
+                                    res,
+                                    bluetooth_backend::probe_bluetooth(),
+                                ));
+                            });
+                        } else {
+                            self.bt_busy_path = None;
+                            if let Err(err) = bluetooth_backend::pair_and_connect(&path_owned) {
+                                let msg = self
+                                    .messages
+                                    .get_with_args("settings-err-command", &[("detail", &err)]);
+                                self.banner = Some((AlertKind::Error, msg));
+                            }
+                        }
+                        return Action::Redraw;
+                    }
+                }
                 if let Some(sr) = h.vol_slider
                     && sr.contains(x, y)
                 {
@@ -1613,6 +2095,101 @@ impl SettingsApp {
                     return self.action_for_state();
                 }
 
+                if let Some(r) = h.power.profile_seg
+                    && r.contains(x, y)
+                {
+                    let seg_w = (r.2 / 3).max(1);
+                    let idx = ((x - r.0) / seg_w).clamp(0, 2) as usize;
+                    let target = power_backend::PowerProfile::ALL[idx];
+                    self.power_profiles.active = target;
+                    self.power_profile_anim.set_target(idx as f32, reduced);
+                    self.banner = None;
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            if let Err(err) = power_backend::set_power_profile(target) {
+                                let _ = tx.send(SettingsMsg::CommandError(err));
+                            }
+                            let _ = tx.send(SettingsMsg::Power(
+                                power_backend::probe_power_profiles(),
+                                power_backend::probe_battery(),
+                            ));
+                        });
+                    } else if let Err(err) = power_backend::set_power_profile(target) {
+                        let msg = self
+                            .messages
+                            .get_with_args("settings-err-command", &[("detail", &err)]);
+                        self.banner = Some((AlertKind::Error, msg));
+                    }
+                    return self.action_for_state();
+                }
+                if let Some(r) = h.power.screen_off_select
+                    && r.contains(x, y)
+                {
+                    self.open_dropdown(OpenMenu::PowerScreenOff, r);
+                    return Action::Animate;
+                }
+                if let Some(r) = h.power.auto_lock_select
+                    && r.contains(x, y)
+                {
+                    self.open_dropdown(OpenMenu::PowerAutoLock, r);
+                    return Action::Animate;
+                }
+                if let Some(r) = h.power.suspend_select
+                    && r.contains(x, y)
+                {
+                    self.open_dropdown(OpenMenu::PowerSuspend, r);
+                    return Action::Animate;
+                }
+                if h.power.lock_on_suspend_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.power_config.lock_on_suspend = !self.power_config.lock_on_suspend;
+                    self.lock_on_suspend_anim.set_target(
+                        if self.power_config.lock_on_suspend {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        reduced,
+                    );
+                    self.save_power();
+                    return self.action_for_state();
+                }
+                if let Some(r) = h.power.lid_select
+                    && r.contains(x, y)
+                {
+                    self.open_dropdown(OpenMenu::PowerLid, r);
+                    return Action::Animate;
+                }
+                if h.updates.check_btn.is_some_and(|r| r.contains(x, y)) && !self.updates_checking
+                {
+                    self.refresh_updates_async();
+                    return Action::Redraw;
+                }
+                if h.updates.install_btn.is_some_and(|r| r.contains(x, y))
+                    && !self.updates_checking
+                    && self.updates_cache.result.total_count() > 0
+                {
+                    self.install_updates();
+                    return Action::Redraw;
+                }
+                if h.updates.auto_check_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.updates_config.auto_check = !self.updates_config.auto_check;
+                    self.updates_auto_anim.set_target(
+                        if self.updates_config.auto_check {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        reduced,
+                    );
+                    if let Err(err) = self.updates_config.save() {
+                        let msg = self
+                            .messages
+                            .get_with_args("settings-err-command", &[("detail", &err.to_string())]);
+                        self.banner = Some((AlertKind::Error, msg));
+                    }
+                    return self.action_for_state();
+                }
+
                 self.action_for_state()
             }
             Pointer::Scroll(delta)
@@ -1645,6 +2222,32 @@ impl App for SettingsApp {
                     );
                     self.action_for_state()
                 }
+                SettingsMsg::Bluetooth(bt) => {
+                    self.bluetooth = bt;
+                    self.bt_anim.set_target(
+                        if self.bluetooth.powered { 1.0 } else { 0.0 },
+                        self.appearance.reduced_motion,
+                    );
+                    if self.bluetooth.powered && self.bluetooth.discovering && self.section == Section::Bluetooth {
+                        self.start_bluetooth_poll_while_scanning();
+                    }
+                    self.action_for_state()
+                }
+                SettingsMsg::BluetoothDone(res, bt) => {
+                    self.bt_busy_path = None;
+                    self.bluetooth = bt;
+                    self.bt_anim.set_target(
+                        if self.bluetooth.powered { 1.0 } else { 0.0 },
+                        self.appearance.reduced_motion,
+                    );
+                    if let Err(err) = res {
+                        let msg = self
+                            .messages
+                            .get_with_args("settings-err-command", &[("detail", &err)]);
+                        self.banner = Some((AlertKind::Error, msg));
+                    }
+                    self.action_for_state()
+                }
                 SettingsMsg::Audio(audio) => {
                     if !self.dragging_vol {
                         self.audio = audio;
@@ -1653,6 +2256,22 @@ impl App for SettingsApp {
                             self.appearance.reduced_motion,
                         );
                     }
+                    self.action_for_state()
+                }
+                SettingsMsg::Power(profiles, battery) => {
+                    self.power_profiles = profiles;
+                    self.battery = battery;
+                    let idx = power_backend::PowerProfile::ALL
+                        .iter()
+                        .position(|p| *p == self.power_profiles.active)
+                        .unwrap_or(1) as f32;
+                    self.power_profile_anim
+                        .set_target(idx, self.appearance.reduced_motion);
+                    self.action_for_state()
+                }
+                SettingsMsg::Updates(result) => {
+                    self.updates_checking = false;
+                    self.updates_cache.result = result;
                     self.action_for_state()
                 }
                 SettingsMsg::Output(output) => {
@@ -1681,8 +2300,16 @@ impl App for SettingsApp {
                 Action::Redraw
             }
             Event::Focus(focused) => {
-                if focused && !self.window_focused && self.section == Section::Network {
-                    self.refresh_network_async();
+                if focused && !self.window_focused {
+                    if self.section == Section::Network {
+                        self.refresh_network_async();
+                    } else if self.section == Section::Bluetooth {
+                        self.refresh_bluetooth_async();
+                    } else if self.section == Section::Power {
+                        self.refresh_power_async();
+                    } else if self.section == Section::Updates {
+                        self.refresh_updates_async();
+                    }
                 }
                 self.window_focused = focused;
                 Action::Redraw
@@ -1771,8 +2398,30 @@ impl App for SettingsApp {
                     self.sync_dock_springs();
                     self.wifi_anim
                         .snap(if self.network.wifi_enabled { 1.0 } else { 0.0 });
+                    self.bt_anim
+                        .snap(if self.bluetooth.powered { 1.0 } else { 0.0 });
                     self.mute_anim
                         .snap(if self.audio.muted { 1.0 } else { 0.0 });
+                    self.power_profile_anim.snap(
+                        power_backend::PowerProfile::ALL
+                            .iter()
+                            .position(|p| *p == self.power_profiles.active)
+                            .unwrap_or(1) as f32,
+                    );
+                    self.lock_on_suspend_anim.snap(
+                        if self.power_config.lock_on_suspend {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    );
+                    self.updates_auto_anim.snap(
+                        if self.updates_config.auto_check {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    );
                     self.menu.tick(dt, true);
                     return Action::Redraw;
                 }
@@ -1789,7 +2438,11 @@ impl App for SettingsApp {
                 self.dock_trash_anim.advance(dt);
                 self.dock_indicators_anim.advance(dt);
                 self.wifi_anim.advance(dt);
+                self.bt_anim.advance(dt);
                 self.mute_anim.advance(dt);
+                self.power_profile_anim.advance(dt);
+                self.lock_on_suspend_anim.advance(dt);
+                self.updates_auto_anim.advance(dt);
                 self.menu.tick(dt, false);
                 self.action_for_state()
             }
@@ -1831,6 +2484,8 @@ impl App for SettingsApp {
         let hovered = |r: Rect| self.pointer.is_some_and(|(x, y)| r.contains(x, y));
 
         let visible_sections = self.filtered_sections();
+        let updates_count = self.updates_cache.result.total_count();
+        let updates_badge = (updates_count > 0).then(|| updates_count.to_string());
         let nav_labels: Vec<_> = visible_sections
             .iter()
             .map(|section| self.messages.get(section.label_key()))
@@ -1843,7 +2498,9 @@ impl App for SettingsApp {
                 label,
                 icon: section.icon(),
                 icon_color: Some(section.icon_color()),
-                badge: None,
+                badge: (*section == Section::Updates)
+                    .then_some(updates_badge.as_deref())
+                    .flatten(),
                 active: *section == self.section,
                 disabled: false,
             })
@@ -2042,6 +2699,12 @@ impl App for SettingsApp {
     }
 }
 
+impl Drop for SettingsApp {
+    fn drop(&mut self) {
+        self.stop_bluetooth_scan_if_active();
+    }
+}
+
 impl SettingsApp {
     fn draw_content(
         &self,
@@ -2073,7 +2736,7 @@ impl SettingsApp {
                 hits.wallpaper = self.wallpaper.draw(
                     &mut WallpaperView {
                         canvas,
-                        a11y: a11y,
+                        a11y,
                         messages: &self.messages,
                         theme,
                         appearance,
@@ -2687,6 +3350,9 @@ impl SettingsApp {
                     }
                 }
             }
+            Section::Bluetooth => {
+                self.draw_bluetooth(canvas, a11y, hits, Rect(main_x, y, main_w, 0));
+            }
             Section::Sound => {
                 if !self.audio.available {
                     draw_alert(
@@ -2779,6 +3445,12 @@ impl SettingsApp {
                     theme,
                 );
                 hits.mute_switch = Some(mute_r);
+            }
+            Section::Power => {
+                self.draw_power(canvas, a11y, hits, Rect(main_x, y, main_w, 0));
+            }
+            Section::Updates => {
+                self.draw_updates(canvas, a11y, hits, Rect(main_x, y, main_w, 0));
             }
         }
     }

@@ -5,8 +5,10 @@ mod dock;
 #[cfg(feature = "icon-loader")]
 mod icon_loader;
 mod launcher;
+mod power;
 mod screenshot;
 mod session_screen;
+mod updates;
 pub mod wallpaper;
 mod wayland;
 pub mod widgets;
@@ -35,6 +37,7 @@ pub use launcher::{
     LauncherMetrics, LauncherSort, LauncherSpec, LauncherView, classify_app_category,
     draw_launcher, move_launcher_selection,
 };
+pub use power::{LidCloseAction, PowerConfig};
 pub use screenshot::{
     SCREENSHOT_THUMBNAIL_RADIUS, SCREENSHOT_TOOLBAR_RADIUS, ScreenshotHandle, ScreenshotMode,
     ScreenshotThumbnailHits, ScreenshotThumbnailSpec, ScreenshotToolbarHits, ScreenshotToolbarSpec,
@@ -45,6 +48,11 @@ pub use screenshot::{
 pub use session_screen::{
     SessionAccount, SessionClock, SessionScreenHits, SessionScreenSpec, draw_session_screen,
     session_ids,
+};
+pub use updates::{
+    PackageUpdate, UpdateCache, UpdateCheckResult, UpdatesConfig, check_system_updates,
+    classify_updates, is_reboot_package, now_epoch_secs, parse_checkupdates_lines, parse_repo_map,
+    update_signature,
 };
 pub use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 pub use wayland::{

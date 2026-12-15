@@ -12,6 +12,7 @@ use astra_ui::{
 use crate::{
     centers::{Controls, OverlayGlass, ShellCache, overlay_bounds, popup_layer_options},
     notifications,
+    status_popup::StatusKind,
     sys::{
         AudioSummary, BluetoothSummary, NetworkSummary, probe_audio, probe_backlight,
         probe_bluetooth, probe_network, set_audio_volume, set_backlight_pct, set_bluetooth_enabled,
@@ -43,6 +44,7 @@ struct ControlSnapshot {
 enum Control {
     Wifi,
     Bluetooth,
+    BluetoothDetail,
     Motion,
     Overview,
     ScreenMirror,
@@ -200,6 +202,10 @@ impl ControlCenter {
             Control::Bluetooth => {
                 let target = !self.bluetooth.powered;
                 self.bluetooth.powered = target;
+                if !target {
+                    self.bluetooth.connected_device = None;
+                    self.bluetooth.connected_count = 0;
+                }
                 if let Some(tx) = self.tx.clone() {
                     std::thread::spawn(move || {
                         let ok = set_bluetooth_enabled(target);
@@ -211,6 +217,10 @@ impl ControlCenter {
                     self.bluetooth = probe_bluetooth();
                     ok
                 }
+            }
+            Control::BluetoothDetail => {
+                StatusKind::Bluetooth.open(0);
+                return Action::Close;
             }
             Control::Focus => {
                 if let Some(tx) = self.tx.clone() {
@@ -499,12 +509,31 @@ impl App for ControlCenter {
 
             let bt_sub = if !self.bluetooth.available {
                 unavail_lbl.as_str()
-            } else if self.bluetooth.powered {
-                on_lbl.as_str()
-            } else {
+            } else if !self.bluetooth.powered {
                 off_lbl.as_str()
+            } else if let Some(dev) = &self.bluetooth.connected_device {
+                dev.as_str()
+            } else {
+                on_lbl.as_str()
             };
             let bt_rect = Rect(inner.0, inner.1 + pill_h + gap, col, pill_h);
+            let toggle_hit = Rect(bt_rect.0, bt_rect.1, 48, bt_rect.3);
+            let detail_hit = Rect(bt_rect.0 + 48, bt_rect.1, (bt_rect.2 - 48).max(0), bt_rect.3);
+            let mut bt_state = self.controls.state(
+                Control::Bluetooth,
+                Control::Bluetooth.id(),
+                toggle_hit,
+                self.bluetooth.available,
+            );
+            let bt_detail_state = self.controls.state(
+                Control::BluetoothDetail,
+                Control::BluetoothDetail.id(),
+                detail_hit,
+                self.bluetooth.available,
+            );
+            bt_state.hovered |= bt_detail_state.hovered;
+            bt_state.pressed |= bt_detail_state.pressed;
+            bt_state.focused |= bt_detail_state.focused;
             draw_cc_pill_tile(
                 canvas,
                 &mut a11y,
@@ -515,16 +544,18 @@ impl App for ControlCenter {
                     subtitle: bt_sub,
                     icon: UiIcon::Bluetooth,
                     checked: self.bluetooth.powered,
-                    state: self.controls.state(
-                        Control::Bluetooth,
-                        Control::Bluetooth.id(),
-                        bt_rect,
-                        self.bluetooth.available,
-                    ),
+                    state: bt_state,
                 },
                 theme,
                 appearance,
             );
+            if self.bluetooth.available {
+                canvas.icon(
+                    Rect(bt_rect.0 + bt_rect.2 - 20, bt_rect.1 + (bt_rect.3 - 12) / 2, 12, 12),
+                    UiIcon::ChevronRight,
+                    theme.secondary,
+                );
+            }
 
             let motion_rect = Rect(inner.0, inner.1 + 2 * (pill_h + gap), col, pill_h);
             draw_cc_pill_tile(
@@ -899,6 +930,8 @@ pub fn run_control_center(
         app.bluetooth = BluetoothSummary {
             available: true,
             powered: true,
+            connected_device: Some("Studio Buds".into()),
+            connected_count: 1,
         };
         app.audio = AudioSummary {
             available: true,

@@ -1,5 +1,6 @@
 base
 base-devel
+bluez
 dosfstools
 efibootmgr
 git
@@ -15,6 +16,7 @@ mkinitcpio
 mkinitcpio-archiso
 networkmanager
 noto-fonts
+pacman-contrib
 pipewire
 pipewire-alsa
 pipewire-audio
@@ -22,11 +24,13 @@ pipewire-pulse
 pixman
 plymouth
 polkit
+power-profiles-daemon
 seatd
 sof-firmware
 squashfs-tools
 sudo
 ttf-jetbrains-mono
+udisks2
 wayland
 wireplumber
 xdg-utils

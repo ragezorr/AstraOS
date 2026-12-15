@@ -14,11 +14,12 @@ use crate::{
     battery::{self, Battery},
     centers::{Controls, OverlayGlass, ShellCache, popover_bounds, popup_layer_options},
     sys::{
-        AudioSink, AudioSummary, KeyboardLayoutOption, NetworkSummary, WifiError, WifiNetwork,
-        connect_wifi_network, probe_audio, probe_audio_sinks, probe_keyboard_layouts,
-        probe_low_power, probe_network, probe_wifi_networks, select_keyboard_layout, send_ctl,
-        set_audio_volume, set_default_audio_sink, set_low_power, set_wifi_enabled, spawn_app,
-        toggle_audio_mute,
+        AudioSink, AudioSummary, BluetoothDevice, BluetoothSummary, KeyboardLayoutOption,
+        NetworkSummary, WifiError, WifiNetwork, connect_bluetooth_device, connect_wifi_network,
+        disconnect_bluetooth_device, probe_audio, probe_audio_sinks, probe_bluetooth_devices,
+        probe_keyboard_layouts, probe_low_power, probe_network, probe_wifi_networks,
+        select_keyboard_layout, send_ctl, set_audio_volume, set_bluetooth_enabled,
+        set_default_audio_sink, set_low_power, set_wifi_enabled, spawn_app, toggle_audio_mute,
     },
 };
 
@@ -28,6 +29,8 @@ enum PopupMessage {
     InitialWifi(NetworkSummary, Vec<WifiNetwork>),
     WifiNetworks(Vec<WifiNetwork>),
     WifiToggled(bool, NetworkSummary, Vec<WifiNetwork>),
+    InitialBluetooth(BluetoothSummary, Vec<BluetoothDevice>),
+    BluetoothUpdated(bool, BluetoothSummary, Vec<BluetoothDevice>),
     InitialSound(AudioSummary, Vec<AudioSink>),
     SoundUpdated(bool, AudioSummary, Option<Vec<AudioSink>>),
     InitialLowPower(Option<bool>),
@@ -41,10 +44,12 @@ const POPOVER_WIDTH: i32 = 296;
 const WIFI_ROW_HEIGHT: i32 = 34;
 const WIFI_VISIBLE_ROWS: usize = 4;
 const MAX_AUDIO_SINKS: usize = 4;
+const MAX_BLUETOOTH_ROWS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatusKind {
     Wifi,
+    Bluetooth,
     Battery,
     Sound,
     Input,
@@ -54,6 +59,7 @@ impl StatusKind {
     pub fn open(self, anchor_center_x: i32) {
         let kind = match self {
             Self::Wifi => "wifi",
+            Self::Bluetooth => "bluetooth",
             Self::Battery => "battery",
             Self::Sound => "sound",
             Self::Input => "input",
@@ -69,6 +75,7 @@ impl StatusKind {
     fn title_key(self) -> &'static str {
         match self {
             Self::Wifi => "shell-wifi",
+            Self::Bluetooth => "shell-bluetooth",
             Self::Battery => "shell-battery",
             Self::Sound => "shell-sound",
             Self::Input => "shell-input-sources",
@@ -82,6 +89,8 @@ enum Control {
     WifiNetwork(usize),
     OtherNetworksToggle,
     OtherWifiNetwork(usize),
+    BluetoothSwitch,
+    BluetoothDevice(usize),
     LowPower,
     MuteToggle,
     VolumeSlider,
@@ -99,8 +108,10 @@ impl Control {
             Self::MuteToggle => 5,
             Self::VolumeSlider => 6,
             Self::Settings => 7,
+            Self::BluetoothSwitch => 8,
             Self::WifiNetwork(i) => (1 << 32) | i as u64,
             Self::OtherWifiNetwork(i) => (2 << 32) | i as u64,
+            Self::BluetoothDevice(i) => 200 + i as u64,
             Self::AudioSink(i) => 300 + i as u64,
             Self::KeyboardLayout(i) => 400 + i as u64,
         })
@@ -118,6 +129,11 @@ struct StatusPopup {
     show_other_networks: bool,
     wifi_offsets: [usize; 2],
     wifi_viewports: Cell<[Rect; 2]>,
+    bt: BluetoothSummary,
+    bt_devices: Vec<BluetoothDevice>,
+    bt_offset: usize,
+    bt_viewport: Cell<Rect>,
+    bt_busy_path: Option<String>,
     password_prompt: Option<wifi::PasswordPrompt>,
     connecting: bool,
     worker: std::rc::Rc<Cell<Option<std::thread::JoinHandle<()>>>>,
@@ -146,6 +162,8 @@ impl StatusPopup {
     ) -> Self {
         let mut net = NetworkSummary::default();
         let mut wifi_networks = Vec::new();
+        let mut bt = BluetoothSummary::default();
+        let mut bt_devices = Vec::new();
         let mut battery = None;
         let mut low_power = None;
         let mut audio = AudioSummary::default();
@@ -156,6 +174,7 @@ impl StatusPopup {
             let cached = ShellCache::load();
             match kind {
                 StatusKind::Wifi => net = cached.network,
+                StatusKind::Bluetooth => bt = cached.bluetooth,
                 StatusKind::Battery => battery = battery::probe(),
                 StatusKind::Sound => audio = cached.audio,
                 StatusKind::Input => layouts = probe_keyboard_layouts(),
@@ -167,6 +186,11 @@ impl StatusPopup {
                     if net.wifi_enabled {
                         wifi_networks = probe_wifi_networks(false);
                     }
+                }
+                StatusKind::Bluetooth => {
+                    let (summary, devices) = probe_bluetooth_devices();
+                    bt = summary;
+                    bt_devices = devices;
                 }
                 StatusKind::Battery => {
                     battery = battery::probe();
@@ -194,6 +218,11 @@ impl StatusPopup {
             show_other_networks: kind == StatusKind::Wifi && anchor_x == 0,
             wifi_offsets: [0; 2],
             wifi_viewports: Cell::default(),
+            bt,
+            bt_devices,
+            bt_offset: 0,
+            bt_viewport: Cell::default(),
+            bt_busy_path: None,
             password_prompt: None,
             connecting: false,
             worker: Default::default(),
@@ -211,6 +240,13 @@ impl StatusPopup {
             glass: OverlayGlass::new(NAMESPACE, live),
             compact_placement: None,
         }
+    }
+
+    fn known_bluetooth_devices(&self) -> Vec<&BluetoothDevice> {
+        self.bt_devices
+            .iter()
+            .filter(|d| d.paired || d.connected)
+            .collect()
     }
 
     fn known_networks(&self) -> Vec<&WifiNetwork> {
@@ -372,6 +408,68 @@ impl StatusPopup {
                 }
                 Action::Ignore
             }
+            Control::BluetoothSwitch => {
+                let target = !self.bt.powered;
+                self.bt.powered = target;
+                if !target {
+                    self.bt.connected_device = None;
+                    self.bt.connected_count = 0;
+                    for d in &mut self.bt_devices {
+                        d.connected = false;
+                    }
+                }
+                if let Some(tx) = self.tx.clone() {
+                    std::thread::spawn(move || {
+                        let ok = set_bluetooth_enabled(target);
+                        let (summary, devices) = probe_bluetooth_devices();
+                        let _ = tx.send(PopupMessage::BluetoothUpdated(ok, summary, devices));
+                    });
+                } else {
+                    self.error = !set_bluetooth_enabled(target);
+                    let (summary, devices) = probe_bluetooth_devices();
+                    self.bt = summary;
+                    self.bt_devices = devices;
+                }
+                Action::Redraw
+            }
+            Control::BluetoothDevice(idx) => {
+                if self.bt_busy_path.is_some() {
+                    return Action::Ignore;
+                }
+                if let Some(dev) = self.known_bluetooth_devices().get(idx).copied().cloned() {
+                    let path = dev.object_path.clone();
+                    let was_connected = dev.connected;
+                    self.bt_busy_path = Some(path.clone());
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            let res = if was_connected {
+                                disconnect_bluetooth_device(&path)
+                            } else {
+                                connect_bluetooth_device(&path)
+                            };
+                            let (summary, devices) = probe_bluetooth_devices();
+                            let _ = tx.send(PopupMessage::BluetoothUpdated(
+                                res.is_ok(),
+                                summary,
+                                devices,
+                            ));
+                        });
+                    } else {
+                        let res = if was_connected {
+                            disconnect_bluetooth_device(&path)
+                        } else {
+                            connect_bluetooth_device(&path)
+                        };
+                        self.error = res.is_err();
+                        let (summary, devices) = probe_bluetooth_devices();
+                        self.bt = summary;
+                        self.bt_devices = devices;
+                        self.bt_busy_path = None;
+                    }
+                    return Action::Redraw;
+                }
+                Action::Ignore
+            }
             Control::LowPower => {
                 if let Some(cur) = self.low_power {
                     let next = !cur;
@@ -433,9 +531,10 @@ impl StatusPopup {
             Control::Settings => {
                 let section = match self.kind {
                     StatusKind::Wifi => Some("network"),
+                    StatusKind::Bluetooth => Some("bluetooth"),
+                    StatusKind::Battery => Some("power"),
                     StatusKind::Sound => Some("sound"),
                     StatusKind::Input => Some("language"),
-                    StatusKind::Battery => None,
                 };
                 if let Some(sec) = section {
                     spawn_app("astra-settings", &["--section", sec]);
@@ -462,6 +561,16 @@ impl StatusPopup {
                 if self.net.wifi_enabled {
                     let rows = self.wifi_rows();
                     h += sec_h + (rows[0] + rows[1]) as i32 * row_h + div_h + 30 + div_h;
+                }
+                h
+            }
+            StatusKind::Bluetooth => {
+                let mut h = div_h + footer_h + err_h;
+                if self.bt.available && self.bt.powered {
+                    let rows = self.known_bluetooth_devices().len().clamp(1, MAX_BLUETOOTH_ROWS);
+                    h += sec_h + rows as i32 * row_h + div_h;
+                } else {
+                    h += 28 + div_h;
                 }
                 h
             }
@@ -696,6 +805,169 @@ impl StatusPopup {
             &PopoverRowSpec {
                 id: Control::Settings.id(),
                 label: &self.messages.get("shell-wifi-settings"),
+                icon: None,
+                badge_text: None,
+                badge_active: false,
+                badge_warning: false,
+                trailing_icon: None,
+                trailing_text: None,
+                muted: false,
+                state: self
+                    .controls
+                    .state(Control::Settings, Control::Settings.id(), footer, true),
+            },
+            theme,
+        );
+        if self.error {
+            canvas.label(
+                Rect(inner.0 + 6, footer.1 + footer.3 + 2, inner.2 - 12, 18),
+                &self.messages.get("shell-control-failed"),
+                Metrics::FONT_CAPTION,
+                theme.danger,
+            );
+        }
+    }
+
+    fn draw_bluetooth(
+        &self,
+        canvas: &mut Canvas<'_>,
+        a11y: &mut A11yTree,
+        inner: Rect,
+        theme: Theme,
+    ) {
+        let mut y = inner.1;
+        let title = self.messages.get("shell-bluetooth");
+        let header = Rect(inner.0, y, inner.2, POPOVER_HEADER_HEIGHT);
+        let (heading, switch) = header.split_right(44, 4);
+        draw_popover_header(canvas, heading, &title, None, theme);
+        let sw_rect = switch.inset(1, 0);
+        draw_popover_switch(
+            canvas,
+            a11y,
+            sw_rect,
+            &ToggleSpec {
+                id: Control::BluetoothSwitch.id(),
+                label: &title,
+                checked: self.bt.powered,
+                indeterminate: false,
+                state: self.controls.state(
+                    Control::BluetoothSwitch,
+                    Control::BluetoothSwitch.id(),
+                    sw_rect,
+                    self.bt.available,
+                ),
+                progress: None,
+                lift: None,
+            },
+            theme,
+        );
+        y += POPOVER_HEADER_HEIGHT;
+
+        draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
+        y += 11;
+
+        if !self.bt.available || !self.bt.powered {
+            let msg = if !self.bt.available {
+                self.messages.get("shell-bluetooth-unavailable")
+            } else {
+                self.messages.get("shell-bluetooth-off")
+            };
+            canvas.label(
+                Rect(inner.0 + 6, y + 4, inner.2 - 12, 22),
+                &msg,
+                Metrics::FONT_CAPTION,
+                theme.secondary,
+            );
+            y += 28;
+        } else {
+            draw_popover_section(
+                canvas,
+                Rect(inner.0, y, inner.2, 20),
+                &self.messages.get("shell-bluetooth-devices"),
+                theme,
+            );
+            y += 20;
+
+            let known = self.known_bluetooth_devices();
+            let visible = known.len().clamp(1, MAX_BLUETOOTH_ROWS);
+            let viewport = Rect(inner.0, y, inner.2, visible as i32 * WIFI_ROW_HEIGHT);
+            self.bt_viewport.set(viewport);
+            if known.is_empty() {
+                canvas.label(
+                    viewport.inset(6, 0),
+                    &self.messages.get("shell-bluetooth-none"),
+                    Metrics::FONT_CAPTION,
+                    theme.secondary,
+                );
+            } else {
+                let first = self.bt_offset.min(known.len().saturating_sub(visible));
+                let scroll = ScrollState {
+                    offset: first as i32 * WIFI_ROW_HEIGHT,
+                    viewport_size: viewport.3,
+                    content_size: known.len() as i32 * WIFI_ROW_HEIGHT,
+                };
+                let width = viewport.2 - if scroll.max_offset() > 0 { 12 } else { 0 };
+                for (row, (idx, dev)) in known
+                    .iter()
+                    .enumerate()
+                    .skip(first)
+                    .take(visible)
+                    .enumerate()
+                {
+                    let bounds = Rect(
+                        viewport.0,
+                        viewport.1 + row as i32 * WIFI_ROW_HEIGHT,
+                        width,
+                        WIFI_ROW_HEIGHT,
+                    );
+                    let busy = self.bt_busy_path.as_deref() == Some(dev.object_path.as_str());
+                    let battery_str = dev.battery_pct.map(|p| format!("{p}%"));
+                    let trailing_text = if busy {
+                        Some(self.messages.get("shell-bluetooth-connecting"))
+                    } else {
+                        battery_str
+                    };
+                    let ctrl = Control::BluetoothDevice(idx);
+                    draw_popover_row(
+                        canvas,
+                        a11y,
+                        bounds,
+                        &PopoverRowSpec {
+                            id: ctrl.id(),
+                            label: &dev.name,
+                            icon: Some(dev.ui_icon()),
+                            badge_text: None,
+                            badge_active: dev.connected,
+                            badge_warning: false,
+                            trailing_icon: dev.connected.then_some(UiIcon::Check),
+                            trailing_text: trailing_text.as_deref(),
+                            muted: !dev.connected,
+                            state: self.controls.state(
+                                ctrl,
+                                ctrl.id(),
+                                bounds,
+                                self.bt_busy_path.is_none(),
+                            ),
+                        },
+                        theme,
+                    );
+                }
+                draw_scrollbar(canvas, a11y, WidgetId(95), viewport, scroll, theme);
+            }
+            y += viewport.3;
+        }
+
+        draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
+        y += 11;
+
+        let footer = Rect(inner.0, y, inner.2, 32);
+        draw_popover_row(
+            canvas,
+            a11y,
+            footer,
+            &PopoverRowSpec {
+                id: Control::Settings.id(),
+                label: &self.messages.get("shell-bluetooth-settings"),
                 icon: None,
                 badge_text: None,
                 badge_active: false,
@@ -1099,6 +1371,22 @@ impl App for StatusPopup {
                 self.net = net;
                 self.wifi_networks = networks;
             }
+            Event::Message(PopupMessage::InitialBluetooth(summary, devices)) => {
+                let mut cache = ShellCache::load();
+                cache.bluetooth = summary.clone();
+                cache.save();
+                self.bt = summary;
+                self.bt_devices = devices;
+            }
+            Event::Message(PopupMessage::BluetoothUpdated(ok, summary, devices)) => {
+                self.error = !ok;
+                self.bt_busy_path = None;
+                let mut cache = ShellCache::load();
+                cache.bluetooth = summary.clone();
+                cache.save();
+                self.bt = summary;
+                self.bt_devices = devices;
+            }
             Event::Message(PopupMessage::InitialSound(audio, sinks)) => {
                 let mut cache = ShellCache::load();
                 cache.audio = audio.clone();
@@ -1134,6 +1422,21 @@ impl App for StatusPopup {
                 return Action::Close;
             }
             _ if self.connecting => return Action::Ignore,
+            Event::Pointer(Pointer::Scroll(delta), x, y) if self.kind == StatusKind::Bluetooth => {
+                if delta != 0.0 && self.bt_viewport.get().contains(x, y) {
+                    let count = self.known_bluetooth_devices().len();
+                    let max_off = count.saturating_sub(MAX_BLUETOOTH_ROWS);
+                    let cur = self.bt_offset.min(max_off);
+                    let next = cur
+                        .saturating_add_signed(if delta > 0.0 { 1 } else { -1 })
+                        .min(max_off);
+                    if cur != next {
+                        self.bt_offset = next;
+                        return Action::Redraw;
+                    }
+                }
+                return Action::Ignore;
+            }
             Event::Pointer(Pointer::Scroll(delta), x, y) if self.kind == StatusKind::Wifi => {
                 if delta != 0.0
                     && let Some(group) = self
@@ -1233,6 +1536,7 @@ impl App for StatusPopup {
             return;
         }
         self.wifi_viewports.set([Rect::default(); 2]);
+        self.bt_viewport.set(Rect::default());
         let preferred = self.preferred_size();
         let anchor = if self.anchor_x == 0 {
             self.size.0
@@ -1264,6 +1568,7 @@ impl App for StatusPopup {
 
         canvas.with_clip(inner, |canvas| match self.kind {
             StatusKind::Wifi => self.draw_wifi(canvas, &mut a11y, inner, theme),
+            StatusKind::Bluetooth => self.draw_bluetooth(canvas, &mut a11y, inner, theme),
             StatusKind::Battery => self.draw_battery(canvas, &mut a11y, inner, theme),
             StatusKind::Sound => self.draw_sound(canvas, &mut a11y, inner, theme),
             StatusKind::Input => self.draw_input(canvas, &mut a11y, inner, theme),
@@ -1308,6 +1613,36 @@ pub fn run_status_popup(
                         secured: false,
                         active: false,
                         known: false,
+                    },
+                ];
+            }
+            StatusKind::Bluetooth if !app.bt.available => {
+                app.bt = BluetoothSummary {
+                    available: true,
+                    powered: true,
+                    connected_device: Some("Studio Buds".into()),
+                    connected_count: 1,
+                };
+                app.bt_devices = vec![
+                    BluetoothDevice {
+                        object_path: "/org/bluez/hci0/dev_1".into(),
+                        address: "77:88:99:AA:BB:CC".into(),
+                        name: "Studio Buds".into(),
+                        icon: "audio-headset".into(),
+                        paired: true,
+                        trusted: true,
+                        connected: true,
+                        battery_pct: Some(85),
+                    },
+                    BluetoothDevice {
+                        object_path: "/org/bluez/hci0/dev_2".into(),
+                        address: "11:22:33:44:55:66".into(),
+                        name: "Keychron K3".into(),
+                        icon: "input-keyboard".into(),
+                        paired: true,
+                        trusted: true,
+                        connected: false,
+                        battery_pct: Some(72),
                     },
                 ];
             }
@@ -1365,6 +1700,13 @@ pub fn run_status_popup(
                         Vec::new()
                     };
                     let _ = tx.send(PopupMessage::InitialWifi(net, networks));
+                });
+            }
+            StatusKind::Bluetooth => {
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let (summary, devices) = probe_bluetooth_devices();
+                    let _ = tx.send(PopupMessage::InitialBluetooth(summary, devices));
                 });
             }
             StatusKind::Sound => {
@@ -1443,6 +1785,7 @@ mod tests {
     fn status_popups_share_panel_geometry_and_register_the_footer() {
         for kind in [
             StatusKind::Wifi,
+            StatusKind::Bluetooth,
             StatusKind::Battery,
             StatusKind::Sound,
             StatusKind::Input,
@@ -1518,6 +1861,7 @@ mod tests {
         for locale in ["en", "uk", "ru"] {
             for kind in [
                 StatusKind::Wifi,
+                StatusKind::Bluetooth,
                 StatusKind::Battery,
                 StatusKind::Sound,
                 StatusKind::Input,
@@ -1531,6 +1875,22 @@ mod tests {
                     secured: true,
                     active: true,
                     known: true,
+                }];
+                popup.bt = BluetoothSummary {
+                    available: true,
+                    powered: true,
+                    connected_device: Some("Studio Buds".into()),
+                    connected_count: 1,
+                };
+                popup.bt_devices = vec![BluetoothDevice {
+                    object_path: "/org/bluez/hci0/dev_1".into(),
+                    address: "77:88:99:AA:BB:CC".into(),
+                    name: "Studio Buds".into(),
+                    icon: "audio-headset".into(),
+                    paired: true,
+                    trusted: true,
+                    connected: true,
+                    battery_pct: Some(88),
                 }];
                 popup.battery = Some(Battery {
                     percent: 80,

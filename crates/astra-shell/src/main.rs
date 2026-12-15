@@ -143,12 +143,14 @@ fn parse_cli() -> Result<Cli, String> {
             "--status-popup" => {
                 let kind = match args.get(i + 1).map(String::as_str) {
                     Some("wifi") => status_popup::StatusKind::Wifi,
+                    Some("bluetooth") => status_popup::StatusKind::Bluetooth,
                     Some("battery") => status_popup::StatusKind::Battery,
                     Some("sound") => status_popup::StatusKind::Sound,
                     Some("input") => status_popup::StatusKind::Input,
                     _ => {
                         return Err(
-                            "expected --status-popup wifi|battery|sound|input ANCHOR_X".into()
+                            "expected --status-popup wifi|bluetooth|battery|sound|input ANCHOR_X"
+                                .into(),
                         );
                     }
                 };

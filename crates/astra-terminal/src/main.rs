@@ -49,6 +49,7 @@ struct CliOptions {
     theme_override: Option<ThemeMode>,
     locale_override: Option<String>,
     open_menu: bool,
+    command: Option<Vec<String>>,
 }
 
 fn parse_cli<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<CliOptions, String> {
@@ -59,6 +60,7 @@ fn parse_cli<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<CliO
         theme_override: None,
         locale_override: None,
         open_menu: false,
+        command: None,
     };
     while let Some(arg) = iter.next() {
         let Some(flag) = arg.to_str() else {
@@ -98,9 +100,23 @@ fn parse_cli<I: IntoIterator<Item = std::ffi::OsString>>(args: I) -> Result<CliO
             "--open-menu" => {
                 opts.open_menu = true;
             }
+            "-e" | "--command" => {
+                let mut cmd = Vec::new();
+                for rest in iter.by_ref() {
+                    let s = rest
+                        .into_string()
+                        .map_err(|_| "invalid UTF-8 argument after -e/--command".to_owned())?;
+                    cmd.push(s);
+                }
+                if cmd.is_empty() {
+                    return Err(format!("missing command after {flag}"));
+                }
+                opts.command = Some(cmd);
+                break;
+            }
             other => {
                 return Err(format!(
-                    "Unknown argument {other}. Usage: astra-terminal [--working-directory PATH]"
+                    "Unknown argument {other}. Usage: astra-terminal [--working-directory PATH] [-e CMD...]"
                 ));
             }
         }
@@ -155,7 +171,7 @@ fn main() -> ExitCode {
 
     let (sender, receiver) = channel::channel();
     let mut app = Terminal::new(sender, opts.directory, appearance, labels);
-    app.new_tab();
+    app.new_tab_with_command(opts.command.as_deref());
     let title = app.labels.title.clone();
     match astra_ui::run(
         WindowOptions {
@@ -328,10 +344,15 @@ impl Terminal {
     }
 
     fn new_tab(&mut self) {
+        self.new_tab_with_command(None);
+    }
+
+    fn new_tab_with_command(&mut self, command: Option<&[String]>) {
         match Session::open(
             self.next_id,
             self.grid(),
             self.directory.as_deref(),
+            command,
             self.sender.clone(),
         ) {
             Ok(session) => {
@@ -1276,6 +1297,42 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(opts.directory, Some(PathBuf::from("/tmp/Моя папка Київ")));
+    }
+
+    #[test]
+    fn parses_execute_command_flags_and_consumes_remaining_args() {
+        let opts = parse_cli([
+            OsString::from("--working-directory"),
+            OsString::from("/tmp"),
+            OsString::from("-e"),
+            OsString::from("/bin/sh"),
+            OsString::from("-c"),
+            OsString::from("echo hi"),
+        ])
+        .unwrap();
+        assert_eq!(opts.directory, Some(PathBuf::from("/tmp")));
+        assert_eq!(
+            opts.command,
+            Some(vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "echo hi".to_owned()
+            ])
+        );
+
+        let opts2 = parse_cli([
+            OsString::from("--command"),
+            OsString::from("sudo"),
+            OsString::from("pacman"),
+            OsString::from("-Syu"),
+        ])
+        .unwrap();
+        assert_eq!(
+            opts2.command,
+            Some(vec!["sudo".into(), "pacman".into(), "-Syu".into()])
+        );
+
+        assert!(parse_cli([OsString::from("-e")]).is_err());
     }
 
     #[test]

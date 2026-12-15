@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs, io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -19,6 +19,7 @@ pub struct FileEntry {
     pub is_symlink: bool,
     pub size: u64,
     pub hidden: bool,
+    pub relative_dir: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,31 +92,116 @@ pub fn list_directory(
         if !needle.is_empty() && !name.to_lowercase().contains(&needle) {
             continue;
         }
-        let path = item.path();
-        let sym_meta = fs::symlink_metadata(&path).ok();
-        let is_symlink = sym_meta
-            .as_ref()
-            .is_some_and(|m| m.file_type().is_symlink());
-        let meta = if is_symlink {
-            fs::metadata(&path).ok().or(sym_meta)
-        } else {
-            sym_meta
-        };
-        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-        let size = meta
-            .as_ref()
-            .map_or(0, |m| if is_dir { 0 } else { m.len() });
-        entries.push(FileEntry {
-            name,
-            path,
-            is_dir,
-            is_symlink,
-            size,
-            hidden,
-        });
+        let entry = build_file_entry(name, item.path(), hidden, None);
+        entries.push(entry);
     }
     entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase(), e.name.clone()));
     Ok(entries)
+}
+
+fn build_file_entry(
+    name: String,
+    path: PathBuf,
+    hidden: bool,
+    relative_dir: Option<String>,
+) -> FileEntry {
+    let sym_meta = fs::symlink_metadata(&path).ok();
+    let is_symlink = sym_meta
+        .as_ref()
+        .is_some_and(|m| m.file_type().is_symlink());
+    let meta = if is_symlink {
+        fs::metadata(&path).ok().or(sym_meta)
+    } else {
+        sym_meta
+    };
+    let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    let size = meta
+        .as_ref()
+        .map_or(0, |m| if is_dir { 0 } else { m.len() });
+    FileEntry {
+        name,
+        path,
+        is_dir,
+        is_symlink,
+        size,
+        hidden,
+        relative_dir,
+    }
+}
+
+fn is_pseudo_root_child(root: &Path, child: &Path) -> bool {
+    root == Path::new("/")
+        && matches!(
+            child.to_str(),
+            Some("/proc" | "/sys" | "/dev" | "/run")
+        )
+}
+
+/// Recursively search `root` in breadth-first order for entries matching `query`.
+/// Returns `(entries, truncated)` when `max_results` is reached.
+pub fn search_directory_recursive(
+    root: &Path,
+    query: &str,
+    show_hidden: bool,
+    cancel: &Arc<AtomicBool>,
+    max_results: usize,
+) -> (Vec<FileEntry>, bool) {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() || max_results == 0 || cancel.load(Ordering::Relaxed) {
+        return (Vec::new(), false);
+    }
+
+    let mut queue: VecDeque<(PathBuf, Option<String>)> = VecDeque::new();
+    queue.push_back((root.to_path_buf(), None));
+    let mut results = Vec::new();
+    let mut truncated = false;
+
+    while let Some((dir, rel_dir)) = queue.pop_front() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(read) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<_> = read.flatten().collect();
+        children.sort_by_cached_key(|entry| entry.file_name().to_string_lossy().to_lowercase());
+
+        for item in children {
+            if cancel.load(Ordering::Relaxed) {
+                return (results, truncated);
+            }
+            let name = item.file_name().to_string_lossy().into_owned();
+            let hidden = name.starts_with('.');
+            if hidden && !show_hidden {
+                continue;
+            }
+            let path = item.path();
+            if is_pseudo_root_child(root, &path) {
+                continue;
+            }
+            let file_type = item.file_type().ok();
+            let is_symlink = file_type.as_ref().is_some_and(|ft| ft.is_symlink());
+            let is_real_dir = file_type.as_ref().is_some_and(|ft| ft.is_dir());
+
+            if name.to_lowercase().contains(&needle) {
+                if results.len() >= max_results {
+                    truncated = true;
+                    return (results, truncated);
+                }
+                results.push(build_file_entry(name.clone(), path.clone(), hidden, rel_dir.clone()));
+            }
+
+            if !is_symlink && is_real_dir {
+                let next_rel = match &rel_dir {
+                    Some(prefix) => format!("{prefix}/{name}"),
+                    None => name,
+                };
+                queue.push_back((path, Some(next_rel)));
+            }
+        }
+    }
+
+    (results, truncated)
 }
 
 pub fn create_folder(parent: &Path, name: &str) -> Result<PathBuf, OpError> {
@@ -793,6 +879,60 @@ mod tests {
         assert_eq!(args.len(), 2);
         assert_eq!(args[0], "--working-directory");
         assert_eq!(args[1], dir.as_os_str());
+    }
+
+    #[test]
+    fn recursive_search_finds_nested_files_and_tracks_relative_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("docs").join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(tmp.path().join("report-top.txt"), "top").unwrap();
+        fs::write(sub.join("Report-Deep.md"), "deep").unwrap();
+        let hidden_dir = tmp.path().join(".secret");
+        fs::create_dir(&hidden_dir).unwrap();
+        fs::write(hidden_dir.join("report-hidden.txt"), "hidden").unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (found, truncated) =
+            search_directory_recursive(tmp.path(), "report", false, &cancel, 100);
+        assert!(!truncated);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].name, "report-top.txt");
+        assert_eq!(found[0].relative_dir, None);
+        assert_eq!(found[1].name, "Report-Deep.md");
+        assert_eq!(found[1].relative_dir.as_deref(), Some("docs/nested"));
+
+        let (found_hidden, _) =
+            search_directory_recursive(tmp.path(), "report", true, &cancel, 100);
+        assert_eq!(found_hidden.len(), 3);
+        assert!(
+            found_hidden
+                .iter()
+                .any(|e| e.name == "report-hidden.txt" && e.relative_dir.as_deref() == Some(".secret"))
+        );
+    }
+
+    #[test]
+    fn recursive_search_skips_symlink_cycles_and_honors_cancel_and_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("a");
+        fs::create_dir(&dir_a).unwrap();
+        fs::write(dir_a.join("match-1.txt"), "1").unwrap();
+        fs::write(dir_a.join("match-2.txt"), "2").unwrap();
+        fs::write(dir_a.join("match-3.txt"), "3").unwrap();
+        std::os::unix::fs::symlink(tmp.path(), dir_a.join("loop")).unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (limited, truncated) =
+            search_directory_recursive(tmp.path(), "match", false, &cancel, 2);
+        assert!(truncated);
+        assert_eq!(limited.len(), 2);
+
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let (empty, trunc_cancel) =
+            search_directory_recursive(tmp.path(), "match", false, &cancelled, 100);
+        assert!(!trunc_cancel);
+        assert!(empty.is_empty());
     }
 
     fn libc_geteuid() -> u32 {

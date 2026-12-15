@@ -106,6 +106,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
         .unwrap_or_else(std::time::Instant::now);
     let mut deferred_frame_deadline: Option<std::time::Instant> = None;
     while data.state.running {
+        let idle_deadline = data.state.evaluate_idle(std::time::Instant::now());
         if !data.state.lock_active
             && panel_contrast
                 .deadline
@@ -260,7 +261,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
         if !data.state.running {
             break;
         }
-        let panel_deadline = if data.state.lock_active {
+        let panel_deadline = if data.state.lock_active || data.state.display_blanked {
             None
         } else {
             panel_contrast.deadline
@@ -268,6 +269,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
         let timeout = deferred_frame_deadline
             .into_iter()
             .chain(panel_deadline)
+            .chain(idle_deadline)
             .min()
             .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
         event_loop.dispatch(timeout, data)?;

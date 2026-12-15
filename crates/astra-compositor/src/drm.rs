@@ -27,7 +27,7 @@ use smithay::{
     output::Mode,
     reexports::{
         calloop::EventLoop,
-        drm::control::{Device, ModeTypeFlags, connector},
+        drm::control::{Device, ModeTypeFlags, connector, property},
         input::{DeviceCapability, Libinput},
         rustix::fs::OFlags,
     },
@@ -55,6 +55,8 @@ enum SessionChange {
 struct Scanout {
     device: DrmDevice,
     surface: DrmSurface,
+    connector_handle: connector::Handle,
+    dpms_prop: Option<property::Handle>,
     mode: Mode,
     gbm: GbmDevice<DrmDeviceFd>,
     render_node: Option<DrmNode>,
@@ -93,7 +95,17 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
         .flat_map(|encoder| resources.filter_crtcs(encoder.possible_crtcs()))
         .next()
         .ok_or("No compatible DRM controller")?;
-    let surface = device.create_surface(crtc, mode, &[connector.handle()])?;
+    let connector_handle = connector.handle();
+    let dpms_prop = device.get_properties(connector_handle).ok().and_then(|props| {
+        props.as_props_and_values().0.iter().copied().find(|&prop| {
+            device
+                .get_property(prop)
+                .ok()
+                .and_then(|info| info.name().to_str().ok().map(|n| n == "DPMS"))
+                .unwrap_or(false)
+        })
+    });
+    let surface = device.create_surface(crtc, mode, &[connector_handle])?;
 
     let mut input = Libinput::new_with_udev(LibinputSessionInterface::from(session));
     input
@@ -152,6 +164,8 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
     let scanout = Scanout {
         device,
         surface,
+        connector_handle,
+        dpms_prop,
         mode: Mode::from(mode),
         gbm,
         render_node: DrmNode::from_path(&path).ok(),
@@ -190,12 +204,15 @@ where
     let Scanout {
         mut device,
         surface,
+        connector_handle,
+        dpms_prop,
         mode,
         gbm,
         render_node,
         presented,
         session_change,
     } = scanout;
+    let mut last_blanked = false;
     data.state
         .init_dmabuf(render_node, renderer.dmabuf_formats());
     let mut flags = GbmBufferFlags::SCANOUT | GbmBufferFlags::RENDERING;
@@ -258,9 +275,22 @@ where
                 pending = false;
                 presented.set(false);
                 deferred_frame_deadline = None;
+                data.state.note_activity();
                 data.state.needs_redraw = true;
             }
             None => (),
+        }
+        let idle_deadline = data.state.evaluate_idle(std::time::Instant::now());
+        if active && data.state.display_blanked != last_blanked {
+            last_blanked = data.state.display_blanked;
+            if let Some(prop) = dpms_prop {
+                let _ = device.set_property(
+                    connector_handle,
+                    prop,
+                    if last_blanked { 3 } else { 0 },
+                );
+            }
+            data.state.needs_redraw = true;
         }
         if active && presented.replace(false) && surface.frame_submitted()?.is_some() {
             pending = false;
@@ -294,93 +324,101 @@ where
             data.state.needs_redraw = true;
         }
         if active && !pending && std::mem::take(&mut data.state.needs_redraw) {
-            let point = data
-                .state
-                .seat
-                .get_pointer()
-                .expect("AstraOS pointer")
-                .current_location();
-            let scale = output.current_scale().fractional_scale();
-            let mut elements: Vec<OutputElement<R>> = cursor_cache.render_elements(
-                &mut renderer,
-                point,
-                scale,
-                &data.state.cursor_status,
-                data.state.grab_cursor,
-            );
-            let cursor_count = elements.len();
-            if data.state.lock_active {
-                for (lock_out, lock_surface) in &data.state.lock_surfaces {
-                    if lock_out == &output {
-                        let scale = output.current_scale().fractional_scale();
-                        let lock_elems: Vec<WaylandSurfaceRenderElement<R>> =
-                            render_elements_from_surface_tree(
-                                &mut renderer,
-                                lock_surface.wl_surface(),
-                                (0, 0),
-                                scale,
-                                1.0,
-                                Kind::Unspecified,
-                            );
-                        elements.extend(lock_elems.into_iter().map(OutputElement::Lock));
-                    }
-                }
+            let mut elements: Vec<OutputElement<R>> = Vec::new();
+            let clear_bg = if data.state.display_blanked {
+                [0.0, 0.0, 0.0, 1.0]
             } else {
-                elements.extend(build_scene_elements(
-                    &data.state,
+                BACKGROUND
+            };
+            if !data.state.display_blanked {
+                let point = data
+                    .state
+                    .seat
+                    .get_pointer()
+                    .expect("AstraOS pointer")
+                    .current_location();
+                let scale = output.current_scale().fractional_scale();
+                elements = cursor_cache.render_elements(
                     &mut renderer,
-                    &mut rounded_windows,
-                    &output,
-                    1.0,
-                ));
-                data.state
-                    .insert_ssd_titlebars(&mut renderer, &output, &mut elements);
-                if let Some(geometry) = data.state.space.output_geometry(&output)
-                    && let Ok(bg) = data.wallpaper.render(&mut renderer, &wallpaper, geometry.size)
-                {
-                    elements.push(OutputElement::Memory(bg));
-                    panel_contrast.update(&mut data.state, &mut renderer, &output, &elements);
-                    if let Some(scrim) = panel_contrast.scrim_element(
-                        &mut renderer,
-                        geometry.size.w,
-                        data.state.lock_active || data.state.panel_background_shown,
-                    ) {
-                        let bg_idx = elements.len().saturating_sub(1);
-                        elements.insert(bg_idx, OutputElement::Memory(scrim));
+                    point,
+                    scale,
+                    &data.state.cursor_status,
+                    data.state.grab_cursor,
+                );
+                let cursor_count = elements.len();
+                if data.state.lock_active {
+                    for (lock_out, lock_surface) in &data.state.lock_surfaces {
+                        if lock_out == &output {
+                            let scale = output.current_scale().fractional_scale();
+                            let lock_elems: Vec<WaylandSurfaceRenderElement<R>> =
+                                render_elements_from_surface_tree(
+                                    &mut renderer,
+                                    lock_surface.wl_surface(),
+                                    (0, 0),
+                                    scale,
+                                    1.0,
+                                    Kind::Unspecified,
+                                );
+                            elements.extend(lock_elems.into_iter().map(OutputElement::Lock));
+                        }
                     }
                 } else {
-                    panel_contrast.update(&mut data.state, &mut renderer, &output, &elements);
-                }
-                insert_backdrop(
-                    &mut renderer,
-                    &mut dock_glass,
-                    &output,
-                    &mut elements,
-                    data.state.dock_glass,
-                );
-                if data.state.pending_screenshot.is_some() {
-                    let req = data.state.pending_screenshot.take();
-                    fulfill_pending_screenshot(
+                    elements.extend(build_scene_elements(
+                        &data.state,
                         &mut renderer,
+                        &mut rounded_windows,
                         &output,
-                        &elements[cursor_count..],
-                        req,
+                        1.0,
+                    ));
+                    data.state
+                        .insert_ssd_titlebars(&mut renderer, &output, &mut elements);
+                    if let Some(geometry) = data.state.space.output_geometry(&output)
+                        && let Ok(bg) = data.wallpaper.render(&mut renderer, &wallpaper, geometry.size)
+                    {
+                        elements.push(OutputElement::Memory(bg));
+                        panel_contrast.update(&mut data.state, &mut renderer, &output, &elements);
+                        if let Some(scrim) = panel_contrast.scrim_element(
+                            &mut renderer,
+                            geometry.size.w,
+                            data.state.lock_active || data.state.panel_background_shown,
+                        ) {
+                            let bg_idx = elements.len().saturating_sub(1);
+                            elements.insert(bg_idx, OutputElement::Memory(scrim));
+                        }
+                    } else {
+                        panel_contrast.update(&mut data.state, &mut renderer, &output, &elements);
+                    }
+                    insert_backdrop(
+                        &mut renderer,
+                        &mut dock_glass,
+                        &output,
+                        &mut elements,
+                        data.state.dock_glass,
+                    );
+                    if data.state.pending_screenshot.is_some() {
+                        let req = data.state.pending_screenshot.take();
+                        fulfill_pending_screenshot(
+                            &mut renderer,
+                            &output,
+                            &elements[cursor_count..],
+                            req,
+                        );
+                    }
+                    insert_overlay_backdrop(
+                        &mut renderer,
+                        &mut overlay_glass,
+                        &output,
+                        &mut elements,
+                        data.state.overlay_glass.as_ref(),
+                    );
+                    insert_overlay_backdrop(
+                        &mut renderer,
+                        &mut panel_glass,
+                        &output,
+                        &mut elements,
+                        data.state.panel_glass.as_ref(),
                     );
                 }
-                insert_overlay_backdrop(
-                    &mut renderer,
-                    &mut overlay_glass,
-                    &output,
-                    &mut elements,
-                    data.state.overlay_glass.as_ref(),
-                );
-                insert_overlay_backdrop(
-                    &mut renderer,
-                    &mut panel_glass,
-                    &output,
-                    &mut elements,
-                    data.state.panel_glass.as_ref(),
-                );
             }
             let (mut buffer, age) = surface.next_buffer()?;
             let result = {
@@ -390,7 +428,7 @@ where
                     &mut framebuffer,
                     age.into(),
                     &elements,
-                    BACKGROUND,
+                    clear_bg,
                 )?
             };
             if let Some(damage) = result.damage {
@@ -415,7 +453,7 @@ where
             break;
         }
         let mut timeout = data.exit_with_client.then_some(Duration::from_millis(120));
-        let panel_deadline = if active && !pending && !data.state.lock_active {
+        let panel_deadline = if active && !pending && !data.state.lock_active && !data.state.display_blanked {
             panel_contrast.deadline
         } else {
             None
@@ -423,6 +461,7 @@ where
         if let Some(deadline) = deferred_frame_deadline
             .into_iter()
             .chain(panel_deadline)
+            .chain(idle_deadline)
             .min()
         {
             let wait = deadline.saturating_duration_since(std::time::Instant::now());

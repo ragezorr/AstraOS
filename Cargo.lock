@@ -137,6 +137,7 @@ dependencies = [
  "astra-ui",
  "rustix 1.1.6",
  "tempfile",
+ "zbus",
 ]
 
 [[package]]
@@ -196,6 +197,7 @@ dependencies = [
  "astra-i18n",
  "astra-ui",
  "tempfile",
+ "zbus",
 ]
 
 [[package]]

@@ -9,3 +9,4 @@ astra-i18n = { path = "../astra-i18n" }
 astra-ui = { path = "../astra-ui" }
 rustix = { version = "1", features = ["fs"] }
 tempfile = "3"
+zbus = "5.19.0"

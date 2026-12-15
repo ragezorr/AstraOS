@@ -79,9 +79,14 @@ impl Session {
         id: u64,
         size: Size,
         directory: Option<&Path>,
+        command: Option<&[String]>,
         sender: Sender<(u64, Event)>,
     ) -> io::Result<Self> {
+        let shell = command
+            .and_then(|parts| parts.split_first())
+            .map(|(prog, args)| tty::Shell::new(prog.clone(), args.to_vec()));
         let options = tty::Options {
+            shell,
             working_directory: directory.map(Path::to_owned),
             env: [
                 ("TERM".into(), "xterm-256color".into()),

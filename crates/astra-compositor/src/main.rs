@@ -504,6 +504,17 @@ impl CalloopData {
                 }
             }
         }
+        if std::mem::take(&mut self.state.pending_suspend) && !self.state.greeter_mode {
+            let wait_for_lock = self.lock_child.is_some() && !self.state.lock_active;
+            std::thread::spawn(move || {
+                if wait_for_lock {
+                    std::thread::sleep(Duration::from_millis(150));
+                }
+                let _ = std::process::Command::new("systemctl")
+                    .arg("suspend")
+                    .status();
+            });
+        }
         let pending = std::mem::take(&mut self.state.pending_spawns);
         for (program, args) in pending {
             if !self.state.greeter_mode && !self.state.lock_active {

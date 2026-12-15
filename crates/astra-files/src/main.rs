@@ -1,3 +1,4 @@
+mod drives;
 mod ops;
 
 use std::{
@@ -28,7 +29,8 @@ use astra_ui::{
 use ops::{
     ConflictPolicy, FileEntry, NameError, OpError, copy_paths_with_progress, create_folder,
     empty_trash_in, format_size, list_directory, move_to_trash_in, rename_entry,
-    restore_from_trash_in, terminal_command_for_dir, trash_files_dir, trash_root,
+    restore_from_trash_in, search_directory_recursive, terminal_command_for_dir, trash_files_dir,
+    trash_root,
 };
 
 const HEADER: i32 = 52;
@@ -85,6 +87,9 @@ const ACT_EMPTY_TRASH: u32 = 10;
 const ACT_REFRESH: u32 = 11;
 const ACT_HIDDEN: u32 = 12;
 const ACT_FOLDER_TERMINAL: u32 = 13;
+const ACT_OPEN_CONTAINING: u32 = 14;
+const ACT_MOUNT_DRIVE: u32 = 15;
+const ACT_EJECT_DRIVE: u32 = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -105,6 +110,7 @@ enum FilesMenu {
     Selection,
     Background,
     Toolbar,
+    Drive(usize),
 }
 
 enum Modal {
@@ -145,6 +151,18 @@ enum WorkerMsg {
     },
     Cancelled,
     Failed(String),
+    DrivesUpdated(Vec<drives::RemovableDrive>),
+    DriveMounted {
+        path: PathBuf,
+    },
+    DriveEjected {
+        label: String,
+    },
+    SearchFinished {
+        generation: u64,
+        entries: Vec<FileEntry>,
+        truncated: bool,
+    },
 }
 
 struct ActiveOp {
@@ -161,11 +179,13 @@ struct PlaceEntry {
     icon_color: Color,
     path: PathBuf,
     is_trash: bool,
+    drive_idx: Option<usize>,
 }
 
 #[derive(Default, Clone)]
 struct HitState {
     sidebar_items: Vec<(WidgetId, Rect)>,
+    drive_eject_btns: Vec<(usize, Rect)>,
     back: Rect,
     forward: Rect,
     path_bar: Rect,
@@ -173,6 +193,8 @@ struct HitState {
     view_grid: Rect,
     view_columns: Rect,
     search: Rect,
+    scope_this_folder: Option<Rect>,
+    scope_subfolders: Option<Rect>,
     menu_btn: Rect,
     close_btn: Rect,
     minimize_btn: Option<Rect>,
@@ -191,6 +213,9 @@ struct HitState {
 
 impl HitState {
     fn hover_target(&self, x: i32, y: i32) -> Option<(u8, usize)> {
+        if let Some((idx, _)) = self.drive_eject_btns.iter().find(|(_, r)| r.contains(x, y)) {
+            return Some((23, *idx));
+        }
         if let Some((idx, _)) = self.entry_rects.iter().find(|(_, r)| r.contains(x, y)) {
             return Some((1, *idx));
         }
@@ -225,6 +250,8 @@ impl HitState {
             (18, self.modal_close),
             (19, self.modal_confirm),
             (20, self.modal_keep_both),
+            (21, self.scope_this_folder),
+            (22, self.scope_subfolders),
         ];
         for (tag, rect) in optional {
             if rect.is_some_and(|r| r.contains(x, y)) {
@@ -423,6 +450,14 @@ fn main() -> ExitCode {
     }
 
     let title = app.messages.get("files-title");
+    let tx_probe = app.tx.clone();
+    std::thread::spawn(move || {
+        let _ = tx_probe.send(WorkerMsg::DrivesUpdated(drives::probe_removable_drives()));
+    });
+    let tx_watch = app.tx.clone();
+    drives::spawn_drive_watcher(move |drives| {
+        let _ = tx_watch.send(WorkerMsg::DrivesUpdated(drives));
+    });
     match astra_ui::run(
         WindowOptions {
             title: &title,
@@ -457,6 +492,7 @@ struct FilesApp {
     all_entries: Vec<FileEntry>,
     entries: Vec<FileEntry>,
     cached_places: (Vec<PlaceEntry>, Vec<PlaceEntry>),
+    drives: Vec<drives::RemovableDrive>,
     columns_preview: RefCell<Option<(PathBuf, bool, Vec<FileEntry>)>>,
     selected: BTreeSet<usize>,
     cursor: Option<usize>,
@@ -467,6 +503,11 @@ struct FilesApp {
 
     focus: FocusTarget,
     search: TextInputState,
+    recursive_search: bool,
+    search_generation: u64,
+    search_cancel: Option<Arc<AtomicBool>>,
+    searching: bool,
+    search_truncated: bool,
     path_input: TextInputState,
     scroll: Cell<ScrollState>,
     pointer: Option<(i32, i32)>,
@@ -476,6 +517,7 @@ struct FilesApp {
     banner: Option<(AlertKind, String)>,
     active_op: Option<ActiveOp>,
     menu: MenuState,
+    menu_drive_idx: Option<usize>,
     modal: Option<Modal>,
     hits: RefCell<HitState>,
 }
@@ -529,6 +571,7 @@ impl FilesApp {
             all_entries: Vec::new(),
             entries: Vec::new(),
             cached_places: (Vec::new(), Vec::new()),
+            drives: Vec::new(),
             columns_preview: RefCell::new(None),
             selected: BTreeSet::new(),
             cursor: None,
@@ -538,6 +581,11 @@ impl FilesApp {
             view: ViewMode::List,
             focus: FocusTarget::List,
             search: TextInputState::new("", false),
+            recursive_search: true,
+            search_generation: 0,
+            search_cancel: None,
+            searching: false,
+            search_truncated: false,
             path_input: TextInputState::new("", false),
             scroll: Cell::default(),
             pointer: None,
@@ -546,6 +594,7 @@ impl FilesApp {
             banner: None,
             active_op: None,
             menu: MenuState::default(),
+            menu_drive_idx: None,
             modal: None,
             hits: RefCell::new(HitState::default()),
         };
@@ -576,6 +625,7 @@ impl FilesApp {
             icon_color: Color(0, 136, 255),
             path: home.clone(),
             is_trash: false,
+            drive_idx: None,
         }];
         let candidates = [
             (
@@ -614,6 +664,7 @@ impl FilesApp {
                     icon_color,
                     path: p,
                     is_trash: false,
+                    drive_idx: None,
                 });
                 next_id += 1;
             }
@@ -625,6 +676,7 @@ impl FilesApp {
             icon_color: Color(255, 69, 96),
             path: trash_files_dir(&self.trash_dir),
             is_trash: true,
+            drive_idx: None,
         });
         next_id += 1;
 
@@ -635,24 +687,30 @@ impl FilesApp {
             icon_color: Color(138, 144, 158),
             path: PathBuf::from("/"),
             is_trash: false,
+            drive_idx: None,
         }];
         next_id += 1;
-        for base in [Path::new("/run/media"), Path::new("/mnt")] {
-            if let Ok(read) = std::fs::read_dir(base) {
-                for entry in read.flatten().take(4) {
-                    if entry.path().is_dir() {
-                        devices.push(PlaceEntry {
-                            id: WidgetId(next_id),
-                            label: entry.file_name().to_string_lossy().into_owned(),
-                            icon: UiIcon::Disk,
-                            icon_color: Color(255, 159, 10),
-                            path: entry.path(),
-                            is_trash: false,
-                        });
-                        next_id += 1;
-                    }
-                }
-            }
+        for (idx, drive) in self.drives.iter().enumerate() {
+            let mounted = drive.mount_point.is_some();
+            let label = if mounted {
+                drive.label.clone()
+            } else {
+                format!("{} ({})", drive.label, drives::format_drive_size(drive.size_bytes))
+            };
+            devices.push(PlaceEntry {
+                id: WidgetId(next_id),
+                label,
+                icon: UiIcon::Disk,
+                icon_color: if mounted {
+                    Color(255, 159, 10)
+                } else {
+                    Color(142, 142, 147)
+                },
+                path: drive.mount_point.clone().unwrap_or_default(),
+                is_trash: false,
+                drive_idx: Some(idx),
+            });
+            next_id += 1;
         }
         (places, devices)
     }
@@ -712,8 +770,19 @@ impl FilesApp {
         }
     }
 
+    fn cancel_search(&mut self) {
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.searching = false;
+        self.search_truncated = false;
+    }
+
     fn apply_search_filter(&mut self) {
-        let needle = self.search.text().trim().to_lowercase();
+        self.cancel_search();
+        self.search_generation = self.search_generation.wrapping_add(1);
+        let query = self.search.text().trim().to_owned();
+        let needle = query.to_lowercase();
         if needle.is_empty() {
             self.entries = self.all_entries.clone();
         } else {
@@ -723,12 +792,91 @@ impl FilesApp {
                 .filter(|e| e.name.to_lowercase().contains(&needle))
                 .cloned()
                 .collect();
+            if self.recursive_search && !self.is_in_trash() {
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.search_cancel = Some(cancel.clone());
+                self.searching = true;
+                self.search_truncated = false;
+                let root = self.cwd.clone();
+                let show_hidden = self.show_hidden;
+                let generation = self.search_generation;
+                let tx = self.tx.clone();
+                std::thread::spawn(move || {
+                    let (entries, truncated) =
+                        search_directory_recursive(&root, &query, show_hidden, &cancel, 2000);
+                    let _ = tx.send(WorkerMsg::SearchFinished {
+                        generation,
+                        entries,
+                        truncated,
+                    });
+                });
+            }
         }
         self.selected.clear();
         self.cursor = (!self.entries.is_empty()).then_some(0);
         self.selection_anchor = None;
         self.scroll.get_mut().offset = 0;
         self.columns_preview.borrow_mut().take();
+    }
+
+    fn start_mount_drive(&mut self, idx: usize) {
+        let Some(drive) = self.drives.get(idx).cloned() else {
+            return;
+        };
+        if let Some(mount_point) = drive.mount_point {
+            self.navigate_to(mount_point, true);
+            return;
+        }
+        if drive.object_path.is_empty() {
+            return;
+        }
+        let tx = self.tx.clone();
+        let obj_path = drive.object_path;
+        std::thread::spawn(move || match drives::mount_drive(&obj_path) {
+            Ok(path) => {
+                let _ = tx.send(WorkerMsg::DrivesUpdated(drives::probe_removable_drives()));
+                let _ = tx.send(WorkerMsg::DriveMounted { path });
+            }
+            Err(err) => {
+                let _ = tx.send(WorkerMsg::Failed(err));
+            }
+        });
+    }
+
+    fn start_eject_drive(&mut self, idx: usize) {
+        let Some(drive) = self.drives.get(idx).cloned() else {
+            return;
+        };
+        if let Some(mp) = &drive.mount_point {
+            if self.cwd == *mp || self.cwd.starts_with(mp) {
+                self.navigate_to(default_home(), false);
+            }
+            self.history_back.retain(|p| !p.starts_with(mp));
+            self.history_forward.retain(|p| !p.starts_with(mp));
+        }
+        let tx = self.tx.clone();
+        std::thread::spawn(move || match drives::eject_drive(&drive) {
+            Ok(()) => {
+                let _ = tx.send(WorkerMsg::DrivesUpdated(drives::probe_removable_drives()));
+                let _ = tx.send(WorkerMsg::DriveEjected { label: drive.label });
+            }
+            Err(err) => {
+                let _ = tx.send(WorkerMsg::Failed(err));
+            }
+        });
+    }
+
+    fn open_containing_folder(&mut self) {
+        let Some(entry) = self.single_entry().cloned() else {
+            return;
+        };
+        let Some(parent) = entry.path.parent().map(Path::to_path_buf) else {
+            return;
+        };
+        self.navigate_to(parent, true);
+        if let Some(pos) = self.entries.iter().position(|item| item.path == entry.path) {
+            self.select_entry(pos, false);
+        }
     }
 
     fn navigate_to(&mut self, dest: PathBuf, push_history: bool) {
@@ -1015,6 +1163,30 @@ impl FilesApp {
         };
 
         let mut items = Vec::new();
+        if let FilesMenu::Drive(idx) = target {
+            if let Some(drive) = self.drives.get(idx) {
+                self.menu_drive_idx = Some(idx);
+                let open_key = if drive.mount_point.is_some() {
+                    "files-action-open"
+                } else {
+                    "files-action-mount"
+                };
+                items.push(item(ACT_MOUNT_DRIVE, open_key, None, false));
+                if drive.mount_point.is_some() || drive.ejectable || drive.can_power_off {
+                    items.push(item(ACT_EJECT_DRIVE, "files-action-eject", None, true));
+                }
+            }
+            if !items.is_empty() {
+                self.menu.open_context_at(
+                    anchor,
+                    items,
+                    MenuPlacement::Auto,
+                    self.appearance.reduced_motion,
+                );
+            }
+            return;
+        }
+        self.menu_drive_idx = None;
         let with_selection =
             target == FilesMenu::Selection || (toolbar && !self.selected.is_empty());
         if with_selection {
@@ -1024,6 +1196,20 @@ impl FilesApp {
                 let single = self.single_entry();
                 if let Some(entry) = single {
                     items.push(item(ACT_OPEN, "files-action-open", Some("Enter"), false));
+                    if !self.search.text().trim().is_empty()
+                        && !toolbar
+                        && entry
+                            .relative_dir
+                            .as_deref()
+                            .is_some_and(|dir| !dir.is_empty())
+                    {
+                        items.push(item(
+                            ACT_OPEN_CONTAINING,
+                            "files-action-open-containing",
+                            None,
+                            false,
+                        ));
+                    }
                     if entry.is_dir && !toolbar {
                         items.push(item(
                             ACT_FOLDER_TERMINAL,
@@ -1109,6 +1295,17 @@ impl FilesApp {
         self.menu.close();
         match action_id {
             ACT_OPEN => self.open_selected(),
+            ACT_OPEN_CONTAINING => self.open_containing_folder(),
+            ACT_MOUNT_DRIVE => {
+                if let Some(idx) = self.menu_drive_idx.take() {
+                    self.start_mount_drive(idx);
+                }
+            }
+            ACT_EJECT_DRIVE => {
+                if let Some(idx) = self.menu_drive_idx.take() {
+                    self.start_eject_drive(idx);
+                }
+            }
             ACT_TERMINAL => self.open_terminal_here(false),
             ACT_FOLDER_TERMINAL => self.open_terminal_here(true),
             ACT_COPY => self.copy_selected(),
@@ -1554,6 +1751,19 @@ impl FilesApp {
                 if self.modal.is_some() {
                     return Action::Ignore;
                 }
+                let (ref places, ref devices) = self.cached_places;
+                for (id, rect) in &hits.sidebar_items {
+                    if rect.contains(x, y)
+                        && let Some(p) = places
+                            .iter()
+                            .chain(devices.iter())
+                            .find(|item| item.id == *id)
+                        && let Some(drive_idx) = p.drive_idx
+                    {
+                        self.open_menu(Rect(x, y, 1, 1), FilesMenu::Drive(drive_idx));
+                        return Action::Redraw;
+                    }
+                }
                 if hits.content_rect.contains(x, y) {
                     self.focus = FocusTarget::List;
                     let target = if let Some((idx, _)) =
@@ -1676,6 +1886,28 @@ impl FilesApp {
                     op.cancel.store(true, Ordering::Relaxed);
                     return Action::Redraw;
                 }
+                if hits.scope_this_folder.is_some_and(|r| r.contains(x, y)) {
+                    if self.recursive_search {
+                        self.recursive_search = false;
+                        self.apply_search_filter();
+                    }
+                    return Action::Redraw;
+                }
+                if hits.scope_subfolders.is_some_and(|r| r.contains(x, y)) {
+                    if !self.recursive_search {
+                        self.recursive_search = true;
+                        self.apply_search_filter();
+                    }
+                    return Action::Redraw;
+                }
+
+                // Inline drive eject button before row click
+                for &(drive_idx, rect) in &hits.drive_eject_btns {
+                    if rect.contains(x, y) {
+                        self.start_eject_drive(drive_idx);
+                        return Action::Redraw;
+                    }
+                }
 
                 // Sidebar click
                 let (ref places, ref devices) = self.cached_places;
@@ -1686,7 +1918,11 @@ impl FilesApp {
                             .chain(devices.iter())
                             .find(|item| item.id == *id)
                     {
-                        self.navigate_to(p.path.clone(), true);
+                        if let Some(drive_idx) = p.drive_idx {
+                            self.start_mount_drive(drive_idx);
+                        } else {
+                            self.navigate_to(p.path.clone(), true);
+                        }
                         return Action::Redraw;
                     }
                 }
@@ -1820,6 +2056,37 @@ impl App for FilesApp {
                         self.banner = Some((AlertKind::Error, msg));
                         self.reload_dir();
                     }
+                    WorkerMsg::DrivesUpdated(drives) => {
+                        self.drives = drives;
+                        self.cached_places = self.places();
+                    }
+                    WorkerMsg::DriveMounted { path } => {
+                        self.navigate_to(path, true);
+                    }
+                    WorkerMsg::DriveEjected { label } => {
+                        let msg = self
+                            .messages
+                            .get_with_args("files-status-ejected", &[("label", &label)]);
+                        self.banner = Some((AlertKind::Success, msg));
+                    }
+                    WorkerMsg::SearchFinished {
+                        generation,
+                        entries,
+                        truncated,
+                    } => {
+                        if generation == self.search_generation
+                            && !self.search.text().trim().is_empty()
+                        {
+                            self.searching = false;
+                            self.search_truncated = truncated;
+                            self.entries = entries;
+                            self.selected.clear();
+                            self.cursor = (!self.entries.is_empty()).then_some(0);
+                            self.selection_anchor = None;
+                            self.scroll.get_mut().offset = 0;
+                            self.columns_preview.borrow_mut().take();
+                        }
+                    }
                 }
                 Action::Redraw
             }
@@ -1841,7 +2108,9 @@ impl App for FilesApp {
         let sidebar_w = if collapsed { 100 } else { 220 };
         let main_x = sidebar_w + Metrics::SPACE_MD;
         let main_w = (width - main_x - 12).max(240);
-        let progress_y = HEADER + 6;
+        let search_bar_y = HEADER + 6;
+        let show_scope_bar = !self.search.text().trim().is_empty();
+        let progress_y = search_bar_y + if show_scope_bar { 38 } else { 0 };
         let alert_y = progress_y + if self.active_op.is_some() { 52 } else { 0 };
         let content_y = alert_y + if self.banner.is_some() { 48 } else { 0 };
         let content_rect = Rect(
@@ -1953,6 +2222,43 @@ impl App for FilesApp {
             theme,
             appearance,
         );
+        let mut drive_eject_btns = Vec::new();
+        if !collapsed {
+            let dark = theme.is_dark();
+            for &(id, rect) in &sb_layout.item_rects {
+                let Some(place) = devices.iter().find(|d| d.id == id) else {
+                    continue;
+                };
+                let Some(drive_idx) = place.drive_idx else {
+                    continue;
+                };
+                let Some(drive) = self.drives.get(drive_idx) else {
+                    continue;
+                };
+                if drive.mount_point.is_none() || rect.2 < 120 {
+                    continue;
+                }
+                let btn = Rect(rect.0 + rect.2 - 26, rect.1 + (rect.3 - 20) / 2, 20, 20);
+                if hovered(btn) {
+                    let c = if dark {
+                        Color(255, 255, 255)
+                    } else {
+                        Color(0, 0, 0)
+                    };
+                    canvas.alpha_rounded(btn, 6, c, if dark { 32 } else { 20 });
+                }
+                canvas.icon(
+                    Rect(btn.0 + 3, btn.1 + 3, 14, 14),
+                    UiIcon::Logout,
+                    if hovered(btn) {
+                        theme.text
+                    } else {
+                        theme.secondary
+                    },
+                );
+                drive_eject_btns.push((drive_idx, btn));
+            }
+        }
         let wc = draw_window_controls(
             canvas,
             &mut a11y,
@@ -2143,6 +2449,77 @@ impl App for FilesApp {
         }
 
         // Main content area
+        let mut scope_this_folder_rect = None;
+        let mut scope_subfolders_rect = None;
+        if show_scope_bar {
+            let dark = theme.is_dark();
+            let this_lbl = self.messages.get("files-search-this-folder");
+            let sub_lbl = self.messages.get("files-search-subfolders");
+            let this_w = (canvas.measure_text(&this_lbl, Face::Interface, 12) + 20).max(80);
+            let sub_w = (canvas.measure_text(&sub_lbl, Face::Interface, 12) + 20).max(100);
+            let r_this = Rect(main_x, search_bar_y + 2, this_w, 28);
+            let r_sub = Rect(main_x + this_w + 8, search_bar_y + 2, sub_w, 28);
+
+            let draw_pill = |canvas: &mut Canvas<'_>, rect: Rect, active: bool, label: &str| {
+                if active {
+                    canvas.alpha_rounded(rect, 8, theme.accent, if dark { 75 } else { 42 });
+                    canvas.stroke_rounded(rect, 8, 1, theme.accent);
+                } else {
+                    let c = if dark {
+                        Color(255, 255, 255)
+                    } else {
+                        Color(0, 0, 0)
+                    };
+                    canvas.alpha_rounded(
+                        rect,
+                        8,
+                        c,
+                        if hovered(rect) {
+                            if dark { 24 } else { 16 }
+                        } else if dark {
+                            12
+                        } else {
+                            8
+                        },
+                    );
+                }
+                let tw = canvas.measure_text(label, Face::Interface, 12).min(rect.2 - 12);
+                canvas.label(
+                    Rect(rect.0 + (rect.2 - tw) / 2, rect.1 + 5, rect.2 - 12, 18),
+                    label,
+                    12,
+                    if active { theme.text } else { theme.secondary },
+                );
+            };
+
+            draw_pill(canvas, r_this, !self.recursive_search, &this_lbl);
+            draw_pill(canvas, r_sub, self.recursive_search, &sub_lbl);
+            scope_this_folder_rect = Some(r_this);
+            scope_subfolders_rect = Some(r_sub);
+
+            let status_x = r_sub.0 + r_sub.2 + 12;
+            let status_w = (main_x + main_w - status_x).max(0);
+            if status_w > 60 {
+                if self.searching {
+                    let s_lbl = self.messages.get("files-search-searching");
+                    canvas.label(
+                        Rect(status_x, search_bar_y + 7, status_w, 18),
+                        &s_lbl,
+                        12,
+                        theme.secondary,
+                    );
+                } else if self.search_truncated {
+                    let t_lbl = self.messages.get("files-search-truncated");
+                    canvas.label(
+                        Rect(status_x, search_bar_y + 7, status_w, 18),
+                        &t_lbl,
+                        12,
+                        theme.secondary,
+                    );
+                }
+            }
+        }
+
         let mut cancel_op_rect = None;
         if let Some(op) = &self.active_op {
             let bar = Rect(main_x, progress_y, main_w, 46);
@@ -2342,13 +2719,36 @@ impl App for FilesApp {
                             }
                             let (icon, icon_col) = entry_icon_and_color(entry, theme);
                             canvas.icon(Rect(row.0 + 10, row.1 + 8, 16, 16), icon, icon_col);
-                            let name_w = (size_col_x - row.0 - 42).max(60);
-                            canvas.label(
-                                Rect(row.0 + 34, row.1, name_w, row.3),
-                                &entry.name,
-                                13,
-                                theme.text,
-                            );
+                            let name_x = row.0 + 34;
+                            let max_name_w = (size_col_x - name_x - 8).max(60);
+                            if let Some(rel) = entry.relative_dir.as_deref().filter(|d| !d.is_empty())
+                            {
+                                let raw_name_w = canvas.measure_text(&entry.name, Face::Interface, 13);
+                                let drawn_name_w = raw_name_w.min((max_name_w * 2) / 3);
+                                canvas.label(
+                                    Rect(name_x, row.1, drawn_name_w, row.3),
+                                    &entry.name,
+                                    13,
+                                    theme.text,
+                                );
+                                let rem_w = max_name_w - drawn_name_w;
+                                if rem_w > 32 {
+                                    let rel_text = format!(" · {rel}");
+                                    canvas.label(
+                                        Rect(name_x + drawn_name_w + 4, row.1 + 1, rem_w - 4, row.3),
+                                        &rel_text,
+                                        12,
+                                        theme.secondary,
+                                    );
+                                }
+                            } else {
+                                canvas.label(
+                                    Rect(name_x, row.1, max_name_w, row.3),
+                                    &entry.name,
+                                    13,
+                                    theme.text,
+                                );
+                            }
                             if !entry.is_dir {
                                 let sz = format_size(entry.size);
                                 canvas.text(
@@ -2762,6 +3162,7 @@ impl App for FilesApp {
 
         *self.hits.borrow_mut() = HitState {
             sidebar_items: sb_layout.item_rects,
+            drive_eject_btns,
             back: nav_items[0].1,
             forward: nav_items[1].1,
             path_bar: path_rect,
@@ -2769,6 +3170,8 @@ impl App for FilesApp {
             view_grid: view_items[1].1,
             view_columns: view_items[2].1,
             search: search_rect,
+            scope_this_folder: scope_this_folder_rect,
+            scope_subfolders: scope_subfolders_rect,
             menu_btn: right_items[0].1,
             close_btn: wc.close_rect,
             minimize_btn: wc.minimize_rect,
@@ -3104,6 +3507,7 @@ mod tests {
                 is_symlink: false,
                 size: 0,
                 hidden: false,
+                relative_dir: None,
             })
             .collect();
         app.view = ViewMode::List;
@@ -3225,6 +3629,7 @@ mod tests {
                 is_symlink: false,
                 size: 0,
                 hidden: false,
+                relative_dir: None,
             })
             .collect();
         render_offscreen(WIDTH, HEIGHT, 1, |canvas| app.draw(canvas)).unwrap();
@@ -3306,6 +3711,67 @@ mod tests {
                 .any(|item| item.id == ACT_RENAME && item.shortcut.as_deref() == Some("F2"))
         );
         assert_eq!(app.menu.items.last().map(|item| item.id), Some(ACT_TRASH));
+    }
+
+    #[test]
+    fn search_scope_toggle_and_async_search_generation_filtering() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("sub");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), "top").unwrap();
+        std::fs::write(nested.join("alpha-nested.txt"), "nested").unwrap();
+
+        let (tx, _rx) = channel::channel();
+        let mut app = FilesApp::new(
+            dir.path().to_path_buf(),
+            Appearance::default(),
+            Messages::new("en"),
+            tx,
+        );
+        assert!(app.recursive_search);
+        app.search.set_text("alpha");
+        app.apply_search_filter();
+        let current_gen = app.search_generation;
+        assert!(app.searching);
+
+        // Stale generation result is ignored
+        app.event(Event::Message(WorkerMsg::SearchFinished {
+            generation: current_gen.wrapping_sub(1),
+            entries: Vec::new(),
+            truncated: true,
+        }));
+        assert!(app.searching);
+
+        // Current generation finishes search and updates entries
+        let found = vec![FileEntry {
+            name: "alpha-nested.txt".into(),
+            path: nested.join("alpha-nested.txt"),
+            is_dir: false,
+            is_symlink: false,
+            size: 6,
+            hidden: false,
+            relative_dir: Some("sub".into()),
+        }];
+        app.event(Event::Message(WorkerMsg::SearchFinished {
+            generation: current_gen,
+            entries: found,
+            truncated: false,
+        }));
+        assert!(!app.searching);
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].relative_dir.as_deref(), Some("sub"));
+
+        // Selecting that entry opens "Open containing folder" in context menu
+        app.select_entry(0, false);
+        app.open_menu(Rect(200, 200, 1, 1), FilesMenu::Selection);
+        assert!(app.menu.items.iter().any(|i| i.id == ACT_OPEN_CONTAINING));
+
+        // Toggling to This folder filters all_entries synchronously without background search
+        app.recursive_search = false;
+        app.apply_search_filter();
+        assert!(!app.searching);
+        assert_eq!(app.entries.len(), 1);
+        assert_eq!(app.entries[0].name, "alpha.txt");
     }
 
     #[test]

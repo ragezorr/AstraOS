@@ -2,6 +2,7 @@ use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
         KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+        Switch, SwitchState, SwitchToggleEvent,
     },
     input::{
         keyboard::{FilterResult, Keycode, LedState, keysyms},
@@ -54,9 +55,11 @@ impl Astra {
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
             InputEvent::Keyboard { event, .. } => {
+                self.note_activity();
                 self.process_key_event(event.key_code(), event.state(), Event::time_msec(&event));
             }
             InputEvent::PointerMotion { event, .. } => {
+                self.note_activity();
                 if let Some(pointer) = self.seat.get_pointer() {
                     let delta = event.delta();
                     let delta_unaccel = event.delta_unaccel();
@@ -74,6 +77,7 @@ impl Astra {
                 }
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
+                self.note_activity();
                 let Some(output) = self.space.outputs().next() else {
                     return;
                 };
@@ -99,6 +103,7 @@ impl Astra {
                 );
             }
             InputEvent::PointerButton { event, .. } => {
+                self.note_activity();
                 const BTN_LEFT: u32 = 0x110;
                 let (Some(pointer), Some(keyboard)) =
                     (self.seat.get_pointer(), self.seat.get_keyboard())
@@ -244,6 +249,7 @@ impl Astra {
                 pointer.frame(self);
             }
             InputEvent::PointerAxis { event, .. } => {
+                self.note_activity();
                 let source = event.source();
 
                 let horizontal_amount = event.amount(Axis::Horizontal).unwrap_or_else(|| {
@@ -283,6 +289,9 @@ impl Astra {
                 };
                 pointer.axis(self, frame);
                 pointer.frame(self);
+            }
+            InputEvent::SwitchToggle { event, .. } if event.switch() == Some(Switch::Lid) => {
+                self.handle_lid_switch(event.state() == SwitchState::On);
             }
             _ => {}
         }

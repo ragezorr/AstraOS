@@ -5,4 +5,12 @@ polkit.addRule(function(action, subject) {
             return polkit.Result.YES;
         }
     }
+    if (action.id.indexOf("org.freedesktop.login1.suspend") === 0 ||
+        action.id === "org.freedesktop.login1.inhibit-handle-lid-switch" ||
+        action.id === "org.freedesktop.UPower.PowerProfiles.switch-profile" ||
+        action.id === "net.hadess.PowerProfiles.switch-profile") {
+        if (subject.local && subject.active) {
+            return polkit.Result.YES;
+        }
+    }
 });

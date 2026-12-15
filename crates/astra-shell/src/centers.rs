@@ -83,6 +83,10 @@ impl ShellCache {
                 "net_ssid" if !value.is_empty() => cache.network.wifi_ssid = Some(value.to_owned()),
                 "bt_avail" => cache.bluetooth.available = value == "1",
                 "bt_pow" => cache.bluetooth.powered = value == "1",
+                "bt_dev" if !value.is_empty() => {
+                    cache.bluetooth.connected_device = Some(value.to_owned());
+                }
+                "bt_cnt" => cache.bluetooth.connected_count = value.parse().unwrap_or(0),
                 "aud_avail" => cache.audio.available = value == "1",
                 "aud_vol" => cache.audio.volume_pct = value.parse().unwrap_or(0),
                 "aud_mute" => cache.audio.muted = value == "1",
@@ -122,6 +126,11 @@ impl ShellCache {
         }
         let _ = writeln!(out, "bt_avail={}", b(self.bluetooth.available));
         let _ = writeln!(out, "bt_pow={}", b(self.bluetooth.powered));
+        if let Some(dev) = &self.bluetooth.connected_device {
+            let clean: String = dev.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+            let _ = writeln!(out, "bt_dev={clean}");
+        }
+        let _ = writeln!(out, "bt_cnt={}", self.bluetooth.connected_count);
         let _ = writeln!(out, "aud_avail={}", b(self.audio.available));
         let _ = writeln!(out, "aud_vol={}", self.audio.volume_pct);
         let _ = writeln!(out, "aud_mute={}", b(self.audio.muted));

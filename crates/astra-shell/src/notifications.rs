@@ -542,6 +542,9 @@ impl Center {
         #[zbus(signal_emitter)] emitter: SignalEmitter<'_>,
     ) -> fdo::Result<()> {
         if let Some(close) = self.0.update(|history| history.invoke(id, key)) {
+            if key == "astra-open-updates" {
+                crate::sys::spawn_app("astra-settings", &["--section", "updates"]);
+            }
             Notifications::action_invoked(&emitter, id, key).await?;
             if close {
                 Notifications::notification_closed(&emitter, id, 2).await?;
@@ -622,6 +625,34 @@ pub fn start(on_count: impl Fn(usize, bool) + Send + Sync + 'static) -> zbus::Re
 
 /// Route system messages through the same DND, expiry and history rules as applications.
 pub fn send_system(bus: &Connection, app: String, summary: String, body: String) {
+    send_system_inner(bus, app, summary, body, Vec::new());
+}
+
+/// Route a system notification with one clickable action button through the NotificationCenter.
+pub fn send_system_with_action(
+    bus: &Connection,
+    app: String,
+    summary: String,
+    body: String,
+    action_key: &str,
+    action_label: &str,
+) {
+    send_system_inner(
+        bus,
+        app,
+        summary,
+        body,
+        vec![action_key.to_owned(), action_label.to_owned()],
+    );
+}
+
+fn send_system_inner(
+    bus: &Connection,
+    app: String,
+    summary: String,
+    body: String,
+    actions: Vec<String>,
+) {
     let bus = bus.inner().clone();
     bus.executor()
         .spawn(
@@ -634,7 +665,7 @@ pub fn send_system(bus: &Connection, app: String, summary: String, body: String)
                         "",
                         summary,
                         body,
-                        Vec::<&str>::new(),
+                        actions,
                         HashMap::<&str, OwnedValue>::new(),
                         -1i32,
                     );

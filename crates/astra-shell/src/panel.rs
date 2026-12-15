@@ -937,6 +937,11 @@ pub(super) fn run_panel(
     }
 
     let (tx, rx) = channel::channel();
+    let _lid_inhibitor = if !live {
+        crate::sys::acquire_lid_inhibitor()
+    } else {
+        None
+    };
     let counts = tx.clone();
     app.notifications = crate::notifications::start(move |count, dnd| {
         let _ = counts.send(PanelMsg::NotificationState(count, dnd));
@@ -1009,6 +1014,54 @@ pub(super) fn run_panel(
         }
     });
 
+    let net_connected = Arc::new(AtomicBool::new(app.net.connected));
+    let net_connected_bg = net_connected.clone();
+    if !live
+        && std::env::var_os("ASTRA_DISABLE_UPDATE_CHECK").is_none()
+        && let Some(notify_bus) = app.notifications.clone()
+    {
+        let update_locale = locale.to_owned();
+        let net_online = net_connected.clone();
+        std::thread::Builder::new()
+            .name("astra-update-checker".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_secs(60));
+                loop {
+                    let cfg = astra_ui::UpdatesConfig::load();
+                    let mut cache = astra_ui::UpdateCache::load();
+                    let now = astra_ui::now_epoch_secs();
+                    if cfg.auto_check
+                        && net_online.load(Ordering::Relaxed)
+                        && cache.is_stale(now, cfg.interval_hours)
+                    {
+                        let result = astra_ui::check_system_updates();
+                        let total = result.total_count();
+                        let sig = result.signature();
+                        cache.result = result;
+                        if total > 0 && !sig.is_empty() && sig != cache.last_notified_signature {
+                            let msgs = Messages::new(&update_locale);
+                            let count_str = total.to_string();
+                            crate::notifications::send_system_with_action(
+                                &notify_bus,
+                                msgs.get("shell-updates-notify-app"),
+                                msgs.get("shell-updates-notify-title"),
+                                msgs.get_with_args(
+                                    "shell-updates-notify-body",
+                                    &[("count", &count_str)],
+                                ),
+                                "astra-open-updates",
+                                &msgs.get("shell-updates-notify-action"),
+                            );
+                            cache.last_notified_signature = sig;
+                        }
+                        let _ = cache.save();
+                    }
+                    std::thread::sleep(Duration::from_secs(30 * 60));
+                }
+            })
+            .ok();
+    }
+
     let wifi_connected = Arc::new(AtomicBool::new(app.net.wifi_connected));
     let wifi_connected_net = wifi_connected.clone();
     let tx_net = tx.clone();
@@ -1018,6 +1071,7 @@ pub(super) fn run_panel(
                 break;
             }
             let net = probe_network();
+            net_connected_bg.store(net.connected, Ordering::Relaxed);
             wifi_connected_net.store(net.wifi_connected, Ordering::Relaxed);
             if tx_net.send(PanelMsg::Network(net)).is_err() {
                 break;

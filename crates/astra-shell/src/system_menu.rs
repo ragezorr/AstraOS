@@ -27,6 +27,7 @@ const MENU_SLEEP: u32 = 4;
 const MENU_RESTART: u32 = 5;
 const MENU_SHUTDOWN: u32 = 6;
 const MENU_LOGOUT: u32 = 7;
+const MENU_UPDATES: u32 = 8;
 const DOCK_OPEN: u32 = 21;
 const DOCK_NEW: u32 = 22;
 const DOCK_CLOSE: u32 = 23;
@@ -284,7 +285,14 @@ fn menu_anchor() -> Rect {
 }
 
 fn system_menu_items(messages: &Messages) -> Vec<MenuItem> {
-    // Compact text-only menu-bar grouping: About | Settings | Sleep/Restart/Shut Down | Lock/Log Out.
+    let pending_updates = astra_ui::UpdateCache::load().result.total_count();
+    let updates_label = if pending_updates > 0 {
+        let count_s = pending_updates.to_string();
+        messages.get_with_args("shell-menu-updates-count", &[("count", &count_s)])
+    } else {
+        messages.get("shell-menu-updates")
+    };
+    // Compact text-only menu-bar grouping: About | Settings/Updates | Sleep/Restart/Shut Down | Lock/Log Out.
     vec![
         MenuItem {
             id: MENU_ABOUT,
@@ -303,6 +311,15 @@ fn system_menu_items(messages: &Messages) -> Vec<MenuItem> {
             checked: false,
             disabled: false,
             separator_before: true,
+        },
+        MenuItem {
+            id: MENU_UPDATES,
+            label: updates_label,
+            shortcut: None,
+            icon: None,
+            checked: false,
+            disabled: false,
+            separator_before: false,
         },
         MenuItem {
             id: MENU_SLEEP,
@@ -542,6 +559,10 @@ impl SystemMenuApp {
             }
             MENU_SETTINGS => {
                 spawn_app("astra-settings", &[]);
+                self.begin_close()
+            }
+            MENU_UPDATES => {
+                spawn_app("astra-settings", &["--section", "updates"]);
                 self.begin_close()
             }
             MENU_LOCK => {
@@ -1204,7 +1225,7 @@ mod tests {
             for (locale, expected_logout) in [("en", "Log Out"), ("uk", "Вийти"), ("ru", "Выйти")]
             {
                 let mut app = SystemMenuApp::new(appearance, locale, false);
-                assert_eq!(app.menu.items.len(), 7);
+                assert_eq!(app.menu.items.len(), 8);
                 assert!(app.menu.items.iter().all(|item| item.icon.is_none()));
                 assert!(
                     app.menu.items.iter().all(|item| item.shortcut.is_none()),
@@ -1219,17 +1240,18 @@ mod tests {
                     Action::Redraw
                 ));
                 assert!(app.menu.items[1].separator_before);
-                assert!(app.menu.items[2].separator_before);
-                assert_eq!(app.menu.items[2].id, MENU_SLEEP);
-                assert!(app.menu.items[5].separator_before);
-                assert_eq!(app.menu.items[5].id, MENU_LOCK);
-                assert_eq!(app.menu.items[6].id, MENU_LOGOUT);
-                assert_eq!(app.menu.items[6].label, expected_logout);
+                assert_eq!(app.menu.items[2].id, MENU_UPDATES);
+                assert!(app.menu.items[3].separator_before);
+                assert_eq!(app.menu.items[3].id, MENU_SLEEP);
+                assert!(app.menu.items[6].separator_before);
+                assert_eq!(app.menu.items[6].id, MENU_LOCK);
+                assert_eq!(app.menu.items[7].id, MENU_LOGOUT);
+                assert_eq!(app.menu.items[7].label, expected_logout);
 
                 let surface = render_offscreen(1280, 800, 1, |c| app.draw(c)).unwrap();
                 assert_eq!(surface.width, 1280);
                 let hits = app.hits.borrow().clone();
-                assert_eq!(hits.rows.len(), 7);
+                assert_eq!(hits.rows.len(), 8);
                 assert!(hits.bounds.0 >= 8 && hits.bounds.1 >= PANEL_HEIGHT);
 
                 // Hover highlights immediately on pointer move

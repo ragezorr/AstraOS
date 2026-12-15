@@ -99,6 +99,11 @@ package_astra-shell() {
         'wireplumber'
         'xdg-utils'
     )
+    optdepends=(
+        'bluez: Bluetooth support'
+        'pacman-contrib: Offline-safe update checks via checkupdates'
+        'power-profiles-daemon: Power mode profiles'
+    )
     backup=('etc/astraos/appearance.toml')
     local _bin
     _bin=$(_binary_dir)
@@ -141,12 +146,17 @@ package_astra-files() {
         'wayland'
         'xdg-utils'
     )
+    optdepends=(
+        'udisks2: Removable drive mounting'
+    )
     local _bin
     _bin=$(_binary_dir)
 
     install -Dm755 "$_bin/astra-files" "$pkgdir/usr/bin/astra-files"
     install -Dm644 "$startdir/files/astra-files.desktop" \
         "$pkgdir/usr/share/applications/astra-files.desktop"
+    install -Dm644 "$startdir/files/50-astraos-storage.rules" \
+        "$pkgdir/usr/share/polkit-1/rules.d/50-astraos-storage.rules"
 }
 
 package_astra-terminal() {
@@ -178,6 +188,11 @@ package_astra-settings() {
         'pipewire-audio'
         'wayland'
         'wireplumber'
+    )
+    optdepends=(
+        'bluez: Bluetooth support'
+        'pacman-contrib: Offline-safe update checks via checkupdates'
+        'power-profiles-daemon: Power mode profiles'
     )
     local _bin
     _bin=$(_binary_dir)

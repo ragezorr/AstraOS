@@ -76,12 +76,6 @@ pub struct AudioSink {
     pub active: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BluetoothSummary {
-    pub available: bool,
-    pub powered: bool,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyboardLayoutOption {
     pub xkb: String,
@@ -833,33 +827,11 @@ pub fn toggle_audio_mute() -> bool {
     ok
 }
 
-pub fn probe_bluetooth() -> BluetoothSummary {
-    let Ok(out) = Command::new("bluetoothctl").arg("show").output() else {
-        return BluetoothSummary::default();
-    };
-    if !out.status.success() {
-        return BluetoothSummary::default();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    if !text.contains("Controller ") {
-        return BluetoothSummary::default();
-    }
-    let powered = text
-        .lines()
-        .any(|line| line.trim().eq_ignore_ascii_case("Powered: yes"));
-    BluetoothSummary {
-        available: true,
-        powered,
-    }
-}
-
-pub fn set_bluetooth_enabled(enable: bool) -> bool {
-    Command::new("bluetoothctl")
-        .args(["power", if enable { "on" } else { "off" }])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
+mod bluetooth;
+pub use bluetooth::{
+    BluetoothDevice, BluetoothSummary, connect_bluetooth_device, disconnect_bluetooth_device,
+    probe_bluetooth, probe_bluetooth_devices, set_bluetooth_enabled,
+};
 
 pub fn probe_backlight() -> Option<u8> {
     probe_backlight_in(Path::new("/sys/class/backlight"))
@@ -985,24 +957,58 @@ fn set_backlight_via_logind(name: &str, brightness: u32) -> bool {
 }
 
 pub fn probe_low_power() -> Option<bool> {
-    let out = Command::new("powerprofilesctl")
+    if let Some(out) = Command::new("powerprofilesctl")
         .arg("get")
         .output()
         .ok()
-        .filter(|o| o.status.success())?;
-    let mode = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
-    if mode.is_empty() {
-        return None;
+        .filter(|o| o.status.success())
+    {
+        let mode = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+        if !mode.is_empty() {
+            return Some(mode == "power-saver");
+        }
     }
-    Some(mode == "power-saver")
+    let acpi = fs::read_to_string("/sys/firmware/acpi/platform_profile").ok()?;
+    let mode = acpi.trim().to_ascii_lowercase();
+    if mode.is_empty() {
+        None
+    } else {
+        Some(mode == "low-power")
+    }
 }
 
 pub fn set_low_power(enable: bool) -> bool {
-    Command::new("powerprofilesctl")
+    if Command::new("powerprofilesctl")
         .args(["set", if enable { "power-saver" } else { "balanced" }])
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
+    {
+        return true;
+    }
+    let target = if enable { "low-power" } else { "balanced" };
+    fs::write("/sys/firmware/acpi/platform_profile", target).is_ok()
+}
+
+pub fn acquire_lid_inhibitor() -> Option<zbus::zvariant::OwnedFd> {
+    let conn = zbus::blocking::Connection::system().ok()?;
+    let proxy = zbus::blocking::Proxy::new(
+        &conn,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )
+    .ok()?;
+    proxy
+        .call::<_, _, zbus::zvariant::OwnedFd>(
+            "Inhibit",
+            &(
+                "handle-lid-switch",
+                "AstraOS",
+                "Managed by AstraOS power settings",
+                "block",
+            ),
+        )
+        .ok()
 }
 
 pub fn layout_short_and_name(code: &str) -> (String, String) {

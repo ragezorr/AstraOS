@@ -144,6 +144,12 @@ pub struct Astra {
     pub lock_surfaces: Vec<(Output, LockSurface)>,
     pub output_modes: Vec<OutputMode>,
     pub current_xkb: String,
+    pub power_config: astra_ui::PowerConfig,
+    pub last_activity: std::time::Instant,
+    pub display_blanked: bool,
+    pub idle_suspended: bool,
+    pub pending_suspend: bool,
+    pub idle_disabled: bool,
     pub dock: DockState,
     pub decorations: DecorationManager,
     pub cursor_status: CursorImageStatus,
@@ -263,6 +269,12 @@ impl Astra {
             lock_surfaces: Vec::new(),
             output_modes: Vec::new(),
             current_xkb: xkb_layout,
+            power_config: astra_ui::PowerConfig::current(),
+            last_activity: start_time,
+            display_blanked: false,
+            idle_suspended: false,
+            pending_suspend: false,
+            idle_disabled: greeter_mode || std::env::var_os("ASTRA_DISABLE_IDLE").is_some(),
             dock: DockState::default(),
             decorations: DecorationManager::default(),
             cursor_status: CursorImageStatus::default_named(),
@@ -1058,6 +1070,92 @@ impl Astra {
             keyboard.unset_grab(self);
         }
     }
+
+    pub fn note_activity(&mut self) {
+        self.note_activity_at(std::time::Instant::now());
+    }
+
+    pub fn note_activity_at(&mut self, now: std::time::Instant) {
+        self.last_activity = now;
+        self.idle_suspended = false;
+        if self.display_blanked {
+            self.display_blanked = false;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn evaluate_idle(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
+        if self.idle_disabled {
+            return None;
+        }
+        let elapsed = now.saturating_duration_since(self.last_activity);
+        let mut next: Option<std::time::Instant> = None;
+
+        if self.power_config.auto_lock_secs > 0 && !self.lock_active {
+            let threshold = Duration::from_secs(u64::from(self.power_config.auto_lock_secs));
+            if elapsed >= threshold {
+                self.open_lock = true;
+            } else {
+                let deadline = self.last_activity + threshold;
+                next = Some(next.map_or(deadline, |cur| cur.min(deadline)));
+            }
+        }
+
+        if self.power_config.screen_off_secs > 0 && !self.display_blanked {
+            let threshold = Duration::from_secs(u64::from(self.power_config.screen_off_secs));
+            if elapsed >= threshold {
+                self.display_blanked = true;
+                self.needs_redraw = true;
+            } else {
+                let deadline = self.last_activity + threshold;
+                next = Some(next.map_or(deadline, |cur| cur.min(deadline)));
+            }
+        }
+
+        if self.power_config.suspend_secs > 0 && !self.idle_suspended {
+            let threshold = Duration::from_secs(u64::from(self.power_config.suspend_secs));
+            if elapsed >= threshold {
+                if self.power_config.lock_on_suspend && !self.lock_active {
+                    self.open_lock = true;
+                }
+                self.idle_suspended = true;
+                self.pending_suspend = true;
+            } else {
+                let deadline = self.last_activity + threshold;
+                next = Some(next.map_or(deadline, |cur| cur.min(deadline)));
+            }
+        }
+
+        next
+    }
+
+    pub fn handle_lid_switch(&mut self, closed: bool) {
+        if !closed {
+            self.note_activity();
+            return;
+        }
+        if self.greeter_mode {
+            return;
+        }
+        match self.power_config.lid_close_action {
+            astra_ui::LidCloseAction::Nothing => {}
+            astra_ui::LidCloseAction::Lock => {
+                if !self.lock_active {
+                    self.open_lock = true;
+                }
+                self.display_blanked = true;
+                self.needs_redraw = true;
+            }
+            astra_ui::LidCloseAction::Suspend => {
+                if self.power_config.lock_on_suspend && !self.lock_active {
+                    self.open_lock = true;
+                }
+                self.display_blanked = true;
+                self.pending_suspend = true;
+                self.needs_redraw = true;
+            }
+        }
+    }
 }
 
 impl Drop for Astra {
@@ -1307,7 +1405,7 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
             if let (Some(kind), Some(anchor)) = (
                 parts
                     .next()
-                    .filter(|k| matches!(*k, "wifi" | "battery" | "sound" | "input")),
+                    .filter(|k| matches!(*k, "wifi" | "bluetooth" | "battery" | "sound" | "input")),
                 parts.next().and_then(|s| s.parse::<i32>().ok()),
             ) && !state.greeter_mode
                 && !state.lock_active
@@ -1449,6 +1547,19 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
             if !state.greeter_mode && !state.lock_active {
                 state.open_notification_banner = true;
             }
+        } else if trimmed == "reload-power" {
+            state.power_config = astra_ui::PowerConfig::current();
+            state.note_activity();
+        } else if trimmed == "get-power-config" {
+            let _ = writeln!(
+                stream,
+                "screen_off={} auto_lock={} suspend={} lock_on_suspend={} lid={}",
+                state.power_config.screen_off_secs,
+                state.power_config.auto_lock_secs,
+                state.power_config.suspend_secs,
+                state.power_config.lock_on_suspend,
+                state.power_config.lid_close_action.as_str(),
+            );
         } else if trimmed == "logout" {
             if !state.greeter_mode && !state.lock_active {
                 state.running = false;
@@ -1604,6 +1715,105 @@ mod tests {
         let mut reply = String::new();
         let _ = client.read_to_string(&mut reply);
         assert_eq!(reply.trim(), "err locked");
+
+        drop(state);
+        let _ = fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn idle_evaluator_schedules_exact_deadlines_and_transitions_cleanly() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime =
+            std::env::temp_dir().join(format!("astra-idle-test-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let mut state = Astra::new(&mut event_loop, display, None, false).unwrap();
+        state.idle_disabled = false;
+        let base = std::time::Instant::now();
+        state.note_activity_at(base);
+        state.power_config = astra_ui::PowerConfig {
+            screen_off_secs: 60,
+            auto_lock_secs: 30,
+            suspend_secs: 120,
+            lock_on_suspend: true,
+            lid_close_action: astra_ui::LidCloseAction::Suspend,
+        };
+
+        assert_eq!(state.evaluate_idle(base), Some(base + Duration::from_secs(30)));
+        assert!(!state.open_lock);
+        assert!(!state.display_blanked);
+        assert!(!state.pending_suspend);
+
+        // At +30s: auto-lock fires, next deadline is screen_off (+60s).
+        assert_eq!(
+            state.evaluate_idle(base + Duration::from_secs(30)),
+            Some(base + Duration::from_secs(60))
+        );
+        assert!(state.open_lock);
+        assert!(!state.display_blanked);
+
+        // At +60s: screen blanks, next deadline is suspend (+120s).
+        assert_eq!(
+            state.evaluate_idle(base + Duration::from_secs(60)),
+            Some(base + Duration::from_secs(120))
+        );
+        assert!(state.display_blanked);
+
+        // At +120s: suspend triggers, no further deadlines remain.
+        assert_eq!(state.evaluate_idle(base + Duration::from_secs(120)), None);
+        assert!(state.pending_suspend);
+
+        // Activity wakes display and clears idle_suspended.
+        state.pending_suspend = false;
+        state.note_activity_at(base + Duration::from_secs(125));
+        assert!(!state.display_blanked);
+        assert!(!state.idle_suspended);
+
+        drop(state);
+        let _ = fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn lid_switch_respects_configured_policy() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime =
+            std::env::temp_dir().join(format!("astra-lid-test-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let mut state = Astra::new(&mut event_loop, display, None, false).unwrap();
+
+        state.power_config.lid_close_action = astra_ui::LidCloseAction::Nothing;
+        state.handle_lid_switch(true);
+        assert!(!state.open_lock);
+        assert!(!state.display_blanked);
+        assert!(!state.pending_suspend);
+
+        state.power_config.lid_close_action = astra_ui::LidCloseAction::Lock;
+        state.handle_lid_switch(true);
+        assert!(state.open_lock);
+        assert!(state.display_blanked);
+        assert!(!state.pending_suspend);
+
+        state.open_lock = false;
+        state.handle_lid_switch(false);
+        assert!(!state.display_blanked);
+
+        state.power_config.lid_close_action = astra_ui::LidCloseAction::Suspend;
+        state.power_config.lock_on_suspend = true;
+        state.handle_lid_switch(true);
+        assert!(state.open_lock);
+        assert!(state.display_blanked);
+        assert!(state.pending_suspend);
 
         drop(state);
         let _ = fs::remove_dir_all(&runtime);

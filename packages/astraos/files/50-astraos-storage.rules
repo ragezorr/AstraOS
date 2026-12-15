@@ -1,0 +1,9 @@
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.udisks2.filesystem-mount" ||
+        action.id === "org.freedesktop.udisks2.eject-media" ||
+        action.id === "org.freedesktop.udisks2.power-off-drive") {
+        if (subject.local && subject.active) {
+            return polkit.Result.YES;
+        }
+    }
+});

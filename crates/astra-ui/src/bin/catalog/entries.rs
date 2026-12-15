@@ -107,12 +107,20 @@ pub const CATEGORIES: &[Category] = &[
             Entry::new(
                 "system-menu",
                 "shell-system-menu",
-                shell_popup(&["--system-menu"], Rect(0, 14, 286, 316)),
+                shell_popup(&["--system-menu"], Rect(0, 14, 286, 350)),
             ),
             Entry::new(
                 "wifi",
                 "shell-wifi",
                 shell_popup(&["--status-popup", "wifi", "1100"], Rect(920, 14, 360, 365)),
+            ),
+            Entry::new(
+                "bluetooth",
+                "shell-bluetooth",
+                shell_popup(
+                    &["--status-popup", "bluetooth", "1100"],
+                    Rect(920, 14, 360, 270),
+                ),
             ),
             Entry::new(
                 "battery",
@@ -536,9 +544,24 @@ pub const CATEGORIES: &[Category] = &[
                 app("astra-settings", &["--section", "network"]),
             ),
             Entry::new(
+                "bluetooth-settings",
+                "settings-nav-bluetooth",
+                app("astra-settings", &["--section", "bluetooth"]),
+            ),
+            Entry::new(
                 "sound-settings",
                 "settings-nav-sound",
                 app("astra-settings", &["--section", "sound"]),
+            ),
+            Entry::new(
+                "power-settings",
+                "settings-nav-power",
+                app("astra-settings", &["--section", "power"]),
+            ),
+            Entry::new(
+                "updates-settings",
+                "settings-nav-updates",
+                app("astra-settings", &["--section", "updates"]),
             ),
         ],
     },
