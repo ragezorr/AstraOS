@@ -24,7 +24,10 @@ use smithay::{
 };
 
 use crate::{
-    AppResult, dock::DOCK_NAMESPACE, rounded_window::RoundedWindowRenderer, state::BACKGROUND,
+    AppResult,
+    dock::DOCK_NAMESPACE,
+    rounded_window::RoundedWindowRenderer,
+    state::{BACKGROUND, PANEL_NAMESPACE},
 };
 
 render_elements! {
@@ -195,6 +198,82 @@ fn overlay_card_material(intensity: u8) -> GlassMaterial {
 pub(crate) enum OverlayGlassCmd {
     Off(Option<String>),
     Set(OverlayGlassSpec),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PanelGlassCmd {
+    Off,
+    Bar(OverlayGlassSpec),
+    Plate(OverlayGlassSpec),
+}
+
+pub(crate) fn parse_panel_glass_cmd(value: &str) -> Option<PanelGlassCmd> {
+    let mut parts = value.split_whitespace();
+    match parts.next()? {
+        "off" => {
+            if parts.next().is_some() {
+                return None;
+            }
+            Some(PanelGlassCmd::Off)
+        }
+        "bar" => {
+            let dark = match parts.next()? {
+                "dark" => true,
+                "light" => false,
+                _ => return None,
+            };
+            let w = parts.next()?.parse::<i32>().ok()?;
+            let h = parts.next()?.parse::<i32>().ok()?;
+            let intensity = parts.next()?.parse::<u8>().ok()?;
+            if parts.next().is_some() || w < 16 || h < 16 || w > 32768 || h > 512 || intensity > 100
+            {
+                return None;
+            }
+            Some(PanelGlassCmd::Bar(OverlayGlassSpec {
+                namespace: PANEL_NAMESPACE.to_owned(),
+                masks: vec![(Rectangle::new((0, 0).into(), (w, h).into()), 0)],
+                tone: 0,
+                intensity,
+                popup: true,
+                dark,
+                arrow: None,
+            }))
+        }
+        "plate" => {
+            let dark = match parts.next()? {
+                "dark" => true,
+                "light" => false,
+                _ => return None,
+            };
+            let x = parts.next()?.parse::<i32>().ok()?;
+            let y = parts.next()?.parse::<i32>().ok()?;
+            let w = parts.next()?.parse::<i32>().ok()?;
+            let h = parts.next()?.parse::<i32>().ok()?;
+            let radius = parts.next()?.parse::<u16>().ok()?;
+            let intensity = parts.next()?.parse::<u8>().ok()?;
+            if parts.next().is_some()
+                || x < 0
+                || y < 0
+                || w < 16
+                || h < 16
+                || x.checked_add(w)? > 32768
+                || y.checked_add(h)? > 512
+                || intensity > 100
+            {
+                return None;
+            }
+            Some(PanelGlassCmd::Plate(OverlayGlassSpec {
+                namespace: PANEL_NAMESPACE.to_owned(),
+                masks: vec![(Rectangle::new((x, y).into(), (w, h).into()), radius)],
+                tone: 0,
+                intensity,
+                popup: true,
+                dark,
+                arrow: None,
+            }))
+        }
+        _ => None,
+    }
 }
 
 /// Parses the payload after `overlay-glass `.
@@ -1090,5 +1169,37 @@ mod tests {
         assert!(glass.contains("-sd_lens > band + 1.0"));
         assert!(glass.contains("refracted_at("));
         assert!(glass.contains("bubble_arrow"));
+    }
+
+    #[test]
+    fn parses_panel_glass_bar_plate_and_off_commands() {
+        assert_eq!(parse_panel_glass_cmd("off"), Some(PanelGlassCmd::Off));
+        assert_eq!(parse_panel_glass_cmd("off extra"), None);
+        assert_eq!(
+            parse_panel_glass_cmd("bar dark 1280 30 65"),
+            Some(PanelGlassCmd::Bar(OverlayGlassSpec {
+                namespace: PANEL_NAMESPACE.to_owned(),
+                masks: vec![(Rectangle::new((0, 0).into(), (1280, 30).into()), 0)],
+                tone: 0,
+                intensity: 65,
+                popup: true,
+                dark: true,
+                arrow: None,
+            }))
+        );
+        assert_eq!(
+            parse_panel_glass_cmd("plate light 12 3 96 24 12 50"),
+            Some(PanelGlassCmd::Plate(OverlayGlassSpec {
+                namespace: PANEL_NAMESPACE.to_owned(),
+                masks: vec![(Rectangle::new((12, 3).into(), (96, 24).into()), 12)],
+                tone: 0,
+                intensity: 50,
+                popup: true,
+                dark: false,
+                arrow: None,
+            }))
+        );
+        assert_eq!(parse_panel_glass_cmd("plate dark -1 3 96 24 12 50"), None);
+        assert_eq!(parse_panel_glass_cmd("bar light 1280 30 101"), None);
     }
 }

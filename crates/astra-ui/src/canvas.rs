@@ -173,6 +173,14 @@ pub struct Appearance {
     pub glass_intensity: u8,
     /// Window control style: `false` = glass plates (default), `true` = colored traffic lights.
     pub colored_window_controls: bool,
+    /// Top menu bar backdrop: `false` = transparent over wallpaper, `true` = tinted translucent fill.
+    pub menu_bar_background: bool,
+    /// Show battery percentage label beside the top bar battery icon.
+    pub show_battery_percentage: bool,
+    /// Pin the Sound control in the top menu bar.
+    pub show_menu_bar_sound: bool,
+    /// Pin the keyboard input indicator in the top menu bar.
+    pub show_menu_bar_input: bool,
 }
 
 impl Default for Appearance {
@@ -183,6 +191,10 @@ impl Default for Appearance {
             reduced_transparency: false,
             glass_intensity: 50,
             colored_window_controls: false,
+            menu_bar_background: false,
+            show_battery_percentage: false,
+            show_menu_bar_sound: false,
+            show_menu_bar_input: true,
         }
     }
 }
@@ -240,11 +252,15 @@ impl Appearance {
             ThemeMode::Dark => "dark",
         };
         let content = format!(
-            "theme = \"{mode}\"\nreduced_motion = {}\nreduced_transparency = {}\nglass_intensity = {}\ncolored_window_controls = {}\n",
+            "theme = \"{mode}\"\nreduced_motion = {}\nreduced_transparency = {}\nglass_intensity = {}\ncolored_window_controls = {}\nmenu_bar_background = {}\nshow_battery_percentage = {}\nshow_menu_bar_sound = {}\nshow_menu_bar_input = {}\n",
             self.reduced_motion,
             self.reduced_transparency,
             self.glass_intensity.min(100),
-            self.colored_window_controls
+            self.colored_window_controls,
+            self.menu_bar_background,
+            self.show_battery_percentage,
+            self.show_menu_bar_sound,
+            self.show_menu_bar_input
         );
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, content)?;
@@ -377,12 +393,32 @@ fn read_appearance(path: &Path) -> Option<Appearance> {
         .get("colored_window_controls")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let menu_bar_background = value
+        .get("menu_bar_background")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let show_battery_percentage = value
+        .get("show_battery_percentage")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let show_menu_bar_sound = value
+        .get("show_menu_bar_sound")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let show_menu_bar_input = value
+        .get("show_menu_bar_input")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     Some(Appearance {
         mode,
         reduced_motion,
         reduced_transparency,
         glass_intensity,
         colored_window_controls,
+        menu_bar_background,
+        show_battery_percentage,
+        show_menu_bar_sound,
+        show_menu_bar_input,
     })
 }
 
@@ -1406,6 +1442,19 @@ impl<'a> Canvas<'a> {
         self.rounded_rgba(rect, Metrics::RADIUS_CARD, image.size(), image.rgba());
     }
 
+    pub fn wallpaper_preview_rounded(
+        &mut self,
+        rect: Rect,
+        radius: i32,
+        image: &crate::wallpaper::WallpaperImage,
+    ) {
+        self.rounded_rgba(rect, radius, image.size(), image.rgba());
+    }
+
+    pub fn wallpaper_cover(&mut self, rect: Rect, image: &crate::wallpaper::WallpaperImage) {
+        self.rounded_rgba(rect, 0, image.size(), image.rgba());
+    }
+
     fn rounded_rgba(&mut self, rect: Rect, radius: i32, (width, height): (u32, u32), rgba: &[u8]) {
         if rect.2 <= 0 || rect.3 <= 0 || width == 0 || height == 0 {
             return;
@@ -1446,9 +1495,13 @@ impl<'a> Canvas<'a> {
 
             for px in bounds.0..bounds.0 + bounds.2 {
                 let wx = (px as f32 + 0.5) / fscale;
-                let rx = (wx - cx).abs();
-                let d = sdf_box(rx, ry, half_w, half_h, rad);
-                let cov = (0.5 - d * fscale).clamp(0.0, 1.0);
+                let cov = if rad <= 0.0 {
+                    1.0
+                } else {
+                    let rx = (wx - cx).abs();
+                    let d = sdf_box(rx, ry, half_w, half_h, rad);
+                    (0.5 - d * fscale).clamp(0.0, 1.0)
+                };
                 if cov <= 0.0 {
                     continue;
                 }
@@ -3968,7 +4021,7 @@ impl UiIcon {
     pub const fn logical_width(self) -> i32 {
         match self {
             Self::Battery(_, _) => 24,
-            Self::BatteryWithLevel(_, _) => 32,
+            Self::BatteryWithLevel(_, _) => 26,
             Self::BatteryLow
             | Self::Wifi
             | Self::WifiOff
@@ -4220,11 +4273,8 @@ mod tests {
     #[test]
     fn appearance_glass_intensity_scales_and_parses_backwards_compatibly() {
         let clear = Appearance {
-            mode: ThemeMode::Light,
-            reduced_motion: false,
-            reduced_transparency: false,
             glass_intensity: 0,
-            colored_window_controls: false,
+            ..Appearance::default()
         };
         let balanced = Appearance::default();
         let tinted = Appearance {
@@ -4254,16 +4304,24 @@ mod tests {
         assert!(parsed.reduced_motion);
         assert_eq!(parsed.glass_intensity, 50);
         assert!(!parsed.colored_window_controls);
+        assert!(!parsed.menu_bar_background);
+        assert!(!parsed.show_battery_percentage);
+        assert!(!parsed.show_menu_bar_sound);
+        assert!(parsed.show_menu_bar_input);
 
         let full = dir.path().join("full.toml");
         std::fs::write(
             &full,
-            "theme = \"light\"\nreduced_motion = false\nreduced_transparency = false\nglass_intensity = 82\ncolored_window_controls = true\n",
+            "theme = \"light\"\nreduced_motion = false\nreduced_transparency = false\nglass_intensity = 82\ncolored_window_controls = true\nmenu_bar_background = true\nshow_battery_percentage = true\nshow_menu_bar_sound = true\nshow_menu_bar_input = false\n",
         )
         .unwrap();
         let parsed_full = read_appearance(&full).unwrap();
         assert_eq!(parsed_full.glass_intensity, 82);
         assert!(parsed_full.colored_window_controls);
+        assert!(parsed_full.menu_bar_background);
+        assert!(parsed_full.show_battery_percentage);
+        assert!(parsed_full.show_menu_bar_sound);
+        assert!(!parsed_full.show_menu_bar_input);
     }
 
     #[test]

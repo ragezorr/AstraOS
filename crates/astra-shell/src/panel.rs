@@ -13,7 +13,7 @@ use std::{
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, Anchor, App, Appearance, Canvas, ControlState, Event, FocusManager,
+    A11yTree, Action, Anchor, App, Appearance, Canvas, Color, ControlState, Event, FocusManager,
     KeyboardInteractivity, Keysym, Layer, LayerOptions, Metrics, PANEL_HEIGHT, PanelItemSpec,
     PanelStyle, Pointer, Rect, UiIcon, WidgetId, channel, draw_panel_item, panel_item_width_full,
     render_offscreen, run_layer,
@@ -25,8 +25,9 @@ use crate::{
 };
 
 use crate::sys::{
-    AudioSummary, NetworkSummary, active_wifi_details, connect_panel_watch, probe_audio,
-    probe_network, probe_panel_clock, probe_xkb_short, send_ctl, spawn_app,
+    AudioSummary, DeviceUsage, NetworkSummary, active_wifi_details, connect_panel_watch,
+    probe_audio, probe_device_usage, probe_network, probe_panel_clock, probe_xkb_short, send_ctl,
+    spawn_app,
 };
 
 enum PanelMsg {
@@ -36,9 +37,10 @@ enum PanelMsg {
     WifiSignal(String, Option<u8>),
     Audio(AudioSummary),
     Battery(Option<Battery>),
+    DeviceUsage(DeviceUsage),
     NotificationState(usize, bool),
     ActiveOverlay(Option<PanelAction>),
-    Backdrop(u32, u32),
+    Backdrop(Color, bool),
     ActiveApp(Option<(String, String)>),
 }
 
@@ -124,13 +126,15 @@ struct PanelApp {
     net: NetworkSummary,
     audio: AudioSummary,
     battery: Option<Battery>,
+    device_usage: DeviceUsage,
     notifications: Option<zbus::blocking::Connection>,
     notification_count: usize,
     dnd: bool,
     active_overlay: Option<PanelAction>,
     active_app: Option<(String, String)>,
-    light_backdrop: u32,
-    dark_backdrop: u32,
+    mean_color: Color,
+    light_fg: bool,
+    last_glass_cmd: RefCell<Option<String>>,
     hovered: Option<PanelAction>,
     pressed: Option<PanelAction>,
     keyboard_active: bool,
@@ -161,13 +165,15 @@ impl PanelApp {
             net: NetworkSummary::default(),
             audio: AudioSummary::default(),
             battery: None,
+            device_usage: DeviceUsage::default(),
             notifications: None,
             notification_count: 0,
             dnd: false,
             active_overlay: None,
             active_app: None,
-            light_backdrop: 0,
-            dark_backdrop: u32::MAX,
+            mean_color: Color(12, 21, 34),
+            light_fg: true,
+            last_glass_cmd: RefCell::new(None),
             hovered: None,
             pressed: None,
             keyboard_active: false,
@@ -297,14 +303,17 @@ impl App for PanelApp {
                     }
                     self.battery = next;
                 }
+                PanelMsg::DeviceUsage(usage) if self.device_usage != usage => {
+                    self.device_usage = usage;
+                }
                 PanelMsg::ActiveOverlay(next) if self.active_overlay != next => {
                     self.active_overlay = next;
                 }
-                PanelMsg::Backdrop(light, dark)
-                    if self.light_backdrop != light || self.dark_backdrop != dark =>
+                PanelMsg::Backdrop(mean_color, light_fg)
+                    if self.mean_color != mean_color || self.light_fg != light_fg =>
                 {
-                    self.light_backdrop = light;
-                    self.dark_backdrop = dark;
+                    self.mean_color = mean_color;
+                    self.light_fg = light_fg;
                 }
                 PanelMsg::ActiveApp(next) if self.active_app != next => {
                     self.active_app = next;
@@ -362,6 +371,25 @@ impl App for PanelApp {
                 self.pressed = self.control_at(x, y);
                 self.hovered = self.pressed;
             }
+            Event::Pointer(Pointer::SecondaryPress, x, y) => {
+                let Some(action) = self.control_at(x, y) else {
+                    return Action::Ignore;
+                };
+                match action {
+                    PanelAction::Battery => {
+                        self.appearance.show_battery_percentage =
+                            !self.appearance.show_battery_percentage;
+                        let _ = self.appearance.save_user();
+                    }
+                    PanelAction::Sound => spawn_app("astra-settings", &["--section", "sound"]),
+                    PanelAction::Network => spawn_app("astra-settings", &["--section", "network"]),
+                    PanelAction::Layout => spawn_app("astra-settings", &["--section", "language"]),
+                    PanelAction::ControlCenter => {
+                        spawn_app("astra-settings", &["--section", "menubar"]);
+                    }
+                    _ => return Action::Ignore,
+                }
+            }
             Event::Pointer(Pointer::Release, x, y) => {
                 self.hovered = self.control_at(x, y);
                 if let Some(pressed) = self.pressed.take()
@@ -387,13 +415,13 @@ impl App for PanelApp {
 
     fn draw(&self, canvas: &mut Canvas<'_>) {
         let (w, h) = self.size;
-        let style = PanelStyle::new(self.appearance);
+        let bar_style = PanelStyle::for_bar(self.appearance, self.mean_color, self.light_fg);
         let mut a11y = A11yTree::default();
         let mut hits = self.hits.borrow_mut();
         hits.clear();
         let mut focus = self.focus.borrow_mut();
         focus.begin_frame();
-        style.draw_background(canvas, Rect(0, 0, w, h));
+        bar_style.draw_background(canvas, Rect(0, 0, w, h));
 
         let system_menu_name = self.messages.get("shell-system-menu");
         let active_app_name = self.active_app_title();
@@ -455,6 +483,13 @@ impl App for PanelApp {
                 battery.percent
             )
         });
+        let battery_pct = self
+            .battery
+            .filter(|_| self.appearance.show_battery_percentage)
+            .map(|battery| format!("{}%", battery.percent));
+        let battery_icon = self
+            .battery
+            .map(|battery| battery.icon(self.appearance.show_battery_percentage));
         // Menu-bar status order: Input · Sound · Battery · Network · Control Center · Date & Time.
         let right = [
             Item {
@@ -480,8 +515,8 @@ impl App for PanelApp {
             Item {
                 action: PanelAction::Battery,
                 name: battery_name.as_deref().unwrap_or_default(),
-                label: None,
-                icon: self.battery.map(Battery::icon),
+                label: battery_pct.as_deref(),
+                icon: battery_icon,
                 badge_label: false,
                 bold: false,
                 dnd: false,
@@ -510,7 +545,12 @@ impl App for PanelApp {
         ];
         let right: Vec<_> = right
             .into_iter()
-            .filter(|item| item.action != PanelAction::Battery || self.battery.is_some())
+            .filter(|item| match item.action {
+                PanelAction::Layout => self.appearance.show_menu_bar_input,
+                PanelAction::Sound => self.appearance.show_menu_bar_sound,
+                PanelAction::Battery => self.battery.is_some(),
+                _ => true,
+            })
             .collect();
 
         let item_w = |canvas: &mut Canvas<'_>, item: Item<'_>| {
@@ -585,35 +625,24 @@ impl App for PanelApp {
             0
         };
 
-        let sample_at = |x: i32| {
-            (i64::from(x) * i64::from(u32::BITS) / i64::from(w.max(1)))
-                .clamp(0, i64::from(u32::BITS - 1)) as u32
-        };
-        let span_for = |x0: i32, x1: i32| {
-            let left = sample_at(x0);
-            let right = sample_at((x1 - 1).max(x0));
-            (u32::MAX << left) & (u32::MAX >> (u32::BITS - 1 - right))
-        };
-        let left_style = PanelStyle::for_group(
-            self.appearance,
-            self.light_backdrop,
-            self.dark_backdrop,
-            span_for(pad, pad + left_width.max(1)),
-        );
         let clock_x = w - pad - clock_width;
         let right_start = clock_x - clock_gap - status_intervals * gap - right_width;
-        let right_style = PanelStyle::for_group(
-            self.appearance,
-            self.light_backdrop,
-            self.dark_backdrop,
-            span_for(right_start.max(pad), (clock_x + clock_width).max(pad + 1)),
-        );
 
-        let mut draw_item = |canvas: &mut Canvas<'_>, item: Item<'_>, x: i32, style: PanelStyle| {
+        let privacy_dot = if self.device_usage.camera {
+            Some(Color(48, 209, 88))
+        } else if self.device_usage.microphone {
+            Some(Color(255, 159, 10))
+        } else {
+            None
+        };
+        let mut active_plate: Option<Rect> = None;
+
+        let mut draw_item = |canvas: &mut Canvas<'_>, item: Item<'_>, x: i32| {
             let width = item_w(canvas, item);
             let bounds = Rect(x, 0, width, h);
+            let active = self.active_overlay == Some(item.action);
             focus.register(item.action.id(), true);
-            draw_panel_item(
+            let plate = draw_panel_item(
                 canvas,
                 &mut a11y,
                 bounds,
@@ -622,12 +651,15 @@ impl App for PanelApp {
                     name: item.name,
                     label: item.label,
                     icon: item.icon,
-                    active: self.active_overlay == Some(item.action),
-                    label_before_icon: false,
+                    active,
+                    label_before_icon: item.action == PanelAction::Battery,
                     badge_label: item.badge_label,
                     bold: item.bold,
                     dnd: item.dnd,
                     badge_count: item.badge_count,
+                    indicator_color: (item.action == PanelAction::ControlCenter)
+                        .then_some(privacy_dot)
+                        .flatten(),
                     state: ControlState {
                         hovered: self.hovered == Some(item.action),
                         pressed: self.pressed == Some(item.action)
@@ -636,8 +668,11 @@ impl App for PanelApp {
                         ..ControlState::default()
                     },
                 },
-                style,
+                bar_style,
             );
+            if active {
+                active_plate = Some(plate);
+            }
             hits.push((item.action, bounds));
             width
         };
@@ -645,14 +680,14 @@ impl App for PanelApp {
         let mut x = pad;
         for item in left_items {
             if x + item_w(canvas, item) <= w - pad {
-                x += draw_item(canvas, item, x, left_style);
+                x += draw_item(canvas, item, x);
             }
         }
 
         let mut right_x = right_start;
         for item in right {
             if right_x >= x + group_gap {
-                right_x += draw_item(canvas, item, right_x, right_style);
+                right_x += draw_item(canvas, item, right_x);
             } else {
                 right_x += item_w(canvas, item);
             }
@@ -684,11 +719,116 @@ impl App for PanelApp {
                     badge_count: self.notification_count,
                 },
                 clock_x,
-                right_style,
             );
+        }
+        if self.live {
+            let tone = if bar_style.is_light_ink() {
+                "dark"
+            } else {
+                "light"
+            };
+            let desired = if self.appearance.reduced_transparency {
+                "panel-glass off".to_owned()
+            } else if self.appearance.menu_bar_background {
+                format!(
+                    "panel-glass bar {tone} {w} {h} {}",
+                    self.appearance.glass_intensity.min(100)
+                )
+            } else if let Some(plate) = active_plate {
+                format!(
+                    "panel-glass plate {tone} {} {} {} {} {} {}",
+                    plate.0,
+                    plate.1,
+                    plate.2,
+                    plate.3,
+                    plate.3 / 2,
+                    self.appearance.glass_intensity.min(100)
+                )
+            } else {
+                "panel-glass off".to_owned()
+            };
+            let mut prev = self.last_glass_cmd.borrow_mut();
+            if prev.as_deref() != Some(desired.as_str()) && send_ctl(&desired) {
+                *prev = Some(desired);
+            }
         }
         if !self.announced.replace(true) {
             println!("AstraOS Panel ready");
+        }
+    }
+}
+
+impl Drop for PanelApp {
+    fn drop(&mut self) {
+        if self.live && self.last_glass_cmd.get_mut().take().is_some() {
+            send_ctl("panel-glass off");
+        }
+    }
+}
+
+fn parse_hex_rgb(raw: &str) -> Option<Color> {
+    if raw.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    Some(Color(r, g, b))
+}
+
+fn run_wall_clock_timer(locale: String, tx: channel::Sender<PanelMsg>) {
+    use rustix::time::{
+        Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, Timespec, timerfd_create,
+        timerfd_settime,
+    };
+
+    let Ok(fd) = timerfd_create(TimerfdClockId::Realtime, TimerfdFlags::CLOEXEC) else {
+        let mut previous_minute = crate::notifications::now_seconds() / 60;
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            let minute = crate::notifications::now_seconds() / 60;
+            if minute != previous_minute {
+                previous_minute = minute;
+                if tx.send(PanelMsg::Clock(probe_panel_clock(&locale))).is_err() {
+                    return;
+                }
+            }
+        }
+    };
+
+    let mut buf = [0u8; 8];
+    loop {
+        let now_sec = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let next_min = (now_sec / 60 + 1) * 60;
+        let spec = Itimerspec {
+            it_interval: Timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            },
+            it_value: Timespec {
+                tv_sec: next_min,
+                tv_nsec: 0,
+            },
+        };
+        if timerfd_settime(
+            &fd,
+            TimerfdTimerFlags::ABSTIME | TimerfdTimerFlags::CANCEL_ON_SET,
+            &spec,
+        )
+        .is_err()
+        {
+            std::thread::sleep(Duration::from_secs(1));
+        } else {
+            match rustix::io::read(&fd, &mut buf) {
+                Ok(_) | Err(rustix::io::Errno::CANCELED) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            }
+        }
+        if tx.send(PanelMsg::Clock(probe_panel_clock(&locale))).is_err() {
+            return;
         }
     }
 }
@@ -828,18 +968,23 @@ pub(super) fn run_panel(
                     return;
                 }
                 let seq = parts.next().and_then(|s| s.parse::<u64>().ok());
-                let light = parts
+                let _light = parts.next();
+                let _dark = parts.next();
+                let app_key = parts.next();
+                let app_label = parts.next();
+                let mean_color = parts
                     .next()
-                    .and_then(|s| u32::from_str_radix(s, 16).ok())
-                    .unwrap_or(0);
-                let dark = parts
-                    .next()
-                    .and_then(|s| u32::from_str_radix(s, 16).ok())
-                    .unwrap_or(!light);
-                if tx_watch.send(PanelMsg::Backdrop(light, dark)).is_err() {
+                    .and_then(parse_hex_rgb)
+                    .unwrap_or(Color(12, 21, 34));
+                let light_fg = parts.next().is_none_or(|s| s != "0");
+                let _busy = parts.next();
+                if tx_watch
+                    .send(PanelMsg::Backdrop(mean_color, light_fg))
+                    .is_err()
+                {
                     return;
                 }
-                if let (Some(key_raw), Some(label_raw)) = (parts.next(), parts.next()) {
+                if let (Some(key_raw), Some(label_raw)) = (app_key, app_label) {
                     let active_app = if key_raw == "-" {
                         None
                     } else {
@@ -881,9 +1026,11 @@ pub(super) fn run_panel(
         }
     });
 
-    let locale = locale.to_owned();
+    let clock_tx = tx.clone();
+    let clock_locale = locale.to_owned();
+    std::thread::spawn(move || run_wall_clock_timer(clock_locale, clock_tx));
+
     std::thread::spawn(move || {
-        let mut previous_clock_minute = crate::notifications::now_seconds() / 60;
         let mut seconds = 0;
         let mut wifi_elapsed = 0;
         loop {
@@ -896,23 +1043,18 @@ pub(super) fn run_panel(
             let battery_tick = seconds % 5 + interval >= 5;
             let audio_tick = seconds + interval >= 15;
             seconds = (seconds + interval) % 15;
-            let clock_minute = crate::notifications::now_seconds() / 60;
-            if clock_minute != previous_clock_minute {
-                previous_clock_minute = clock_minute;
-                if tx
-                    .send(PanelMsg::Clock(probe_panel_clock(&locale)))
-                    .is_err()
-                {
-                    return;
-                }
-            }
             if !layout_events.load(Ordering::Relaxed)
                 && tx.send(PanelMsg::Layout(probe_xkb_short())).is_err()
             {
                 return;
             }
-            if battery_tick && tx.send(PanelMsg::Battery(battery::probe())).is_err() {
-                return;
+            if battery_tick {
+                if tx.send(PanelMsg::Battery(battery::probe())).is_err() {
+                    return;
+                }
+                if tx.send(PanelMsg::DeviceUsage(probe_device_usage())).is_err() {
+                    return;
+                }
             }
             // Signal strength may change independently of connection state; skip when Wi-Fi is off/disconnected.
             wifi_elapsed += interval;
@@ -1017,13 +1159,24 @@ mod tests {
     fn battery_is_an_independent_control_only_when_present() {
         let mut app = PanelApp::with_defaults(Appearance::default(), "uk", false);
         app.size.0 = 640;
-        for battery in [
-            None,
-            Some(Battery {
-                percent: 68,
-                state: battery::ChargeState::Charging,
-                ac_online: true,
-            }),
+        for (battery, expected_width) in [
+            (None, None),
+            (
+                Some(Battery {
+                    percent: 68,
+                    state: battery::ChargeState::Charging,
+                    ac_online: true,
+                }),
+                Some(UiIcon::Battery(68, true).logical_width() + 16),
+            ),
+            (
+                Some(Battery {
+                    percent: 68,
+                    state: battery::ChargeState::Discharging,
+                    ac_online: false,
+                }),
+                Some(UiIcon::BatteryWithLevel(68, false).logical_width() + 16),
+            ),
         ] {
             app.battery = battery;
             render_offscreen(640, PANEL_HEIGHT, 1, |canvas| app.draw(canvas)).unwrap();
@@ -1031,18 +1184,38 @@ mod tests {
             let hit = hits
                 .iter()
                 .find(|(action, _)| *action == PanelAction::Battery);
-            assert_eq!(hit.is_some(), battery.is_some());
-            if let Some((_, bounds)) = hit {
-                assert_eq!(
-                    bounds.2,
-                    UiIcon::BatteryWithLevel(0, false).logical_width() + 14
-                );
+            assert_eq!(hit.is_some(), expected_width.is_some());
+            if let (Some((_, bounds)), Some(w)) = (hit, expected_width) {
+                assert_eq!(bounds.2, w);
                 assert_eq!(
                     app.control_at(bounds.0 + 4, PANEL_HEIGHT / 2),
                     Some(PanelAction::Battery)
                 );
             }
         }
+
+        // Enabling percentage label uses the plain fill battery icon without double digits.
+        app.appearance.show_battery_percentage = true;
+        render_offscreen(640, PANEL_HEIGHT, 1, |canvas| {
+            app.draw(canvas);
+            let expected = panel_item_width_full(
+                canvas,
+                Some("68%"),
+                Some(UiIcon::Battery(68, false)),
+                false,
+                false,
+                false,
+                0,
+            );
+            let hits = app.hits.borrow();
+            let hit = hits
+                .iter()
+                .find(|(action, _)| *action == PanelAction::Battery)
+                .unwrap()
+                .1;
+            assert_eq!(hit.2, expected);
+        })
+        .unwrap();
     }
 
     #[test]
@@ -1072,7 +1245,7 @@ mod tests {
                 })
                 .unwrap();
                 let hits = app.hits.borrow();
-                let expected_len = if width >= 640 { 8 } else { 7 };
+                let expected_len = if width >= 640 { 7 } else { 6 };
                 assert_eq!(hits.len(), expected_len, "{locale}, {width}px");
                 assert!(
                     hits.windows(2)
@@ -1084,13 +1257,12 @@ mod tests {
                 }
                 if width >= 640 {
                     assert_eq!(hits[1].0, PanelAction::AppMenu);
-                    // Verify menu-bar status order on the right: Layout, Sound, Network, ControlCenter, NotificationCenter.
+                    // Default right order: Layout, Network, ControlCenter, NotificationCenter (Sound optional).
                     let right_actions: Vec<_> = hits[3..].iter().map(|(a, _)| *a).collect();
                     assert_eq!(
                         right_actions,
                         vec![
                             PanelAction::Layout,
-                            PanelAction::Sound,
                             PanelAction::Network,
                             PanelAction::ControlCenter,
                             PanelAction::NotificationCenter,
@@ -1112,6 +1284,23 @@ mod tests {
                     Some(PanelAction::NotificationCenter)
                 );
             }
+
+            // Pinning Sound and hiding Input mirrors customizable menu-bar controls.
+            app.appearance.show_menu_bar_sound = true;
+            app.appearance.show_menu_bar_input = false;
+            app.size.0 = 1280;
+            render_offscreen(1280, PANEL_HEIGHT, 1, |canvas| app.draw(canvas)).unwrap();
+            let hits = app.hits.borrow();
+            let custom_right: Vec<_> = hits[3..].iter().map(|(a, _)| *a).collect();
+            assert_eq!(
+                custom_right,
+                vec![
+                    PanelAction::Sound,
+                    PanelAction::Network,
+                    PanelAction::ControlCenter,
+                    PanelAction::NotificationCenter,
+                ]
+            );
         }
     }
 

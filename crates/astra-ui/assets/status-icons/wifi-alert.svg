@@ -7,11 +7,11 @@
     </mask>
   </defs>
   <g mask="url(#alert-cutout)">
-    <g fill="none" stroke="currentColor" stroke-width="2.05" stroke-linecap="round">
-      <path d="M1.94 6.65a8.65 8.65 0 0 1 12.92 0"/>
-      <path d="M4.78 9.25a5.0 5.0 0 0 1 7.24 0"/>
+    <g fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round">
+      <path d="M1.35 6.05a10.0 10.0 0 0 1 14.1 0"/>
+      <path d="M4.25 8.95a5.9 5.9 0 0 1 8.3 0"/>
     </g>
-    <circle cx="8.4" cy="12.75" r="1.62"/>
+    <path d="M6.75 11.75a2.35 2.35 0 0 1 3.3 0c.28.28.28.72 0 1.0l-1.15 1.15a.7.7 0 0 1-1.0 0L6.75 12.75a.7.7 0 0 1 0-1.0Z"/>
   </g>
   <path d="M14.8 5.7v4.6" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"/>
   <circle cx="14.8" cy="13.05" r="1.05"/>

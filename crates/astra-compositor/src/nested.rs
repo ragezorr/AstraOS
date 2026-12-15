@@ -52,6 +52,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
     let mut tracker = OutputDamageTracker::from_output(&output);
     let mut dock_glass = GlassCache::default();
     let mut overlay_glass = GlassCache::default();
+    let mut panel_glass = GlassCache::default();
     let mut panel_contrast = PanelContrast::default();
     let mut rounded_windows = RoundedWindowCache::default();
     let mut cursor_cache = CursorCache::default();
@@ -186,8 +187,18 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                         && let Ok(background) = data.wallpaper.render(renderer, &wallpaper, geometry.size)
                     {
                         elements.push(OutputElement::Memory(background));
+                        panel_contrast.update(&mut data.state, renderer, &output, &elements);
+                        if let Some(scrim) = panel_contrast.scrim_element(
+                            renderer,
+                            geometry.size.w,
+                            data.state.lock_active || data.state.panel_background_shown,
+                        ) {
+                            let bg_idx = elements.len().saturating_sub(1);
+                            elements.insert(bg_idx, OutputElement::Memory(scrim));
+                        }
+                    } else {
+                        panel_contrast.update(&mut data.state, renderer, &output, &elements);
                     }
-                    panel_contrast.update(&mut data.state, renderer, &output, &elements);
                     insert_backdrop(
                         renderer,
                         &mut dock_glass,
@@ -210,6 +221,13 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                         &output,
                         &mut elements,
                         data.state.overlay_glass.as_ref(),
+                    );
+                    insert_overlay_backdrop(
+                        renderer,
+                        &mut panel_glass,
+                        &output,
+                        &mut elements,
+                        data.state.panel_glass.as_ref(),
                     );
                     elements
                 }
@@ -237,6 +255,10 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
             } else {
                 deferred_frame_deadline = Some(last_frame_sent + frame_interval);
             }
+        }
+        data.update_clients()?;
+        if !data.state.running {
+            break;
         }
         let panel_deadline = if data.state.lock_active {
             None

@@ -5,9 +5,9 @@ use std::{
 };
 
 use crate::{
-    A11yTree, AlertKind, Appearance, ButtonSpec, ButtonVariant, Canvas, ControlSize, ControlState,
-    Face, GlassStyle, Metrics, Rect, ShadowLevel, TextFieldSpec, TextInputState, Theme, UiIcon,
-    WidgetId, channel, draw_alert, draw_button, draw_lock_clock, draw_text_field,
+    A11yTree, AlertKind, Appearance, ButtonSpec, ButtonVariant, Canvas, Color, ControlSize,
+    ControlState, Face, GlassStyle, Metrics, Rect, ShadowLevel, TextFieldSpec, TextInputState,
+    Theme, UiIcon, WidgetId, channel, draw_alert, draw_button, draw_lock_clock, draw_text_field,
 };
 
 pub struct SessionClock {
@@ -111,6 +111,7 @@ pub struct SessionScreenSpec<'a> {
     pub poweroff: &'a str,
     pub busy: bool,
     pub pointer: Option<(i32, i32)>,
+    pub wallpaper: Option<&'a crate::wallpaper::WallpaperImage>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -151,7 +152,12 @@ pub fn draw_session_screen(
     control_state: impl Fn(WidgetId, Rect) -> ControlState,
 ) -> SessionScreenHits {
     let (w, h) = canvas.logical_size();
-    canvas.showcase_wallpaper(Rect(0, 0, w, h), 0);
+    if let Some(image) = spec.wallpaper {
+        canvas.wallpaper_cover(Rect(0, 0, w, h), image);
+        canvas.alpha_fill(Rect(0, 0, w, h), Color(0, 0, 0), 36);
+    } else {
+        canvas.showcase_wallpaper(Rect(0, 0, w, h), 0);
+    }
 
     let card_w = 356.min((w - 32).max(0));
     let inner_w = (card_w - 32).max(0);

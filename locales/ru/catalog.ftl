@@ -87,3 +87,4 @@ catalog-next = Дальше
 catalog-preview-error = Превью недоступно
 catalog-preview-loading = Загрузка превью…
 catalog-render-stopped = Обработчик превью остановился
+catalog-state-glass-tinted = Плотное стекло

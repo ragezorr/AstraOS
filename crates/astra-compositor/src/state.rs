@@ -123,10 +123,15 @@ pub struct Astra {
     pub panel_refresh_seq: u64,
     panel_light_backdrop: u32,
     panel_dark_backdrop: u32,
+    panel_mean_color: astra_ui::Color,
+    panel_light_fg: bool,
+    panel_busy: bool,
     pub(crate) panel_active_app: Option<(String, String)>,
     pub open_dock: bool,
     pub dock_glass: Option<DockGlassSpec>,
     pub overlay_glass: Option<OverlayGlassSpec>,
+    pub panel_glass: Option<OverlayGlassSpec>,
+    pub panel_background_shown: bool,
     pub supports_overlay_glass: bool,
     pub open_lock: bool,
     pub pending_spawns: Vec<(String, Vec<String>)>,
@@ -239,10 +244,15 @@ impl Astra {
             panel_refresh_seq: 0,
             panel_light_backdrop: 0,
             panel_dark_backdrop: u32::MAX,
+            panel_mean_color: astra_ui::Color(12, 21, 34),
+            panel_light_fg: true,
+            panel_busy: false,
             panel_active_app: None,
             open_dock: false,
             dock_glass: None,
             overlay_glass: None,
+            panel_glass: None,
+            panel_background_shown: false,
             supports_overlay_glass: true,
             open_lock: false,
             pending_spawns: Vec::new(),
@@ -399,10 +409,21 @@ impl Astra {
         self.panel_dirty = true;
     }
 
-    pub(crate) fn set_panel_backdrop(&mut self, light: u32, dark: u32) {
-        if self.panel_light_backdrop != light || self.panel_dark_backdrop != dark {
-            self.panel_light_backdrop = light;
-            self.panel_dark_backdrop = dark;
+    pub(crate) fn set_panel_backdrop_style(
+        &mut self,
+        style: crate::panel_contrast::BackdropStyle,
+    ) {
+        if self.panel_light_backdrop != style.light_mask
+            || self.panel_dark_backdrop != style.dark_mask
+            || self.panel_mean_color != style.mean_color
+            || self.panel_light_fg != style.use_light_fg
+            || self.panel_busy != style.busy
+        {
+            self.panel_light_backdrop = style.light_mask;
+            self.panel_dark_backdrop = style.dark_mask;
+            self.panel_mean_color = style.mean_color;
+            self.panel_light_fg = style.use_light_fg;
+            self.panel_busy = style.busy;
             self.panel_dirty = true;
             self.publish_panel();
         }
@@ -429,14 +450,20 @@ impl Astra {
             .panel_active_app
             .as_ref()
             .map_or(("-", "-"), |(k, l)| (k.as_str(), l.as_str()));
+        let astra_ui::Color(mr, mg, mb) = self.panel_mean_color;
         let line = format!(
-            "{} {} {:08x} {:08x} {} {}\n",
+            "{} {} {:08x} {:08x} {} {} {:02x}{:02x}{:02x} {} {}\n",
             self.active_panel_overlay.as_deref().unwrap_or("none"),
             self.panel_refresh_seq,
             self.panel_light_backdrop,
             self.panel_dark_backdrop,
             crate::dock::percent_encode(app_key),
             crate::dock::percent_encode(app_label),
+            mr,
+            mg,
+            mb,
+            u8::from(self.panel_light_fg),
+            u8::from(self.panel_busy),
         );
         self.panel_watchers
             .retain_mut(|watcher| watcher.write_all(line.as_bytes()).is_ok());
@@ -1185,6 +1212,32 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
                     let next = Some(spec);
                     if state.overlay_glass != next {
                         state.overlay_glass = next;
+                        state.needs_redraw = true;
+                    }
+                }
+                None => {}
+            }
+        } else if let Some(value) = trimmed.strip_prefix("panel-glass ") {
+            match crate::dock_glass::parse_panel_glass_cmd(value) {
+                Some(crate::dock_glass::PanelGlassCmd::Off) => {
+                    if state.panel_glass.take().is_some() || state.panel_background_shown {
+                        state.panel_background_shown = false;
+                        state.needs_redraw = true;
+                    }
+                }
+                Some(crate::dock_glass::PanelGlassCmd::Bar(spec)) => {
+                    let next = Some(spec);
+                    if state.panel_glass != next || !state.panel_background_shown {
+                        state.panel_glass = next;
+                        state.panel_background_shown = true;
+                        state.needs_redraw = true;
+                    }
+                }
+                Some(crate::dock_glass::PanelGlassCmd::Plate(spec)) => {
+                    let next = Some(spec);
+                    if state.panel_glass != next || state.panel_background_shown {
+                        state.panel_glass = next;
+                        state.panel_background_shown = false;
                         state.needs_redraw = true;
                     }
                 }

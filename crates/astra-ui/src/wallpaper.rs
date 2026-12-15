@@ -11,9 +11,71 @@ use rustix::fs::{Mode, OFlags, inotify};
 use crate::Appearance;
 
 const FILE_NAME: &str = "wallpaper-image";
+const PRESET_FILE_NAME: &str = "wallpaper-preset";
 const MAX_FILE: u64 = 32 * 1024 * 1024;
 const MAX_PIXELS: usize = 24_000_000;
 const BACKDROP: [u8; 3] = [12, 21, 34];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuiltinWallpaper {
+    #[default]
+    Aurora,
+    ObsidianBlades,
+    GoldenDusk,
+    SilverMist,
+}
+
+impl BuiltinWallpaper {
+    pub const ALL: [Self; 4] = [
+        Self::Aurora,
+        Self::ObsidianBlades,
+        Self::GoldenDusk,
+        Self::SilverMist,
+    ];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Aurora => "aurora",
+            Self::ObsidianBlades => "blades",
+            Self::GoldenDusk => "sunset",
+            Self::SilverMist => "mist",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.trim() {
+            "aurora" => Some(Self::Aurora),
+            "blades" => Some(Self::ObsidianBlades),
+            "sunset" => Some(Self::GoldenDusk),
+            "mist" => Some(Self::SilverMist),
+            _ => None,
+        }
+    }
+
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            Self::Aurora => "settings-wallpaper-preset-aurora",
+            Self::ObsidianBlades => "settings-wallpaper-preset-blades",
+            Self::GoldenDusk => "settings-wallpaper-preset-sunset",
+            Self::SilverMist => "settings-wallpaper-preset-mist",
+        }
+    }
+
+    pub fn render(self, width: u32, height: u32) -> WallpaperImage {
+        match self {
+            Self::Aurora => WallpaperImage::builtin(width, height),
+            Self::ObsidianBlades => render_obsidian_blades(width, height),
+            Self::GoldenDusk => render_golden_dusk(width, height),
+            Self::SilverMist => render_silver_mist(width, height),
+        }
+    }
+}
+
+pub enum ConfiguredWallpaper {
+    Default,
+    Preset(BuiltinWallpaper),
+    Custom(WallpaperImage),
+}
 
 pub struct WallpaperImage {
     width: u32,
@@ -227,8 +289,99 @@ fn read_image(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn render_obsidian_blades(width: u32, height: u32) -> WallpaperImage {
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        let v = (y as f32 + 0.5) / height.max(1) as f32;
+        for x in 0..width {
+            let u = (x as f32 + 0.5) / width.max(1) as f32;
+            let fan_dx = u - 0.82;
+            let fan_dy = v + 0.16;
+            let fan_ang = fan_dy.atan2(fan_dx);
+            let fan_r = fan_dx.hypot(fan_dy);
+            let blade = (fan_ang * 13.0 + fan_r * 4.2 + (u * 2.1).sin() * 0.6)
+                .sin()
+                .powi(2);
+            let crest = (fan_ang * 13.0 + fan_r * 4.2 + 0.35).cos().clamp(0.0, 1.0);
+            let depth = (1.0 - fan_r * 0.52).clamp(0.25, 1.0);
+            let r = (10.0 + blade * 68.0 + crest * 40.0) * depth;
+            let g = (14.0 + blade * 104.0 + crest * 54.0) * depth;
+            let b = (22.0 + blade * 138.0 + crest * 64.0) * depth;
+            rgba.extend_from_slice(&[
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    WallpaperImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
+fn render_golden_dusk(width: u32, height: u32) -> WallpaperImage {
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        let ny = (y as f32 + 0.5) / height.max(1) as f32;
+        for x in 0..width {
+            let nx = (x as f32 + 0.5) / width.max(1) as f32;
+            let glow = (1.0 - ((nx - 0.62) * 0.9).hypot((ny - 0.66) * 1.4)).clamp(0.0, 1.0);
+            let horizon = (1.0 - ((ny - 0.56 + (nx * 3.4).sin() * 0.05) * 2.6).abs()).clamp(0.0, 1.0);
+            let wave = ((nx * 2.8 - ny * 2.2).sin() * 0.5 + 0.5).powf(2.0);
+            let r = 24.0 + ny * 92.0 + glow * 138.0 + horizon * 44.0 + wave * 18.0;
+            let g = 28.0 + ny * 44.0 + glow * 86.0 + horizon * 28.0 + wave * 14.0;
+            let b = 58.0 + (1.0 - ny) * 56.0 + wave * 34.0 - glow * 18.0;
+            rgba.extend_from_slice(&[
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    WallpaperImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
+fn render_silver_mist(width: u32, height: u32) -> WallpaperImage {
+    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
+    for y in 0..height {
+        let ny = (y as f32 + 0.5) / height.max(1) as f32;
+        for x in 0..width {
+            let nx = (x as f32 + 0.5) / width.max(1) as f32;
+            let ribbon_a = ((nx * 2.6 + ny * 1.7).sin() * 0.5 + 0.5).powf(1.8);
+            let ribbon_b = ((nx * 1.8 - ny * 2.4 + 0.8).cos() * 0.5 + 0.5).powf(2.2);
+            let sheen = (1.0 - (ny - 0.42 + (nx * 3.0).cos() * 0.06).abs() * 2.2).clamp(0.0, 1.0);
+            let r = 186.0 + ribbon_a * 28.0 + ribbon_b * 18.0 + sheen * 20.0 - ny * 18.0;
+            let g = 198.0 + ribbon_a * 26.0 + ribbon_b * 20.0 + sheen * 20.0 - ny * 14.0;
+            let b = 216.0 + ribbon_a * 22.0 + ribbon_b * 18.0 + sheen * 16.0 - ny * 8.0;
+            rgba.extend_from_slice(&[
+                r.clamp(0.0, 255.0) as u8,
+                g.clamp(0.0, 255.0) as u8,
+                b.clamp(0.0, 255.0) as u8,
+                255,
+            ]);
+        }
+    }
+    WallpaperImage {
+        width,
+        height,
+        rgba,
+    }
+}
+
 pub fn configured_path() -> Option<PathBuf> {
     Some(Appearance::user_path()?.with_file_name(FILE_NAME))
+}
+
+pub fn preset_path(image_path: &Path) -> PathBuf {
+    image_path.with_file_name(PRESET_FILE_NAME)
 }
 
 pub fn configured_image(path: &Path) -> io::Result<Option<WallpaperImage>> {
@@ -237,6 +390,54 @@ pub fn configured_image(path: &Path) -> io::Result<Option<WallpaperImage>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+pub fn configured_wallpaper(image_path: &Path) -> io::Result<ConfiguredWallpaper> {
+    if let Some(image) = configured_image(image_path)? {
+        return Ok(ConfiguredWallpaper::Custom(image));
+    }
+    let preset_file = preset_path(image_path);
+    match fs::read_to_string(preset_file) {
+        Ok(id) => Ok(BuiltinWallpaper::from_id(&id)
+            .filter(|preset| *preset != BuiltinWallpaper::Aurora)
+            .map_or(ConfiguredWallpaper::Default, ConfiguredWallpaper::Preset)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ConfiguredWallpaper::Default),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn load_for_size(width: u32, height: u32) -> io::Result<Option<WallpaperImage>> {
+    let Some(path) = configured_path() else {
+        return Ok(None);
+    };
+    match configured_wallpaper(&path)? {
+        ConfiguredWallpaper::Default => Ok(None),
+        ConfiguredWallpaper::Preset(preset) => Ok(Some(preset.render(width, height))),
+        ConfiguredWallpaper::Custom(image) => Ok(Some(image)),
+    }
+}
+
+pub fn select_preset(preset: BuiltinWallpaper, image_path: &Path) -> io::Result<()> {
+    match fs::remove_file(image_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
+    }
+    let preset_file = preset_path(image_path);
+    if preset == BuiltinWallpaper::Aurora {
+        return match fs::remove_file(preset_file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    let parent = preset_file
+        .parent()
+        .ok_or_else(|| io::Error::other("missing configuration directory"))?;
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(preset.id().as_bytes())?;
+    temp.as_file().sync_all()?;
+    temp.persist(&preset_file).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Validate the exact bytes saved, then atomically replace the managed copy.
@@ -251,11 +452,19 @@ pub fn install(source: &Path, destination: &Path) -> io::Result<WallpaperImage> 
     temp.write_all(&bytes)?;
     temp.as_file().sync_all()?;
     temp.persist(destination).map_err(|error| error.error)?;
+    match fs::remove_file(preset_path(destination)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
+    }
     Ok(image)
 }
 
 pub fn reset(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        result => result?,
+    }
+    match fs::remove_file(preset_path(path)) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         result => result,
     }
@@ -284,10 +493,10 @@ pub fn wallpaper_changed(fd: impl AsFd) -> bool {
     loop {
         match events.next() {
             Ok(event) => {
-                changed |= event
-                    .file_name()
-                    .is_some_and(|name| name.to_bytes() == FILE_NAME.as_bytes())
-                    || event.events().contains(ReadFlags::QUEUE_OVERFLOW);
+                changed |= event.file_name().is_some_and(|name| {
+                    let bytes = name.to_bytes();
+                    bytes == FILE_NAME.as_bytes() || bytes == PRESET_FILE_NAME.as_bytes()
+                }) || event.events().contains(ReadFlags::QUEUE_OVERFLOW);
             }
             Err(rustix::io::Errno::INTR) => continue,
             Err(_) => return changed,
@@ -337,5 +546,49 @@ mod tests {
             cover_crop((400.0, 800.0), (800.0, 400.0)),
             (0.0, 300.0, 400.0, 200.0),
         );
+    }
+
+    #[test]
+    fn preset_selection_persists_watches_and_clears_cleanly() {
+        let files = tempfile::tempdir().unwrap();
+        let saved = files.path().join(FILE_NAME);
+        let fd = watch(&saved).unwrap();
+        assert!(!wallpaper_changed(&fd));
+
+        assert!(matches!(
+            configured_wallpaper(&saved).unwrap(),
+            ConfiguredWallpaper::Default
+        ));
+
+        select_preset(BuiltinWallpaper::GoldenDusk, &saved).unwrap();
+        assert!(wallpaper_changed(&fd));
+        assert!(matches!(
+            configured_wallpaper(&saved).unwrap(),
+            ConfiguredWallpaper::Preset(BuiltinWallpaper::GoldenDusk)
+        ));
+
+        let source = files.path().join("source.png");
+        let pixels = [10, 20, 30, 255, 40, 50, 60, 255];
+        crate::save_png_rgba(&source, 2, 1, &pixels).unwrap();
+        install(&source, &saved).unwrap();
+        assert!(matches!(
+            configured_wallpaper(&saved).unwrap(),
+            ConfiguredWallpaper::Custom(_)
+        ));
+        assert!(!preset_path(&saved).exists());
+
+        select_preset(BuiltinWallpaper::SilverMist, &saved).unwrap();
+        assert!(!saved.exists());
+        assert!(matches!(
+            configured_wallpaper(&saved).unwrap(),
+            ConfiguredWallpaper::Preset(BuiltinWallpaper::SilverMist)
+        ));
+
+        reset(&saved).unwrap();
+        assert!(wallpaper_changed(&fd));
+        assert!(matches!(
+            configured_wallpaper(&saved).unwrap(),
+            ConfiguredWallpaper::Default
+        ));
     }
 }

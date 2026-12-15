@@ -487,6 +487,12 @@ pub const CATEGORIES: &[Category] = &[
             )
             .state("settings-appearance-theme-focus"),
             Entry::new(
+                "appearance-glass-tinted",
+                "settings-appearance-glass",
+                app("astra-settings", &["--section", "appearance", "--glass-intensity", "100"]),
+            )
+            .state("catalog-state-glass-tinted"),
+            Entry::new(
                 "wallpaper",
                 "settings-nav-wallpaper",
                 app("astra-settings", &["--section", "wallpaper"]),

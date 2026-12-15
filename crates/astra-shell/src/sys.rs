@@ -696,6 +696,73 @@ pub fn set_default_audio_sink(id: u32) -> bool {
     ok
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceUsage {
+    pub camera: bool,
+    pub microphone: bool,
+}
+
+pub fn parse_wpctl_device_usage(output: &str) -> DeviceUsage {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Domain {
+        None,
+        Audio,
+        Video,
+    }
+    let mut domain = Domain::None;
+    let mut in_streams = false;
+    let mut usage = DeviceUsage::default();
+    for raw in output.lines() {
+        let trimmed = raw.trim();
+        if trimmed == "Audio" {
+            domain = Domain::Audio;
+            in_streams = false;
+            continue;
+        }
+        if trimmed == "Video" {
+            domain = Domain::Video;
+            in_streams = false;
+            continue;
+        }
+        if trimmed == "Settings" {
+            domain = Domain::None;
+            in_streams = false;
+            continue;
+        }
+        if trimmed.contains("Streams:") {
+            in_streams = true;
+            continue;
+        }
+        if trimmed.contains("Devices:") || trimmed.contains("Sinks:") || trimmed.contains("Sources:")
+        {
+            in_streams = false;
+            continue;
+        }
+        if in_streams && trimmed.contains("[active]") {
+            match domain {
+                Domain::Audio if trimmed.contains('<') || trimmed.contains("capture") => {
+                    usage.microphone = true;
+                }
+                Domain::Video => {
+                    usage.camera = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    usage
+}
+
+pub fn probe_device_usage() -> DeviceUsage {
+    let Ok(out) = Command::new("wpctl").arg("status").output() else {
+        return DeviceUsage::default();
+    };
+    if !out.status.success() {
+        return DeviceUsage::default();
+    }
+    parse_wpctl_device_usage(&String::from_utf8_lossy(&out.stdout))
+}
+
 pub fn probe_audio() -> AudioSummary {
     let Ok(out) = Command::new("wpctl")
         .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
@@ -1586,6 +1653,39 @@ Video
         assert!(sinks[0].active);
         assert_eq!(sinks[1].id, 58);
         assert!(!sinks[1].active);
+    }
+
+    #[test]
+    fn parses_wpctl_device_usage_for_mic_and_camera() {
+        let playback_only = "\
+Audio
+ ├─ Sinks:
+ │  *   52. Speaker [vol: 0.65]
+ └─ Streams:
+        75. Music
+             76. output_FL > Speaker:playback_FL [active]
+Video
+ └─ Streams:
+";
+        assert_eq!(parse_wpctl_device_usage(playback_only), DeviceUsage::default());
+
+        let mic_and_cam = "\
+Audio
+ └─ Streams:
+        81. Call
+             82. input_FL < Built-in Mic:capture_FL [active]
+Video
+ └─ Streams:
+        90. CameraApp
+             91. input_1 < Integrated Camera:capture_1 [active]
+";
+        assert_eq!(
+            parse_wpctl_device_usage(mic_and_cam),
+            DeviceUsage {
+                camera: true,
+                microphone: true,
+            }
+        );
     }
 
     #[test]

@@ -218,6 +218,7 @@ where
     let mut tracker = OutputDamageTracker::from_output(&output);
     let mut dock_glass = R::Glass::default();
     let mut overlay_glass = R::Glass::default();
+    let mut panel_glass = R::Glass::default();
     let mut panel_contrast = PanelContrast::default();
     let mut rounded_windows = R::RoundedCache::default();
     let mut cursor_cache = CursorCache::default();
@@ -338,8 +339,18 @@ where
                     && let Ok(bg) = data.wallpaper.render(&mut renderer, &wallpaper, geometry.size)
                 {
                     elements.push(OutputElement::Memory(bg));
+                    panel_contrast.update(&mut data.state, &mut renderer, &output, &elements);
+                    if let Some(scrim) = panel_contrast.scrim_element(
+                        &mut renderer,
+                        geometry.size.w,
+                        data.state.lock_active || data.state.panel_background_shown,
+                    ) {
+                        let bg_idx = elements.len().saturating_sub(1);
+                        elements.insert(bg_idx, OutputElement::Memory(scrim));
+                    }
+                } else {
+                    panel_contrast.update(&mut data.state, &mut renderer, &output, &elements);
                 }
-                panel_contrast.update(&mut data.state, &mut renderer, &output, &elements);
                 insert_backdrop(
                     &mut renderer,
                     &mut dock_glass,
@@ -362,6 +373,13 @@ where
                     &output,
                     &mut elements,
                     data.state.overlay_glass.as_ref(),
+                );
+                insert_overlay_backdrop(
+                    &mut renderer,
+                    &mut panel_glass,
+                    &output,
+                    &mut elements,
+                    data.state.panel_glass.as_ref(),
                 );
             }
             let (mut buffer, age) = surface.next_buffer()?;

@@ -345,7 +345,7 @@ pub fn draw_button(
             let dark = theme.is_dark();
             let (base, alpha) = if effective_disabled {
                 if dark {
-                    (Color(80, 80, 88), 75)
+                    (Color(82, 82, 82), 75)
                 } else {
                     (Color(240, 240, 245), 115)
                 }
@@ -361,7 +361,7 @@ pub fn draw_button(
                     (Color(236, 236, 240), 204.0)
                 };
                 let (prs_c, prs_a) = if dark {
-                    (Color(160, 160, 168), 145.0)
+                    (Color(162, 162, 162), 145.0)
                 } else {
                     (Color(236, 236, 240), 218.0)
                 };
@@ -2902,7 +2902,7 @@ fn draw_dialog_inner(
     card.1 = (card.1 + ((1.0 - p) * 14.0).round() as i32).min(win_h - anim_h - 8);
 
     let tint = if theme.is_dark() {
-        Color(32, 32, 36)
+        Color(34, 34, 34)
     } else {
         Color(252, 252, 254)
     };
@@ -3243,7 +3243,7 @@ pub fn draw_sidebar(
             GlassStyle {
                 radius: Metrics::RADIUS_SIDEBAR,
                 tint: if dark {
-                    Color(24, 24, 27)
+                    Color(30, 30, 30)
                 } else {
                     Color(235, 234, 233)
                 },
@@ -3420,14 +3420,27 @@ pub struct PanelStyle {
     theme: Theme,
     opaque: bool,
     shadow_alpha: u8,
+    bar_fill: Option<(Color, u8)>,
 }
 
 impl PanelStyle {
-    pub const STATUS_GAP: i32 = 2;
-    pub const CLOCK_GAP: i32 = 6;
+    pub const STATUS_GAP: i32 = 4;
+    pub const CLOCK_GAP: i32 = 8;
 
     pub fn new(appearance: Appearance) -> Self {
-        Self::for_backdrop(appearance, false, 0)
+        if appearance.reduced_transparency {
+            Self::for_backdrop(appearance, false, 0)
+        } else if appearance.menu_bar_background {
+            Self::for_tinted_bar(
+                appearance,
+                match appearance.mode {
+                    ThemeMode::Dark => Color(30, 30, 30),
+                    ThemeMode::Light => Color(246, 246, 246),
+                },
+            )
+        } else {
+            Self::for_backdrop(appearance, false, 0)
+        }
     }
 
     pub fn for_backdrop(appearance: Appearance, is_light: bool, shadow_alpha: u8) -> Self {
@@ -3445,6 +3458,24 @@ impl PanelStyle {
             } else {
                 shadow_alpha
             },
+            bar_fill: None,
+        }
+    }
+
+    pub fn for_tinted_bar(appearance: Appearance, mean_color: Color) -> Self {
+        if appearance.reduced_transparency {
+            return Self::for_backdrop(appearance, false, 0);
+        }
+        let prefers_white = 1.05 / (mean_color.relative_luminance() + 0.05) >= 3.0;
+        Self {
+            theme: if prefers_white {
+                Theme::dark()
+            } else {
+                Theme::light()
+            },
+            opaque: false,
+            shadow_alpha: 0,
+            bar_fill: Some((mean_color, 153)),
         }
     }
 
@@ -3461,25 +3492,29 @@ impl PanelStyle {
         let total = span.count_ones();
         let light_hits = (light_mask & span).count_ones();
         let dark_hits = (dark_mask & span).count_ones();
-        if light_hits == total {
-            Self::for_backdrop(appearance, true, 0)
-        } else if dark_hits == total {
-            Self::for_backdrop(appearance, false, 0)
-        } else if light_hits == 0 {
-            Self::for_backdrop(appearance, false, 56)
-        } else if dark_hits == 0 && light_hits * 2 >= total {
-            Self::for_backdrop(appearance, true, 0)
-        } else if dark_hits == 0 {
-            Self::for_backdrop(appearance, false, 68)
-        } else {
-            // High-contrast split behind a single group: keep unified white ink with a soft shadow.
-            Self::for_backdrop(appearance, false, 185)
+        let is_light = dark_hits == 0 && light_hits * 2 >= total;
+        Self::for_backdrop(appearance, is_light, 0)
+    }
+
+    pub fn for_bar(appearance: Appearance, mean_color: Color, use_light_fg: bool) -> Self {
+        if appearance.reduced_transparency {
+            return Self::for_backdrop(appearance, false, 0);
         }
+        if appearance.menu_bar_background {
+            return Self::for_tinted_bar(appearance, mean_color);
+        }
+        Self::for_backdrop(appearance, !use_light_fg, 0)
+    }
+
+    pub fn is_light_ink(self) -> bool {
+        self.theme.is_dark()
     }
 
     pub fn draw_background(self, canvas: &mut Canvas<'_>, bounds: Rect) {
         if self.opaque {
             canvas.fill(bounds, self.theme.panel);
+        } else if let Some((fill, alpha)) = self.bar_fill {
+            canvas.alpha_fill(bounds, fill, alpha);
         }
     }
 
@@ -3515,6 +3550,7 @@ pub struct PanelItemSpec<'a> {
     pub bold: bool,
     pub dnd: bool,
     pub badge_count: usize,
+    pub indicator_color: Option<Color>,
     pub state: ControlState,
 }
 
@@ -3592,12 +3628,21 @@ pub fn panel_item_width_full(
     badge_count: usize,
 ) -> i32 {
     let pad = if badge_label || (label.is_none() && icon.is_some()) {
-        14
+        16
     } else {
         Metrics::SPACE_MD
     };
     (panel_item_content_width(canvas, label, icon, badge_label, bold, dnd, badge_count) + pad)
         .max(Metrics::CONTROL_COMPACT + 2)
+}
+
+pub fn panel_item_plate_rect(bounds: Rect, content_width: i32) -> Rect {
+    let mut plate = bounds.inset(0, 3);
+    if content_width > 0 && (plate.2 - content_width) % 2 != 0 && plate.2 > content_width + 4 {
+        plate.2 -= 1;
+        plate.0 = bounds.0 + (bounds.2 - plate.2) / 2;
+    }
+    plate
 }
 
 pub fn draw_panel_item(
@@ -3606,15 +3651,24 @@ pub fn draw_panel_item(
     bounds: Rect,
     spec: &PanelItemSpec<'_>,
     style: PanelStyle,
-) {
+) -> Rect {
     let theme = style.theme;
-    let capsule = bounds.inset(0, 3);
+    let content_width = panel_item_content_width(
+        canvas,
+        spec.label,
+        spec.icon,
+        spec.badge_label,
+        spec.bold,
+        spec.dnd,
+        spec.badge_count,
+    );
+    let capsule = panel_item_plate_rect(bounds, content_width);
     let radius = capsule.3 / 2;
     if !spec.state.disabled {
         let alpha = if spec.active {
-            if theme.is_dark() { 54 } else { 36 }
+            if theme.is_dark() { 51 } else { 26 }
         } else if spec.state.pressed {
-            if theme.is_dark() { 48 } else { 32 }
+            if theme.is_dark() { 44 } else { 32 }
         } else if spec.state.hovered {
             if theme.is_dark() { 30 } else { 20 }
         } else {
@@ -3633,25 +3687,18 @@ pub fn draw_panel_item(
     } else {
         theme.text
     };
-    let content_width = panel_item_content_width(
-        canvas,
-        spec.label,
-        spec.icon,
-        spec.badge_label,
-        spec.bold,
-        spec.dnd,
-        spec.badge_count,
-    );
     let x_offset = (bounds.2 - content_width) / 2;
 
     canvas.draw_with_soft_shadow(bounds, 2, 1, style.shadow_alpha, |canvas, ox, oy| {
         let b = Rect(ox, oy, bounds.2, bounds.3);
         let mut x = b.0 + x_offset;
+        let mut last_icon: Option<Rect> = None;
 
-        let draw_icon_part = |canvas: &mut Canvas<'_>, x: &mut i32, icon: UiIcon| {
+        let mut draw_icon_part = |canvas: &mut Canvas<'_>, x: &mut i32, icon: UiIcon| {
             let iw = icon.logical_width();
             let icon_bounds = Rect(*x, b.1, iw, b.3);
             canvas.icon(icon_bounds, icon, ink);
+            last_icon = Some(icon_bounds);
             *x += iw + Metrics::SPACE_XS;
         };
 
@@ -3659,10 +3706,10 @@ pub fn draw_panel_item(
             if spec.badge_label {
                 let text_w = canvas.measure_text(label, Face::InterfaceSemibold, 11);
                 let bw = text_w + 9;
-                let bh = 16;
+                let bh = 15;
                 let by = b.1 + (b.3 - bh) / 2;
                 let badge = Rect(*x, by, bw, bh);
-                canvas.alpha_stroke_rounded(badge, 4, 1, ink, 215);
+                canvas.alpha_stroke_rounded(badge, 4, 1, ink, 185);
                 canvas.text_centered(badge, label, Face::InterfaceSemibold, 11, ink);
                 *x += bw + Metrics::SPACE_XS;
             } else {
@@ -3720,6 +3767,19 @@ pub fn draw_panel_item(
                 draw_label_part(canvas, &mut x, label);
             }
         }
+        if let (Some(dot_color), Some(icon_bounds)) = (spec.indicator_color, last_icon) {
+            let dot_x = (icon_bounds.0 + icon_bounds.2 - 3).min(b.0 + b.2 - 6);
+            let dot_y = (icon_bounds.1 + (icon_bounds.3 - 16) / 2 - 1).max(b.1 + 2);
+            if theme.is_dark() {
+                canvas.alpha_rounded(
+                    Rect(dot_x - 1, dot_y - 1, 7, 7),
+                    3,
+                    Color(0, 0, 0),
+                    90,
+                );
+            }
+            canvas.rounded_aa(Rect(dot_x, dot_y, 5, 5), 2, dot_color, 255);
+        }
     });
     a11y.push(A11yNode {
         id: spec.id,
@@ -3731,6 +3791,7 @@ pub fn draw_panel_item(
         checked: spec.active.then_some(true),
         invalid: false,
     });
+    capsule
 }
 
 pub struct ToolbarItemSpec<'a> {
@@ -4308,7 +4369,7 @@ pub fn draw_sheet(
         GlassStyle {
             radius,
             tint: if dark {
-                Color(34, 34, 39)
+                Color(36, 36, 36)
             } else {
                 Color(248, 248, 252)
             },
@@ -4397,7 +4458,7 @@ pub fn draw_tooltip(
         GlassStyle {
             radius: 9,
             tint: if dark {
-                Color(38, 38, 44)
+                Color(40, 40, 40)
             } else {
                 Color(252, 252, 255)
             },
@@ -4666,7 +4727,7 @@ pub fn draw_ssd_titlebar(
     let theme = Theme::for_mode(appearance.mode);
     let dark = theme.is_dark();
     let bg = if dark {
-        Color(36, 36, 40)
+        Color(38, 38, 38)
     } else {
         Color(248, 249, 252)
     };
@@ -4911,6 +4972,159 @@ pub fn draw_theme_choice(
     });
 }
 
+/// Live Liquid Glass intensity preview strip inspired by macOS 27 Appearance.
+pub fn draw_glass_preview(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    theme: Theme,
+    appearance: Appearance,
+) {
+    if rect.2 <= 0 || rect.3 <= 0 {
+        return;
+    }
+    let dark = theme.is_dark();
+    let radius = Metrics::RADIUS_CARD;
+    canvas.wallpaper_rounded(rect, radius, theme);
+
+    let bar_h = 34;
+    let bar_y = rect.1 + 12;
+    let left_w = ((rect.2 - 36) / 3).clamp(64, 92);
+    let left_pill = Rect(rect.0 + 14, bar_y, left_w, bar_h);
+    let right_x = left_pill.0 + left_pill.2 + 10;
+    let right_w = (rect.0 + rect.2 - 14 - right_x).max(60);
+    let right_pill = Rect(right_x, bar_y, right_w, bar_h);
+
+    let glass_style = |r: i32| {
+        GlassStyle {
+            radius: r,
+            tint: if dark {
+                Color(38, 38, 38)
+            } else {
+                Color(250, 250, 252)
+            },
+            alpha: if dark { 184 } else { 188 },
+            blur: 10,
+            elevated: true,
+            reduced_transparency: appearance.reduced_transparency,
+            refraction: true,
+            pointer: None,
+            shadow: ShadowLevel::Subtle,
+            sheen_intensity: 76,
+        }
+        .with_appearance(appearance)
+    };
+
+    canvas.glass_surface(left_pill, glass_style(bar_h / 2), theme);
+    canvas.icon(
+        Rect(left_pill.0 + 12, left_pill.1 + 9, 16, 16),
+        UiIcon::ChevronLeft,
+        theme.text,
+    );
+    if left_pill.2 >= 68 {
+        canvas.icon(
+            Rect(left_pill.0 + left_pill.2 - 28, left_pill.1 + 9, 16, 16),
+            UiIcon::More,
+            theme.text,
+        );
+    }
+
+    canvas.glass_surface(right_pill, glass_style(bar_h / 2), theme);
+    canvas.icon(
+        Rect(right_pill.0 + 12, right_pill.1 + 9, 15, 15),
+        UiIcon::Search,
+        theme.secondary,
+    );
+    if right_pill.2 >= 96 {
+        canvas.rounded_aa(
+            Rect(right_pill.0 + 34, right_pill.1 + 14, (right_pill.2 - 50).min(78), 6),
+            3,
+            theme.secondary,
+            135,
+        );
+    }
+
+    let dock_w = (rect.2 * 48 / 100).clamp(72, 168);
+    let dock_rect = Rect(rect.0 + (rect.2 - dock_w) / 2, rect.1 + rect.3 - 28, dock_w, 20);
+    canvas.glass_surface(dock_rect, glass_style(10), theme);
+    let dot_count = 4;
+    let step = (dock_rect.2 - 20) / dot_count;
+    for i in 0..dot_count {
+        let dot = Rect(dock_rect.0 + 12 + i * step, dock_rect.1 + 5, 10, 10);
+        let col = match i {
+            0 => theme.accent,
+            1 => theme.success,
+            2 => theme.warning,
+            _ => theme.secondary,
+        };
+        canvas.rounded_aa(dot, 3, col, 225);
+    }
+
+    canvas.stroke_rounded(rect, radius, 1, theme.border);
+}
+
+pub struct WallpaperTileSpec<'a> {
+    pub id: WidgetId,
+    pub label: &'a str,
+    pub image: &'a crate::wallpaper::WallpaperImage,
+    pub selected: bool,
+    pub state: ControlState,
+}
+
+/// Selectable built-in wallpaper thumbnail tile with caption and focus state.
+pub fn draw_wallpaper_tile(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    rect: Rect,
+    spec: &WallpaperTileSpec<'_>,
+    theme: Theme,
+) {
+    let thumb_h = (rect.3 - 24).max(36);
+    let thumb = Rect(rect.0, rect.1, rect.2, thumb_h);
+    let radius = 8;
+    canvas.wallpaper_preview_rounded(thumb, radius, spec.image);
+    let border_col = if spec.selected {
+        theme.accent
+    } else if spec.state.hovered {
+        theme.text.mix(theme.border, 55)
+    } else {
+        theme.border
+    };
+    canvas.stroke_rounded(thumb, radius, if spec.selected { 2 } else { 1 }, border_col);
+    if spec.state.focused {
+        draw_focus_ring(canvas, thumb, radius, theme);
+    }
+    if spec.selected {
+        let badge = Rect(thumb.0 + thumb.2 - 22, thumb.1 + 6, 16, 16);
+        canvas.rounded_aa(badge, 8, theme.accent, 240);
+        canvas.icon(Rect(badge.0 + 2, badge.1 + 2, 12, 12), UiIcon::Check, theme.on_accent);
+    }
+    canvas.text_centered(
+        Rect(rect.0, thumb.1 + thumb.3 + 4, rect.2, 18),
+        spec.label,
+        if spec.selected {
+            Face::InterfaceSemibold
+        } else {
+            Face::Interface
+        },
+        Metrics::FONT_CAPTION,
+        if spec.selected {
+            theme.text
+        } else {
+            theme.secondary
+        },
+    );
+    a11y.push(A11yNode {
+        id: spec.id,
+        role: Role::Radio,
+        name: spec.label.to_owned(),
+        bounds: rect,
+        focused: spec.state.focused,
+        disabled: spec.state.disabled,
+        checked: Some(spec.selected),
+        invalid: false,
+    });
+}
+
 /// Grouped frosted-glass settings card container for overlays.
 pub fn draw_settings_card(
     canvas: &mut Canvas<'_>,
@@ -4920,7 +5134,7 @@ pub fn draw_settings_card(
 ) {
     let dark = theme.is_dark();
     let tint = if dark {
-        Color(32, 33, 38)
+        Color(36, 36, 36)
     } else {
         Color(250, 250, 253)
     };
@@ -7011,9 +7225,68 @@ mod tests {
 
                 let split = PanelStyle::for_group(appearance, 0x0000_ffff, 0xffff_0000, u32::MAX);
                 assert!(split.theme.is_dark());
-                assert!(split.shadow_alpha > 100);
+                assert_eq!(split.shadow_alpha, 0);
             }
         }
+
+        // Unified bar style keeps identical ink without per-glyph shadows.
+        let bar_light_ink = PanelStyle::for_bar(Appearance::default(), Color(20, 32, 48), true);
+        assert!(bar_light_ink.is_light_ink());
+        assert_eq!(bar_light_ink.shadow_alpha, 0);
+        let bar_dark_ink = PanelStyle::for_bar(Appearance::default(), Color(220, 224, 230), false);
+        assert!(!bar_dark_ink.is_light_ink());
+        assert_eq!(bar_dark_ink.shadow_alpha, 0);
+        let bar_reduced = PanelStyle::for_bar(
+            Appearance {
+                reduced_transparency: true,
+                ..Appearance::default()
+            },
+            Color(20, 32, 48),
+            true,
+        );
+        assert!(!bar_reduced.is_light_ink());
+        assert_eq!(bar_reduced.shadow_alpha, 0);
+
+        // Tinted bar adapts ink contrast to mean wallpaper color and keeps 60% translucent fill.
+        let tinted_dark = PanelStyle::for_tinted_bar(Appearance::default(), Color(20, 32, 48));
+        assert!(tinted_dark.is_light_ink());
+        assert_eq!(tinted_dark.bar_fill, Some((Color(20, 32, 48), 153)));
+
+        let tinted_light = PanelStyle::for_tinted_bar(Appearance::default(), Color(220, 224, 230));
+        assert!(!tinted_light.is_light_ink());
+        assert_eq!(tinted_light.bar_fill, Some((Color(220, 224, 230), 153)));
+
+        // Parity alignment preserves equal left/right padding inside active plates.
+        let plate_odd = panel_item_plate_rect(Rect(10, 0, 31, PANEL_HEIGHT), 16);
+        assert_eq!((plate_odd.2 - 16) % 2, 0);
+        let plate_even = panel_item_plate_rect(Rect(10, 0, 32, PANEL_HEIGHT), 16);
+        assert_eq!((plate_even.2 - 16) % 2, 0);
+
+        // Privacy indicator dot paints with expected color on top-right of icon.
+        let dot_frame = render_offscreen(40, PANEL_HEIGHT, 1, |canvas| {
+            draw_panel_item(
+                canvas,
+                &mut A11yTree::default(),
+                Rect(0, 0, 40, PANEL_HEIGHT),
+                &PanelItemSpec {
+                    id: WidgetId(99),
+                    name: "Control",
+                    label: None,
+                    icon: Some(UiIcon::ControlCenter),
+                    active: false,
+                    label_before_icon: false,
+                    badge_label: false,
+                    bold: false,
+                    dnd: false,
+                    badge_count: 0,
+                    indicator_color: Some(Color(48, 209, 88)),
+                    state: ControlState::default(),
+                },
+                PanelStyle::new(Appearance::default()),
+            );
+        })
+        .unwrap();
+        assert!(dot_frame.pixels.as_chunks::<4>().0.iter().any(|p| p[1] > 180 && p[2] < 90));
     }
 
     #[test]
@@ -7278,10 +7551,7 @@ mod tests {
             let theme = Theme::for_mode(mode);
             let appearance = Appearance {
                 mode,
-                reduced_motion: false,
-                reduced_transparency: false,
-                glass_intensity: 50,
-                colored_window_controls: false,
+                ..Appearance::default()
             };
             let surface = render_offscreen(900, 620, 1, |canvas| {
                 canvas.fill(Rect(0, 0, 900, 620), theme.background);
@@ -7488,10 +7758,8 @@ mod tests {
             let theme = Theme::for_mode(mode);
             let appearance = Appearance {
                 mode,
-                reduced_motion: false,
-                reduced_transparency: false,
                 glass_intensity: 40,
-                colored_window_controls: false,
+                ..Appearance::default()
             };
             let surface = render_offscreen(760, 520, 1, |canvas| {
                 canvas.wallpaper(Rect(0, 0, 760, 520), theme);
@@ -7862,5 +8130,51 @@ mod tests {
         })
         .unwrap();
         assert_eq!((surface.width, surface.height), (48, 48));
+    }
+
+    #[test]
+    fn dark_chrome_and_overlay_surfaces_stay_neutral_gray() {
+        let appearance = Appearance {
+            mode: crate::ThemeMode::Dark,
+            reduced_transparency: true,
+            ..Appearance::default()
+        };
+        let theme = Theme::dark();
+
+        let titlebar = render_offscreen(240, SSD_TITLEBAR_HEIGHT, 1, |canvas| {
+            draw_ssd_titlebar(
+                canvas,
+                &SsdTitlebarSpec {
+                    title: "",
+                    active: true,
+                    maximized: false,
+                    pointer: None,
+                    pressed: false,
+                },
+                appearance,
+            );
+        })
+        .unwrap();
+        let tb_idx = (18 * 240 + 180) * 4;
+        let tb_rgb = (
+            titlebar.pixels[tb_idx + 2],
+            titlebar.pixels[tb_idx + 1],
+            titlebar.pixels[tb_idx],
+        );
+        assert_eq!(tb_rgb, (38, 38, 38));
+
+        let card = render_offscreen(120, 80, 1, |canvas| {
+            canvas.clear_transparent();
+            draw_settings_card(canvas, Rect(0, 0, 120, 80), theme, appearance);
+        })
+        .unwrap();
+        let card_idx = (40 * 120 + 60) * 4;
+        let card_rgb = (
+            card.pixels[card_idx + 2],
+            card.pixels[card_idx + 1],
+            card.pixels[card_idx],
+        );
+        assert_eq!(card_rgb.0, card_rgb.1);
+        assert_eq!(card_rgb.1, card_rgb.2);
     }
 }

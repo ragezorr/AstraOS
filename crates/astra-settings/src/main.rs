@@ -1,5 +1,6 @@
 mod appearance_page;
 mod backend;
+mod menubar_page;
 mod wallpaper_page;
 
 use std::{cell::RefCell, path::PathBuf, process::ExitCode};
@@ -25,8 +26,8 @@ use backend::{
 };
 
 use wallpaper_page::{
-    Change as WallpaperChange, PageHits as WallpaperHits, PageView as WallpaperView, PreviewState,
-    WallpaperPage,
+    Change as WallpaperChange, LoadedState as WallpaperLoadedState, PageHits as WallpaperHits,
+    PageView as WallpaperView, PreviewState, WallpaperPage,
 };
 
 const HEADER: i32 = 54;
@@ -60,6 +61,7 @@ enum Section {
     Appearance,
     Wallpaper,
     Dock,
+    MenuBar,
     Language,
     Display,
     Network,
@@ -67,10 +69,11 @@ enum Section {
 }
 
 impl Section {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Appearance,
         Self::Wallpaper,
         Self::Dock,
+        Self::MenuBar,
         Self::Display,
         Self::Network,
         Self::Sound,
@@ -78,7 +81,10 @@ impl Section {
     ];
 
     fn personalization(self) -> bool {
-        matches!(self, Self::Appearance | Self::Wallpaper | Self::Dock)
+        matches!(
+            self,
+            Self::Appearance | Self::Wallpaper | Self::Dock | Self::MenuBar
+        )
     }
 
     fn id(self) -> WidgetId {
@@ -90,6 +96,7 @@ impl Section {
             Self::Appearance => "settings-nav-appearance",
             Self::Wallpaper => "settings-nav-wallpaper",
             Self::Dock => "settings-nav-dock",
+            Self::MenuBar => "settings-nav-menubar",
             Self::Language => "settings-nav-language",
             Self::Display => "settings-nav-display",
             Self::Network => "settings-nav-network",
@@ -102,6 +109,7 @@ impl Section {
             Self::Appearance => UiIcon::Palette,
             Self::Wallpaper => UiIcon::Image,
             Self::Dock => UiIcon::Dock,
+            Self::MenuBar => UiIcon::ControlCenter,
             Self::Language => UiIcon::Globe,
             Self::Display => UiIcon::Display,
             Self::Network => UiIcon::Wifi,
@@ -114,6 +122,7 @@ impl Section {
             Self::Appearance => Color(128, 92, 255),
             Self::Wallpaper => Color(25, 157, 122),
             Self::Dock => Color(46, 128, 255),
+            Self::MenuBar => Color(98, 118, 146),
             Self::Language => Color(0, 136, 255),
             Self::Display => Color(30, 178, 214),
             Self::Network => Color(10, 132, 255),
@@ -133,15 +142,17 @@ enum OpenMenu {
 enum AppearanceField {
     Light,
     Dark,
+    GlassIntensity,
     WindowButtons,
     Motion,
     Transparency,
 }
 
 impl AppearanceField {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Light,
         Self::Dark,
+        Self::GlassIntensity,
         Self::WindowButtons,
         Self::Motion,
         Self::Transparency,
@@ -149,6 +160,27 @@ impl AppearanceField {
 
     fn id(self) -> WidgetId {
         WidgetId(200 + self as u64)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuBarField {
+    Background,
+    BatteryPercentage,
+    Sound,
+    Input,
+}
+
+impl MenuBarField {
+    const ALL: [Self; 4] = [
+        Self::Background,
+        Self::BatteryPercentage,
+        Self::Sound,
+        Self::Input,
+    ];
+
+    fn id(self) -> WidgetId {
+        WidgetId(240 + self as u64)
     }
 }
 
@@ -163,6 +195,8 @@ struct SettingsHits {
     content_viewport: Rect,
     scroll: ScrollState,
     appearance: Vec<(AppearanceField, Rect)>,
+    menubar: Vec<(MenuBarField, Rect)>,
+    glass_intensity_slider: Option<Rect>,
     wallpaper: WallpaperHits,
     // Dock
     dock_size_slider: Option<Rect>,
@@ -193,6 +227,7 @@ struct SettingsHits {
 struct Cli {
     section: Section,
     theme: Option<ThemeMode>,
+    glass_intensity: Option<u8>,
     locale: Option<String>,
     snapshot: Option<PathBuf>,
     wallpaper_state: Option<PreviewState>,
@@ -203,6 +238,7 @@ fn parse_cli() -> Result<Cli, String> {
     let mut cli = Cli {
         section: Section::Appearance,
         theme: None,
+        glass_intensity: None,
         locale: None,
         snapshot: None,
         wallpaper_state: None,
@@ -218,6 +254,7 @@ fn parse_cli() -> Result<Cli, String> {
                     "appearance" => Section::Appearance,
                     "wallpaper" => Section::Wallpaper,
                     "dock" => Section::Dock,
+                    "menubar" | "menu-bar" => Section::MenuBar,
                     "language" => Section::Language,
                     "display" => Section::Display,
                     "network" => Section::Network,
@@ -233,6 +270,14 @@ fn parse_cli() -> Result<Cli, String> {
                     "light" => ThemeMode::Light,
                     other => return Err(format!("unknown theme: {other}")),
                 });
+                i += 2;
+            }
+            "--glass-intensity" => {
+                let v = args.get(i + 1).ok_or("missing --glass-intensity value")?;
+                let parsed: u8 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --glass-intensity: {v}"))?;
+                cli.glass_intensity = Some(parsed.min(100));
                 i += 2;
             }
             "--locale" => {
@@ -284,6 +329,9 @@ fn main() -> ExitCode {
     let mut appearance = Appearance::current();
     if let Some(m) = cli.theme {
         appearance.mode = m;
+    }
+    if let Some(intensity) = cli.glass_intensity {
+        appearance.glass_intensity = intensity;
     }
     let locale = cli.locale.unwrap_or_else(|| {
         ["LC_ALL", "LC_MESSAGES", "LANG"]
@@ -353,7 +401,11 @@ enum SettingsMsg {
     Audio(AudioState),
     Output(OutputInfo),
     CommandError(String),
-    Wallpaper(std::io::Result<Option<astra_ui::wallpaper::WallpaperImage>>),
+    Wallpaper(std::io::Result<WallpaperLoadedState>),
+    PickerPreview(
+        PathBuf,
+        Option<(astra_ui::wallpaper::WallpaperImage, u32, u32)>,
+    ),
 }
 
 struct SettingsApp {
@@ -369,6 +421,7 @@ struct SettingsApp {
     scroll_offset: i32,
     sidebar_focused: bool,
     appearance_focus: Option<AppearanceField>,
+    menubar_focus: Option<MenuBarField>,
     search: TextInputState,
     search_focused: bool,
     wallpaper: WallpaperPage,
@@ -383,10 +436,15 @@ struct SettingsApp {
     dragging_vol_unmuted: bool,
     dragging_dock_size: bool,
     dragging_dock_mag: bool,
+    dragging_glass_intensity: bool,
 
     motion_anim: SpringValue,
     transp_anim: SpringValue,
     colored_controls_anim: SpringValue,
+    menubar_bg_anim: SpringValue,
+    battery_pct_anim: SpringValue,
+    menubar_sound_anim: SpringValue,
+    menubar_input_anim: SpringValue,
     dock_pos_anim: SpringValue,
     dock_style_anim: SpringValue,
     dock_autohide_anim: SpringValue,
@@ -460,6 +518,7 @@ impl SettingsApp {
             scroll_offset: 0,
             sidebar_focused: false,
             appearance_focus: None,
+            menubar_focus: None,
             search: TextInputState::new("", false),
             search_focused: false,
             wallpaper: WallpaperPage::default(),
@@ -474,6 +533,26 @@ impl SettingsApp {
                 0.0
             }),
             colored_controls_anim: SpringValue::gentle(if appearance.colored_window_controls {
+                1.0
+            } else {
+                0.0
+            }),
+            menubar_bg_anim: SpringValue::gentle(if appearance.menu_bar_background {
+                1.0
+            } else {
+                0.0
+            }),
+            battery_pct_anim: SpringValue::gentle(if appearance.show_battery_percentage {
+                1.0
+            } else {
+                0.0
+            }),
+            menubar_sound_anim: SpringValue::gentle(if appearance.show_menu_bar_sound {
+                1.0
+            } else {
+                0.0
+            }),
+            menubar_input_anim: SpringValue::gentle(if appearance.show_menu_bar_input {
                 1.0
             } else {
                 0.0
@@ -493,6 +572,7 @@ impl SettingsApp {
             dragging_vol_unmuted: false,
             dragging_dock_size: false,
             dragging_dock_mag: false,
+            dragging_glass_intensity: false,
             banner: None,
             open_menu: OpenMenu::None,
             menu: MenuState::default(),
@@ -533,6 +613,7 @@ impl SettingsApp {
             self.banner = None;
             self.scroll_offset = 0;
             self.appearance_focus = None;
+            self.menubar_focus = None;
             self.section = section;
         }
         match section {
@@ -547,20 +628,43 @@ impl SettingsApp {
             Section::Display => self.refresh_output_async(),
             Section::Network => self.refresh_network_async(),
             Section::Sound => self.refresh_audio_async(),
-            Section::Appearance | Section::Language => {}
+            Section::Appearance | Section::MenuBar | Section::Language => {}
         }
     }
 
     fn wallpaper_change(&mut self, change: Option<WallpaperChange>) {
-        let Some(change) = change else {
+        if let Some(change) = change {
+            if let Some(tx) = self.tx.clone() {
+                std::thread::spawn(move || {
+                    let _ = tx.send(SettingsMsg::Wallpaper(change.run()));
+                });
+            } else {
+                self.wallpaper.finish(change.run());
+            }
+        }
+        self.maybe_load_picker_preview();
+    }
+
+    fn maybe_load_picker_preview(&mut self) {
+        let Some(path) = self.wallpaper.pending_picker_preview() else {
             return;
+        };
+        let load = |path: &PathBuf| {
+            astra_ui::wallpaper::WallpaperImage::load(path)
+                .ok()
+                .map(|image| {
+                    let (w, h) = image.size();
+                    (image.thumbnail(), w, h)
+                })
         };
         if let Some(tx) = self.tx.clone() {
             std::thread::spawn(move || {
-                let _ = tx.send(SettingsMsg::Wallpaper(change.run()));
+                let preview = load(&path);
+                let _ = tx.send(SettingsMsg::PickerPreview(path, preview));
             });
         } else {
-            self.wallpaper.finish(change.run());
+            let preview = load(&path);
+            self.wallpaper.finish_picker_preview(path, preview);
         }
     }
 
@@ -643,6 +747,10 @@ impl SettingsApp {
             || self.motion_anim.is_active()
             || self.transp_anim.is_active()
             || self.colored_controls_anim.is_active()
+            || self.menubar_bg_anim.is_active()
+            || self.battery_pct_anim.is_active()
+            || self.menubar_sound_anim.is_active()
+            || self.menubar_input_anim.is_active()
             || self.dock_pos_anim.is_active()
             || self.dock_style_anim.is_active()
             || self.dock_autohide_anim.is_active()
@@ -689,6 +797,7 @@ impl SettingsApp {
                 }
                 self.appearance.mode = mode;
             }
+            AppearanceField::GlassIntensity => return Action::Redraw,
             AppearanceField::WindowButtons => {
                 self.appearance.colored_window_controls = !self.appearance.colored_window_controls;
                 self.colored_controls_anim.set_target(
@@ -715,6 +824,41 @@ impl SettingsApp {
         self.action_for_state()
     }
 
+    fn activate_menubar(&mut self, field: MenuBarField) -> Action {
+        match field {
+            MenuBarField::Background => {
+                self.appearance.menu_bar_background = !self.appearance.menu_bar_background;
+                self.menubar_bg_anim.set_target(
+                    f32::from(u8::from(self.appearance.menu_bar_background)),
+                    self.appearance.reduced_motion,
+                );
+            }
+            MenuBarField::BatteryPercentage => {
+                self.appearance.show_battery_percentage = !self.appearance.show_battery_percentage;
+                self.battery_pct_anim.set_target(
+                    f32::from(u8::from(self.appearance.show_battery_percentage)),
+                    self.appearance.reduced_motion,
+                );
+            }
+            MenuBarField::Sound => {
+                self.appearance.show_menu_bar_sound = !self.appearance.show_menu_bar_sound;
+                self.menubar_sound_anim.set_target(
+                    f32::from(u8::from(self.appearance.show_menu_bar_sound)),
+                    self.appearance.reduced_motion,
+                );
+            }
+            MenuBarField::Input => {
+                self.appearance.show_menu_bar_input = !self.appearance.show_menu_bar_input;
+                self.menubar_input_anim.set_target(
+                    f32::from(u8::from(self.appearance.show_menu_bar_input)),
+                    self.appearance.reduced_motion,
+                );
+            }
+        }
+        self.save_appearance();
+        self.action_for_state()
+    }
+
     fn network_devices_height(&self) -> i32 {
         16 + DEVICE_ROW * self.network.devices.len().max(1) as i32
     }
@@ -722,8 +866,13 @@ impl SettingsApp {
     fn content_height(&self) -> i32 {
         let page = match self.section {
             Section::Appearance => appearance_page::HEIGHT,
-            Section::Wallpaper => 0,
+            Section::Wallpaper => {
+                let sidebar_w = (self.size.0 / 4 + 12).clamp(192, 252);
+                let main_w = (self.size.0 - sidebar_w - 1 - 2 * CONTENT_PADDING).max(200);
+                self.wallpaper.content_height(main_w)
+            }
             Section::Dock => DOCK_HEIGHT,
+            Section::MenuBar => menubar_page::HEIGHT,
             Section::Language => LANGUAGE_HEIGHT,
             Section::Display => DISPLAY_HEIGHT,
             Section::Network if self.network.available => {
@@ -981,7 +1130,58 @@ impl SettingsApp {
                         return self.activate_appearance(field);
                     }
                 }
+                Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End
+                    if self.appearance_focus == Some(AppearanceField::GlassIntensity)
+                        && !self.appearance.reduced_transparency =>
+                {
+                    let cur = f32::from(self.appearance.glass_intensity.min(100)) / 100.0;
+                    if let Some(next) = slider_key_step(cur, key.keysym, 0.05) {
+                        let intensity = (next * 100.0).round().clamp(0.0, 100.0) as u8;
+                        if intensity != self.appearance.glass_intensity {
+                            self.appearance.glass_intensity = intensity;
+                            self.save_appearance();
+                        }
+                        return self.action_for_state();
+                    }
+                }
                 Keysym::Escape if self.appearance_focus.take().is_some() => return Action::Redraw,
+                _ => {}
+            }
+        }
+
+        if self.section == Section::MenuBar && !self.search_focused {
+            let fields = MenuBarField::ALL;
+            match key.keysym {
+                Keysym::Tab | Keysym::ISO_Left_Tab => {
+                    let backward = mods.shift || key.keysym == Keysym::ISO_Left_Tab;
+                    let current = fields
+                        .iter()
+                        .position(|field| Some(*field) == self.menubar_focus);
+                    let next = match (current, backward) {
+                        (Some(index), false) => (index + 1) % fields.len(),
+                        (Some(index), true) => (index + fields.len() - 1) % fields.len(),
+                        (None, false) => 0,
+                        (None, true) => fields.len() - 1,
+                    };
+                    self.menubar_focus = Some(fields[next]);
+                    self.sidebar_focused = false;
+                    let hits = self.hits.borrow();
+                    if let Some((_, rect)) =
+                        hits.menubar.iter().find(|(field, _)| *field == fields[next])
+                    {
+                        let mut scroll = hits.scroll;
+                        let top = rect.1 - hits.content_viewport.1 + scroll.offset;
+                        scroll.scroll_to_reveal(top - 4, rect.3 + 8);
+                        self.scroll_offset = scroll.offset;
+                    }
+                    return Action::Redraw;
+                }
+                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                    if let Some(field) = self.menubar_focus {
+                        return self.activate_menubar(field);
+                    }
+                }
+                Keysym::Escape if self.menubar_focus.take().is_some() => return Action::Redraw,
                 _ => {}
             }
         }
@@ -1057,6 +1257,14 @@ impl SettingsApp {
                     self.menu.set_highlighted(hit, reduced);
                     return self.action_for_state();
                 }
+                if self.dragging_glass_intensity
+                    && let Some(sr) = h.glass_intensity_slider
+                {
+                    let val = (slider_value_from_x(sr, x) * 100.0).round().clamp(0.0, 100.0) as u8;
+                    if val != self.appearance.glass_intensity {
+                        self.appearance.glass_intensity = val;
+                    }
+                }
                 if self.dragging_dock_size
                     && let Some(sr) = h.dock_size_slider
                 {
@@ -1090,6 +1298,10 @@ impl SettingsApp {
                 self.action_for_state()
             }
             Pointer::Release => {
+                if self.dragging_glass_intensity {
+                    self.dragging_glass_intensity = false;
+                    self.save_appearance();
+                }
                 if self.dragging_dock_size {
                     self.dragging_dock_size = false;
                     self.save_dock();
@@ -1140,6 +1352,7 @@ impl SettingsApp {
                 }
                 self.sidebar_focused = false;
                 self.appearance_focus = None;
+                self.menubar_focus = None;
                 if h.search_field.contains(x, y) {
                     self.search_focused = true;
                     return Action::Redraw;
@@ -1170,9 +1383,26 @@ impl SettingsApp {
                 }
 
                 // Section-specific controls
+                if let Some(sr) = h.glass_intensity_slider
+                    && sr.contains(x, y)
+                    && !self.appearance.reduced_transparency
+                {
+                    self.dragging_glass_intensity = true;
+                    self.appearance_focus = Some(AppearanceField::GlassIntensity);
+                    let val = (slider_value_from_x(sr, x) * 100.0).round().clamp(0.0, 100.0) as u8;
+                    if val != self.appearance.glass_intensity {
+                        self.appearance.glass_intensity = val;
+                        self.save_appearance();
+                    }
+                    return self.action_for_state();
+                }
                 if let Some((field, _)) = h.appearance.iter().find(|(_, rect)| rect.contains(x, y))
                 {
                     return self.activate_appearance(*field);
+                }
+                if let Some((field, _)) = h.menubar.iter().find(|(_, rect)| rect.contains(x, y)) {
+                    self.menubar_focus = Some(*field);
+                    return self.activate_menubar(*field);
                 }
                 if let Some(sr) = h.dock_size_slider
                     && sr.contains(x, y)
@@ -1431,6 +1661,11 @@ impl App for SettingsApp {
                 }
                 SettingsMsg::Wallpaper(result) => {
                     self.wallpaper.finish(result);
+                    self.maybe_load_picker_preview();
+                    Action::Redraw
+                }
+                SettingsMsg::PickerPreview(path, preview) => {
+                    self.wallpaper.finish_picker_preview(path, preview);
                     Action::Redraw
                 }
                 SettingsMsg::CommandError(err) => {
@@ -1469,6 +1704,22 @@ impl App for SettingsApp {
                     if a.colored_window_controls { 1.0 } else { 0.0 },
                     a.reduced_motion,
                 );
+                self.menubar_bg_anim.set_target(
+                    if a.menu_bar_background { 1.0 } else { 0.0 },
+                    a.reduced_motion,
+                );
+                self.battery_pct_anim.set_target(
+                    if a.show_battery_percentage { 1.0 } else { 0.0 },
+                    a.reduced_motion,
+                );
+                self.menubar_sound_anim.set_target(
+                    if a.show_menu_bar_sound { 1.0 } else { 0.0 },
+                    a.reduced_motion,
+                );
+                self.menubar_input_anim.set_target(
+                    if a.show_menu_bar_input { 1.0 } else { 0.0 },
+                    a.reduced_motion,
+                );
                 self.action_for_state()
             }
             Event::Key(k, mods) => self.handle_key(k, mods),
@@ -1493,6 +1744,30 @@ impl App for SettingsApp {
                         } else {
                             0.0
                         });
+                    self.menubar_bg_anim
+                        .snap(if self.appearance.menu_bar_background {
+                            1.0
+                        } else {
+                            0.0
+                        });
+                    self.battery_pct_anim
+                        .snap(if self.appearance.show_battery_percentage {
+                            1.0
+                        } else {
+                            0.0
+                        });
+                    self.menubar_sound_anim
+                        .snap(if self.appearance.show_menu_bar_sound {
+                            1.0
+                        } else {
+                            0.0
+                        });
+                    self.menubar_input_anim
+                        .snap(if self.appearance.show_menu_bar_input {
+                            1.0
+                        } else {
+                            0.0
+                        });
                     self.sync_dock_springs();
                     self.wifi_anim
                         .snap(if self.network.wifi_enabled { 1.0 } else { 0.0 });
@@ -1504,6 +1779,10 @@ impl App for SettingsApp {
                 self.motion_anim.advance(dt);
                 self.transp_anim.advance(dt);
                 self.colored_controls_anim.advance(dt);
+                self.menubar_bg_anim.advance(dt);
+                self.battery_pct_anim.advance(dt);
+                self.menubar_sound_anim.advance(dt);
+                self.menubar_input_anim.advance(dt);
                 self.dock_pos_anim.advance(dt);
                 self.dock_style_anim.advance(dt);
                 self.dock_autohide_anim.advance(dt);
@@ -1806,6 +2085,9 @@ impl SettingsApp {
             }
             Section::Appearance => {
                 self.draw_appearance(canvas, a11y, hits, Rect(main_x, y, main_w, 0));
+            }
+            Section::MenuBar => {
+                self.draw_menubar(canvas, a11y, hits, Rect(main_x, y, main_w, 0));
             }
             Section::Dock => {
                 let card = Rect(main_x, y, main_w, 276);
@@ -2569,10 +2851,7 @@ mod tests {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let appearance = Appearance {
                 mode,
-                reduced_motion: false,
-                reduced_transparency: false,
-                glass_intensity: 50,
-                colored_window_controls: false,
+                ..Appearance::default()
             };
             for locale in ["en", "uk", "ru"] {
                 let mut app = SettingsApp::new(appearance, locale);

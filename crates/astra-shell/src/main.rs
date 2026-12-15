@@ -291,6 +291,7 @@ fn main() -> ExitCode {
 enum LockMsg {
     Clock(SessionClock),
     AuthResult(bool),
+    Wallpaper(Option<astra_ui::wallpaper::WallpaperImage>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -318,6 +319,7 @@ struct LockApp {
     checking: bool,
     error: Option<String>,
     mock_password: Option<String>,
+    wallpaper: Option<astra_ui::wallpaper::WallpaperImage>,
     tx: channel::Sender<LockMsg>,
     open_menu: LockMenu,
     menu: MenuState,
@@ -364,6 +366,7 @@ impl LockApp {
             checking: false,
             error: None,
             mock_password,
+            wallpaper: None,
             tx,
             open_menu: LockMenu::None,
             menu: MenuState::default(),
@@ -506,6 +509,10 @@ impl App for LockApp {
             }
             Event::Message(LockMsg::Clock(clock)) => {
                 self.clock = clock;
+                Action::Redraw
+            }
+            Event::Message(LockMsg::Wallpaper(wallpaper)) => {
+                self.wallpaper = wallpaper;
                 Action::Redraw
             }
             Event::Message(LockMsg::AuthResult(ok)) => {
@@ -699,6 +706,7 @@ impl App for LockApp {
                 poweroff: &self.messages.get("shell-poweroff"),
                 busy: self.checking,
                 pointer: self.pointer,
+                wallpaper: self.wallpaper.as_ref(),
             },
             theme,
             appearance,
@@ -731,8 +739,9 @@ fn run_lock_screen(
     snapshot: Option<PathBuf>,
 ) -> ExitCode {
     let (tx, rx) = channel::channel();
-    let app = LockApp::new(appearance, locale, mock_password, tx);
+    let mut app = LockApp::new(appearance, locale, mock_password, tx);
     if let Some(path) = snapshot {
+        app.wallpaper = astra_ui::wallpaper::load_for_size(1280, 800).ok().flatten();
         let surface = match render_offscreen(1280, 800, 1, |c| app.draw(c)) {
             Ok(s) => s,
             Err(err) => {
@@ -743,6 +752,11 @@ fn run_lock_screen(
         let _ = surface.save_png(&path);
         return ExitCode::SUCCESS;
     }
+    let wp_tx = app.tx.clone();
+    std::thread::spawn(move || {
+        let img = astra_ui::wallpaper::load_for_size(1280, 800).ok().flatten();
+        let _ = wp_tx.send(LockMsg::Wallpaper(img));
+    });
     SessionClock::watch(app.tx.clone(), LockMsg::Clock);
     match run_lock(app, rx) {
         Ok(()) => ExitCode::SUCCESS,
@@ -815,10 +829,7 @@ mod tests {
         for mode in [ThemeMode::Light, ThemeMode::Dark] {
             let appearance = Appearance {
                 mode,
-                reduced_motion: false,
-                reduced_transparency: false,
-                glass_intensity: 50,
-                colored_window_controls: false,
+                ..Appearance::default()
             };
             for locale in ["en", "uk", "ru"] {
                 let launcher = launcher::LauncherApp::new(appearance, locale, true, true);

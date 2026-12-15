@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use astra_ui::wallpaper::{self, WallpaperImage};
+use astra_ui::wallpaper::{self, ConfiguredWallpaper, WallpaperImage};
 use smithay::{
     backend::{
         allocator::Fourcc,
@@ -130,8 +130,13 @@ impl DesktopWallpaper {
         let sender = sender.clone();
         self.loading = true;
         std::thread::spawn(move || {
-            let result = wallpaper::configured_image(&path)
-                .map(|image| image.map(WallpaperBuffer::from_image));
+            let result = wallpaper::configured_wallpaper(&path).map(|configured| match configured {
+                ConfiguredWallpaper::Default => None,
+                ConfiguredWallpaper::Preset(preset) => {
+                    Some(WallpaperBuffer::from_image(preset.render(1280, 800)))
+                }
+                ConfiguredWallpaper::Custom(image) => Some(WallpaperBuffer::from_image(image)),
+            });
             let _ = sender.send(result);
         });
     }

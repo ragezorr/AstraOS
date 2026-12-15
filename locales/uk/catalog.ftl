@@ -87,3 +87,4 @@ catalog-next = Далі
 catalog-preview-error = Перегляд недоступний
 catalog-preview-loading = Завантаження перегляду…
 catalog-render-stopped = Обробник перегляду зупинився
+catalog-state-glass-tinted = Щільне скло

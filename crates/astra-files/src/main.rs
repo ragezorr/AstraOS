@@ -3314,10 +3314,7 @@ mod tests {
                     tmp.path().to_path_buf(),
                     Appearance {
                         mode,
-                        reduced_motion: false,
-                        reduced_transparency: false,
-                        glass_intensity: 50,
-                        colored_window_controls: false,
+                        ..Appearance::default()
                     },
                     Messages::new(locale),
                     tx,

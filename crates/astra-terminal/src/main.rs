@@ -1265,10 +1265,7 @@ mod tests {
                     Some(PathBuf::from("/home/user/Документи")),
                     Appearance {
                         mode,
-                        reduced_motion: false,
-                        reduced_transparency: false,
-                        glass_intensity: 50,
-                        colored_window_controls: false,
+                        ..Appearance::default()
                     },
                     Labels::for_locale(locale),
                 );

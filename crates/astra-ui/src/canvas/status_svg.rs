@@ -111,11 +111,15 @@ fn draw_battery_level(
     charging: bool,
     ink: Color,
 ) {
+    const W: i32 = 26;
+    const H: i32 = 16;
+    let scale = canvas.scale;
+    let pw = (W * scale) as usize;
+    let ph = (H * scale) as usize;
+    let mut pill_buf = vec![0u8; pw * ph * 4];
+    let mut digit_buf = vec![0u8; pw * ph * 4];
+
     let dark_ink = ink.relative_luminance() < 0.2;
-    let body = Rect(cx - 15, cy - 7, 27, 14);
-    let inside = body.inset(1, 1);
-    let track = body.inset(2, 2);
-    let terminal = Rect(body.0 + body.2 + 1, cy - 2, 2, 4);
     let low = !charging && percent <= 15;
     let accent_red = if dark_ink {
         Color(215, 42, 54)
@@ -127,52 +131,105 @@ fn draw_battery_level(
     } else {
         Color(48, 209, 88)
     };
-    let border_color = if low { accent_red } else { ink };
-    let (fill_color, fill_alpha) = if charging {
-        (accent_green, if dark_ink { 92 } else { 104 })
+    let track_color = if low { accent_red } else { ink };
+    let track_alpha = if low { 112 } else { 98 };
+    let fill_color = if charging {
+        accent_green
     } else if low {
-        (accent_red, if dark_ink { 96 } else { 112 })
-    } else {
-        (ink, if dark_ink { 54 } else { 68 })
-    };
-    let text_color = if low { accent_red } else { ink };
-    let bolt_color = if charging {
-        if dark_ink {
-            Color(18, 128, 64)
-        } else {
-            Color(74, 224, 114)
-        }
+        accent_red
     } else {
         ink
     };
 
-    // Subtle translucent shell interior plus crisp border and terminal cap.
-    canvas.alpha_rounded(inside, 3, border_color, if low { 26 } else { 18 });
-    canvas.alpha_stroke_rounded(body, 4, 1, border_color, 210);
-    canvas.alpha_rounded(terminal, 1, border_color, 185);
-
-    let fill_width = (track.2 * i32::from(percent) + 50) / 100;
-    if fill_width > 0 {
-        let filled = Rect(track.0, track.1, fill_width, track.3);
-        canvas.with_clip(filled, |canvas| {
-            canvas.alpha_rounded(track, 2, fill_color, fill_alpha);
-        });
+    let body = Rect(1, 2, 21, 12);
+    let terminal = Rect(23, 6, 2, 4);
+    {
+        let mut pill = Canvas::new(
+            &mut pill_buf,
+            canvas.fonts,
+            canvas.scratch,
+            pw as i32,
+            ph as i32,
+            scale,
+        );
+        pill.alpha_rounded(body, 4, track_color, track_alpha);
+        pill.alpha_rounded(terminal, 1, track_color, 122);
+        let fill_width = (body.2 * i32::from(percent) + 50) / 100;
+        if fill_width > 0 {
+            let filled = Rect(body.0, body.1, fill_width, body.3);
+            pill.with_clip(filled, |pill| {
+                pill.rounded(body, 4, fill_color);
+            });
+        }
     }
 
-    let number = percent.to_string();
-    let label = Rect(
-        body.0,
-        body.1,
-        body.2 - if charging { 7 } else { 0 },
-        body.3,
-    );
-    canvas.text_centered(label, &number, Face::InterfaceSemibold, 10, text_color);
-    if charging {
-        let x = (body.0 + body.2 - 7) as f32;
-        let y = cy as f32;
-        canvas.capsule_line_aa(x + 1.0, y - 3.0, x - 0.5, y + 0.25, 1.15, bolt_color, 255);
-        canvas.capsule_line_aa(x - 0.5, y + 0.25, x + 2.0, y + 0.25, 1.15, bolt_color, 255);
-        canvas.capsule_line_aa(x + 2.0, y + 0.25, x + 0.5, y + 3.5, 1.15, bolt_color, 255);
+    {
+        let number = percent.to_string();
+        let font_size = if percent >= 100 { 9 } else { 10 };
+        let mut digits = Canvas::new(
+            &mut digit_buf,
+            canvas.fonts,
+            canvas.scratch,
+            pw as i32,
+            ph as i32,
+            scale,
+        );
+        digits.text_centered(
+            body,
+            &number,
+            Face::InterfaceSemibold,
+            font_size,
+            Color(255, 255, 255),
+        );
+    }
+
+    let left = (cx - W / 2) * scale;
+    let top = (cy - H / 2) * scale;
+    let Rect(x0, y0, cw, ch) = canvas.clip.intersection(Rect(left, top, pw as i32, ph as i32));
+    if cw == 0 || ch == 0 {
+        return;
+    }
+    let contrast_tint = if dark_ink {
+        Color(255, 255, 255)
+    } else {
+        Color(12, 16, 22)
+    };
+    for py in y0..y0 + ch {
+        let sy = (py - top) as usize;
+        let dst_row = (py * canvas.width) as usize;
+        let src_row = sy * pw;
+        for px in x0..x0 + cw {
+            let sx = (px - left) as usize;
+            let si = (src_row + sx) * 4;
+            let pa = u16::from(pill_buf[si + 3]);
+            let da = u16::from(digit_buf[si + 3]);
+            if pa == 0 && da == 0 {
+                continue;
+            }
+            let keep = 255 - da;
+            let pa_k = (pa * keep + 127) / 255;
+            if pa_k > 0 {
+                let pb = ((u16::from(pill_buf[si]) * keep + 127) / 255).min(255);
+                let pg = ((u16::from(pill_buf[si + 1]) * keep + 127) / 255).min(255);
+                let pr = ((u16::from(pill_buf[si + 2]) * keep + 127) / 255).min(255);
+                let inv = 255 - pa_k;
+                let di = (dst_row + px as usize) * 4;
+                canvas.pixels[di] =
+                    (((u16::from(canvas.pixels[di]) * inv + 127) / 255) + pb).min(255) as u8;
+                canvas.pixels[di + 1] =
+                    (((u16::from(canvas.pixels[di + 1]) * inv + 127) / 255) + pg).min(255) as u8;
+                canvas.pixels[di + 2] =
+                    (((u16::from(canvas.pixels[di + 2]) * inv + 127) / 255) + pr).min(255) as u8;
+                canvas.pixels[di + 3] =
+                    ((u16::from(canvas.pixels[di + 3]) * inv + 255 * pa_k + 127) / 255) as u8;
+            }
+            if da > 0 {
+                let tint_a = ((da * 110 + 127) / 255) as u8;
+                if tint_a > 0 {
+                    canvas.alpha_fill_scaled(px, py, 1, 1, contrast_tint, tint_a);
+                }
+            }
+        }
     }
 }
 
@@ -429,10 +486,10 @@ mod tests {
         for ink in [Color(24, 24, 27), Color(255, 255, 255)] {
             for scale in [1, 2] {
                 let draw = |percent, charging| {
-                    crate::render_offscreen(32, 20, scale, |canvas| {
+                    crate::render_offscreen(26, 16, scale, |canvas| {
                         canvas.clear_transparent();
                         canvas.icon(
-                            Rect(0, 0, 32, 20),
+                            Rect(0, 0, 26, 16),
                             UiIcon::BatteryWithLevel(percent, charging),
                             ink,
                         );
@@ -446,24 +503,29 @@ mod tests {
                 let is_inside_body = |i: usize| {
                     let x = i as i32 % full.width;
                     let y = i as i32 / full.width;
-                    (4 * scale..24 * scale).contains(&x) && (6 * scale..14 * scale).contains(&y)
+                    (3 * scale..20 * scale).contains(&x) && (4 * scale..12 * scale).contains(&y)
                 };
-                // Full battery keeps translucent fill so digits remain crisp and single-colored.
-                assert!(full.pixels.as_chunks::<4>().0.iter().enumerate().any(
+                // Solid full battery fills opaque ink while knocked-out digits cut translucent contrast pixels.
+                let solid_pill = full.pixels.as_chunks::<4>().0.iter().enumerate().any(
                     |(i, pixel)| {
                         is_inside_body(i)
                             && pixel[3] == 255
-                            && pixel[0].abs_diff(ink.2) <= 12
-                            && pixel[2].abs_diff(ink.0) <= 12
-                    }
-                ));
-                let center = ((10 * scale * empty.width) + 6 * scale) as usize * 4;
-                assert!(empty.pixels[center + 3] < full.pixels[center + 3]);
-                // Low battery tints the outline red.
-                let border_px = ((3 * scale * low.width) + 12 * scale) as usize * 4;
-                assert!(low.pixels[border_px + 2] > low.pixels[border_px + 1] + 80);
+                            && pixel[0].abs_diff(ink.2) <= 4
+                            && pixel[2].abs_diff(ink.0) <= 4
+                    },
+                );
+                let knockout_digit = full.pixels.as_chunks::<4>().0.iter().enumerate().any(
+                    |(i, pixel)| is_inside_body(i) && pixel[3] < 160,
+                );
+                assert!(solid_pill && knockout_digit);
+
+                let solid_left = ((8 * scale * empty.width) + 3 * scale) as usize * 4;
+                assert!(empty.pixels[solid_left + 3] < full.pixels[solid_left + 3]);
+                // Low battery (12%) tints the charged left slice red.
+                let low_px = ((8 * scale * low.width) + 2 * scale) as usize * 4;
+                assert!(low.pixels[low_px + 2] > low.pixels[low_px + 1] + 80);
                 assert_ne!(full.pixels, charging.pixels);
-                assert_eq!(full.width, 32 * scale);
+                assert_eq!(full.width, 26 * scale);
             }
         }
     }

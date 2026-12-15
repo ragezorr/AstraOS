@@ -6,11 +6,11 @@
     </mask>
   </defs>
   <g id="shell">
-    <rect x="0.8" y="2.4" width="20.0" height="11.2" rx="3.1" opacity="0.40" mask="url(#bolt-cutout)"/>
-    <path d="M21.85 5.95h.35c.65 0 1.15.52 1.15 1.15v1.8c0 .63-.5 1.15-1.15 1.15h-.35V5.95Z" opacity="0.48"/>
+    <rect x="0.6" y="2.2" width="20.4" height="11.6" rx="3.7" opacity="0.38" mask="url(#bolt-cutout)"/>
+    <path d="M21.9 5.8h.3c.65 0 1.15.5 1.15 1.15v2.1c0 .65-.5 1.15-1.15 1.15h-.3V5.8Z" opacity="0.48"/>
   </g>
   <g id="charge">
-    <rect x="0.8" y="2.4" width="20.0" height="11.2" rx="3.1" mask="url(#bolt-cutout)"/>
+    <rect x="0.6" y="2.2" width="20.4" height="11.6" rx="3.7" mask="url(#bolt-cutout)"/>
   </g>
   <g id="bolt">
     <path d="M12.35 1.05 7.05 8.45h3.25l-.95 6.5 5.3-7.4h-3.25Z" stroke="currentColor" stroke-width="0.35" stroke-linejoin="round"/>

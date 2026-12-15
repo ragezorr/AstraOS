@@ -816,6 +816,7 @@ impl App for GreeterApp {
                 poweroff: &self.messages.get("greeter-btn-poweroff"),
                 busy: self.signing_in,
                 pointer: self.pointer,
+                wallpaper: None,
             },
             theme,
             appearance,

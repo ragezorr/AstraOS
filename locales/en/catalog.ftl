@@ -87,3 +87,4 @@ catalog-next = Next
 catalog-preview-error = Preview unavailable
 catalog-preview-loading = Loading preview…
 catalog-render-stopped = The preview renderer stopped
+catalog-state-glass-tinted = Tinted glass

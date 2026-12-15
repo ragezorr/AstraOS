@@ -211,10 +211,7 @@ impl CatalogApp {
         let theme = Theme::for_mode(mode);
         let appearance = Appearance {
             mode,
-            reduced_motion: false,
-            reduced_transparency: false,
-            glass_intensity: 50,
-            colored_window_controls: false,
+            ..Appearance::default()
         };
         let mut focus = FocusManager::default();
         for id in [
@@ -2170,6 +2167,7 @@ fn render_session_screen_catalog(
                 poweroff: &messages.get("greeter-btn-poweroff"),
                 busy,
                 pointer: None,
+                wallpaper: None,
             },
             theme,
             appearance,
@@ -2342,17 +2340,14 @@ fn render_panel_catalog(
                 reduced_transparency,
                 ..Appearance::default()
             };
-            let left_style = if left_bg != right_bg {
-                PanelStyle::for_group(appearance, 0x0000_ffff, 0xffff_0000, 0x0000_00ff)
-            } else {
-                PanelStyle::for_backdrop(appearance, left_bg.relative_luminance() > 0.30, 0)
-            };
-            let right_style = if left_bg != right_bg {
-                PanelStyle::for_group(appearance, 0x0000_ffff, 0xffff_0000, u32::MAX)
-            } else {
-                left_style
-            };
-            left_style.draw_background(canvas, row);
+            let mean = Color(
+                ((u16::from(left_bg.0) + u16::from(right_bg.0)) / 2) as u8,
+                ((u16::from(left_bg.1) + u16::from(right_bg.1)) / 2) as u8,
+                ((u16::from(left_bg.2) + u16::from(right_bg.2)) / 2) as u8,
+            );
+            let prefers_white = 1.05 / (mean.relative_luminance() + 0.05) >= 3.0;
+            let bar_style = PanelStyle::for_bar(appearance, mean, prefers_white);
+            bar_style.draw_background(canvas, row);
             let mut x = row.0 + Metrics::SPACE_SM;
             type PanelPreviewItem<'a> =
                 (Option<&'a str>, Option<UiIcon>, bool, bool, bool, ControlState);
@@ -2455,7 +2450,6 @@ fn render_panel_catalog(
             for (i, (label, icon, active, badge_label, bold, state)) in specs.into_iter().enumerate() {
                 let width =
                     astra_ui::panel_item_width_full(canvas, label, icon, badge_label, bold, false, 0);
-                let item_style = if i < 2 { left_style } else { right_style };
                 draw_panel_item(
                     canvas,
                     &mut a11y,
@@ -2471,9 +2465,10 @@ fn render_panel_catalog(
                         bold,
                         dnd: false,
                         badge_count: 0,
+                        indicator_color: None,
                         state,
                     },
-                    item_style,
+                    bar_style,
                 );
                 x += width + PanelStyle::STATUS_GAP;
             }
@@ -2506,9 +2501,10 @@ fn render_panel_catalog(
                     bold: false,
                     dnd,
                     badge_count,
+                    indicator_color: None,
                     state: ControlState::default(),
                 },
-                right_style,
+                bar_style,
             );
         }
     })
@@ -2593,10 +2589,7 @@ fn render_stage4_catalog(
     let theme = Theme::for_mode(mode);
     let appearance = Appearance {
         mode,
-        reduced_motion: false,
-        reduced_transparency: false,
-        glass_intensity: 50,
-        colored_window_controls: false,
+        ..Appearance::default()
     };
     let (home_lbl, docs_lbl, trash_lbl, vol_lbl, sheet_lbl, new_tab_lbl) = match locale {
         "uk" => (
