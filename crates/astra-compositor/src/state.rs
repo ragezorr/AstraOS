@@ -999,6 +999,17 @@ impl Astra {
         if let Some((wl, loc, _)) = self.layer_surface_under(pos, &[Layer::Overlay, Layer::Top]) {
             return Some((wl, loc));
         }
+        for window in self.space.elements().rev() {
+            let Some(loc) = self.space.element_location(window) else {
+                continue;
+            };
+            let render_loc = loc - window.geometry().loc;
+            if let Some((s, p)) =
+                window.surface_under(pos - render_loc.to_f64(), WindowSurfaceType::POPUP)
+            {
+                return Some((s, (p + render_loc).to_f64()));
+            }
+        }
         if let Some(hit) = self
             .space
             .element_under(pos)
@@ -1012,6 +1023,40 @@ impl Astra {
         }
         self.layer_surface_under(pos, &[Layer::Bottom, Layer::Background])
             .map(|(wl, loc, _)| (wl, loc))
+    }
+
+    pub fn dismiss_active_popups(&mut self) {
+        let mut roots: Vec<WlSurface> = self
+            .space
+            .elements()
+            .filter_map(|w| w.toplevel().map(|t| t.wl_surface().clone()))
+            .collect();
+        for output in self.space.outputs() {
+            let map = layer_map_for_output(output);
+            for layer in map.layers() {
+                roots.push(layer.wl_surface().clone());
+            }
+        }
+        for root in roots {
+            let popups: Vec<smithay::desktop::PopupKind> =
+                PopupManager::popups_for_surface(&root)
+                    .map(|(p, _)| p)
+                    .collect();
+            for popup in popups {
+                let _ = PopupManager::dismiss_popup(&root, &popup);
+            }
+        }
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(pointer) = self.seat.get_pointer()
+            && pointer.is_grabbed()
+        {
+            pointer.unset_grab(self, serial, 0);
+        }
+        if let Some(keyboard) = self.seat.get_keyboard()
+            && keyboard.is_grabbed()
+        {
+            keyboard.unset_grab(self);
+        }
     }
 }
 
@@ -1302,6 +1347,25 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
         } else if let Some(app) = trimmed.strip_prefix("activate-dock ") {
             if !state.greeter_mode && !state.lock_active {
                 let _ = writeln!(stream, "{}", state.activate_dock_app(app));
+            }
+        } else if let Some(app) = trimmed.strip_prefix("dock-windows ") {
+            if !state.greeter_mode && !state.lock_active {
+                let _ = stream.write_all(state.dock_windows(app).as_bytes());
+            }
+        } else if let Some(raw_id) = trimmed.strip_prefix("focus-dock-window ") {
+            if !state.greeter_mode
+                && !state.lock_active
+                && let Ok(id) = raw_id.trim().parse::<u64>()
+            {
+                state.focus_dock_window(id);
+            }
+        } else if let Some(app) = trimmed.strip_prefix("show-all-dock ") {
+            if !state.greeter_mode && !state.lock_active {
+                state.show_all_dock_windows(app);
+            }
+        } else if let Some(app) = trimmed.strip_prefix("hide-dock ") {
+            if !state.greeter_mode && !state.lock_active {
+                state.hide_dock_app(app);
             }
         } else if trimmed == "list-windows" {
             if !state.greeter_mode && !state.lock_active {

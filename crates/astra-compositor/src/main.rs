@@ -104,6 +104,9 @@ impl CalloopData {
                 *slot = None;
             }
         }
+        if self.dock_menu_child.is_none() {
+            self.state.set_dock_menu_app(None);
+        }
         if self
             .app_menu_child
             .as_mut()
@@ -123,6 +126,7 @@ impl CalloopData {
     fn close_panel_overlays(&mut self) {
         let mut to_kill = Vec::new();
         for slot in [
+            &mut self.launcher_child,
             &mut self.system_menu_child,
             &mut self.dock_menu_child,
             &mut self.quick_settings_child,
@@ -134,6 +138,7 @@ impl CalloopData {
                 to_kill.push(child);
             }
         }
+        self.state.set_dock_menu_app(None);
         if let Some((_, child)) = self.app_menu_child.take() {
             to_kill.push(child);
         }
@@ -288,11 +293,11 @@ impl CalloopData {
         if self.state.open_launcher {
             self.state.open_launcher = false;
             if !self.state.greeter_mode && !self.state.lock_active {
-                let running = self
-                    .launcher_child
-                    .as_mut()
-                    .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-                if !running {
+                if let Some(mut child) = self.launcher_child.take() {
+                    if matches!(child.try_wait(), Ok(None)) {
+                        self.kill_async(child);
+                    }
+                } else {
                     match self.state.spawn_shell_mode("--launcher") {
                         Ok(process) => self.launcher_child = Some(process),
                         Err(error) => eprintln!("Could not launch AstraOS Launcher: {error}"),
@@ -307,6 +312,7 @@ impl CalloopData {
             && let Some(child) = self.dock_menu_child.take()
         {
             self.kill_async(child);
+            self.state.set_dock_menu_app(None);
             if self
                 .state
                 .overlay_glass
@@ -324,11 +330,15 @@ impl CalloopData {
             && can_open_overlay
         {
             self.close_panel_overlays();
+            let menu_app = dock_args.first().cloned();
             let mut args = Vec::with_capacity(dock_args.len() + 1);
             args.push("--dock-menu".to_owned());
             args.extend(dock_args);
             match self.state.spawn_shell_args(&args) {
-                Ok(child) => self.dock_menu_child = Some(child),
+                Ok(child) => {
+                    self.dock_menu_child = Some(child);
+                    self.state.set_dock_menu_app(menu_app);
+                }
                 Err(error) => eprintln!("Could not launch AstraOS Dock Menu: {error}"),
             }
         }
@@ -661,6 +671,36 @@ fn main() -> AppResult {
         drm::run(&mut event_loop, &mut data)
     } else {
         nested::run(&mut event_loop, &mut data)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_calloop_data(state: Astra) -> CalloopData {
+    CalloopData {
+        wallpaper: wallpaper::DesktopWallpaper::default(),
+        state,
+        children: Vec::new(),
+        autostart_cmds: Vec::new(),
+        exec_cmd: None,
+        exec_launched: false,
+        exec_child: None,
+        panel_events: None,
+        panel_restart: PanelRestart::default(),
+        dock_child: None,
+        launcher_child: None,
+        lock_child: None,
+        lock_respawn_attempts: 0,
+        system_menu_child: None,
+        app_menu_child: None,
+        dock_menu_child: None,
+        quick_settings_child: None,
+        notification_center_child: None,
+        notification_banner_child: None,
+        screenshot_child: None,
+        pending_banner: None,
+        status_popup_child: None,
+        reaping_children: Vec::new(),
+        exit_with_client: false,
     }
 }
 

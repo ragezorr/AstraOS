@@ -31,8 +31,9 @@ pub use icon_loader::{
     load_svg_icon_bytes, resolve_icon_path, save_rgba_png,
 };
 pub use launcher::{
-    LauncherDir, LauncherItem, LauncherLayout, LauncherMetrics, LauncherSpec, draw_launcher,
-    move_launcher_selection,
+    LauncherCategory, LauncherCategoryChip, LauncherDir, LauncherItem, LauncherLayout,
+    LauncherMetrics, LauncherSort, LauncherSpec, LauncherView, classify_app_category,
+    draw_launcher, move_launcher_selection,
 };
 pub use screenshot::{
     SCREENSHOT_THUMBNAIL_RADIUS, SCREENSHOT_TOOLBAR_RADIUS, ScreenshotHandle, ScreenshotMode,

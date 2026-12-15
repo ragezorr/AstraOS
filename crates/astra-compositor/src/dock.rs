@@ -1,7 +1,9 @@
 use std::{
     collections::BTreeMap,
+    fmt::Write as FmtWrite,
     io::Write,
     os::unix::net::UnixStream,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -158,12 +160,42 @@ struct DynamicEntry {
     focused: bool,
 }
 
+struct DockWindowId(u64);
+
+static NEXT_DOCK_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+fn dock_window_id(surface: &ToplevelSurface) -> u64 {
+    with_states(surface.wl_surface(), |states| {
+        states
+            .data_map
+            .insert_if_missing(|| DockWindowId(NEXT_DOCK_WINDOW_ID.fetch_add(1, Ordering::Relaxed)));
+        states
+            .data_map
+            .get::<DockWindowId>()
+            .map_or(0, |id| id.0)
+    })
+}
+
+fn sanitize_window_title(raw: &str, fallback_key: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() || c == '\t' { ' ' } else { c })
+        .collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        friendly_label(fallback_key, "")
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct DockState {
     minimized: Vec<(Window, Point<i32, Logical>)>,
     watchers: Vec<UnixStream>,
     dirty: bool,
     starting: [Option<Instant>; DockApp::ALL.len()],
+    menu_app: Option<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -222,6 +254,13 @@ fn window_app_identity(surface: &ToplevelSurface) -> Option<(String, String)> {
 impl Astra {
     pub(crate) fn dock_changed(&mut self) {
         self.dock.dirty = true;
+    }
+
+    pub(crate) fn set_dock_menu_app(&mut self, app: Option<String>) {
+        if self.dock.menu_app != app {
+            self.dock.menu_app = app;
+            self.dock_changed();
+        }
     }
 
     fn focused_app_identity(&self) -> Option<(String, String)> {
@@ -341,6 +380,10 @@ impl Astra {
             ));
         }
 
+        if let Some(app) = &self.dock.menu_app {
+            records.push(format!("@menu:{}", percent_encode(app)));
+        }
+
         records.join(" ") + "\n"
     }
 
@@ -450,6 +493,149 @@ impl Astra {
         }
     }
 
+    pub(crate) fn dock_windows(&self, key: &str) -> String {
+        let target = key.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return String::new();
+        }
+        let keyboard = self.seat.get_keyboard().and_then(|kb| kb.current_focus());
+        let mut out = String::new();
+        let mut count = 0usize;
+
+        for surface in self.space.elements().rev().filter_map(Window::toplevel) {
+            if !matches_app(surface, &target) {
+                continue;
+            }
+            let id = dock_window_id(surface);
+            let focused = u8::from(keyboard.as_ref() == Some(surface.wl_surface()));
+            let raw_title = crate::decoration::surface_title_and_states(surface.wl_surface()).0;
+            let title = sanitize_window_title(&raw_title, &target);
+            let _ = writeln!(out, "{id}\tvisible\t{focused}\t{title}");
+            count += 1;
+            if count >= 12 {
+                return out;
+            }
+        }
+
+        for surface in self
+            .dock
+            .minimized
+            .iter()
+            .rev()
+            .filter_map(|(window, _)| window.toplevel())
+        {
+            if !matches_app(surface, &target) {
+                continue;
+            }
+            let id = dock_window_id(surface);
+            let raw_title = crate::decoration::surface_title_and_states(surface.wl_surface()).0;
+            let title = sanitize_window_title(&raw_title, &target);
+            let _ = writeln!(out, "{id}\tminimized\t0\t{title}");
+            count += 1;
+            if count >= 12 {
+                break;
+            }
+        }
+
+        out
+    }
+
+    fn restore_minimized_at(&mut self, index: usize) -> Window {
+        let (window, mut location) = self.dock.minimized.remove(index);
+        if let Some(area) = work_area(&self.space) {
+            let top_inset = self.window_top_inset(&window);
+            location.y = location.y.max(area.loc.y + top_inset);
+        }
+        self.space.map_element(window.clone(), location, true);
+        window
+    }
+
+    pub(crate) fn focus_dock_window(&mut self, id: u64) -> bool {
+        if self.greeter_mode || self.lock_active || id == 0 {
+            return false;
+        }
+        let visible = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|s| dock_window_id(s) == id))
+            .cloned();
+        if let Some(window) = visible {
+            self.focus_window(&window, SERIAL_COUNTER.next_serial());
+            self.dock_changed();
+            return true;
+        }
+        if let Some(index) = self
+            .dock
+            .minimized
+            .iter()
+            .position(|(w, _)| w.toplevel().is_some_and(|s| dock_window_id(s) == id))
+        {
+            let window = self.restore_minimized_at(index);
+            self.reflow_windows();
+            self.focus_window(&window, SERIAL_COUNTER.next_serial());
+            self.dock_changed();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn show_all_dock_windows(&mut self, key: &str) {
+        if self.greeter_mode || self.lock_active {
+            return;
+        }
+        let target = key.trim().to_ascii_lowercase();
+        let mut restored = Vec::new();
+        let mut idx = 0;
+        while idx < self.dock.minimized.len() {
+            let matches = self.dock.minimized[idx]
+                .0
+                .toplevel()
+                .is_some_and(|s| matches_app(s, &target));
+            if matches {
+                restored.push(self.restore_minimized_at(idx));
+            } else {
+                idx += 1;
+            }
+        }
+        if !restored.is_empty() {
+            self.reflow_windows();
+        }
+        let matching_visible: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| w.toplevel().is_some_and(|s| matches_app(s, &target)))
+            .cloned()
+            .collect();
+        for window in &matching_visible {
+            self.space.raise_element(window, true);
+        }
+        if let Some(top) = matching_visible.last().or_else(|| restored.last()) {
+            self.focus_window(top, SERIAL_COUNTER.next_serial());
+        } else if !restored.is_empty() {
+            self.needs_redraw = true;
+        }
+        if !matching_visible.is_empty() || !restored.is_empty() {
+            self.dock_changed();
+        }
+    }
+
+    pub(crate) fn hide_dock_app(&mut self, key: &str) {
+        if self.greeter_mode || self.lock_active {
+            return;
+        }
+        let target = key.trim().to_ascii_lowercase();
+        let surfaces: Vec<ToplevelSurface> = self
+            .space
+            .elements()
+            .filter_map(Window::toplevel)
+            .filter(|surface| matches_app(surface, &target))
+            .cloned()
+            .collect();
+        for surface in surfaces {
+            self.minimize_dock_window(&surface);
+        }
+    }
+
     pub(crate) fn activate_dock_app(&mut self, key: &str) -> &'static str {
         if self.greeter_mode || self.lock_active {
             return "unavailable";
@@ -501,12 +687,7 @@ impl Astra {
             None => return false,
             Some(DockTarget::Raise(window)) => window.clone(),
             Some(DockTarget::Restore(index)) => {
-                let (window, mut location) = self.dock.minimized.remove(index);
-                if let Some(area) = work_area(&self.space) {
-                    let top_inset = self.window_top_inset(&window);
-                    location.y = location.y.max(area.loc.y + top_inset);
-                }
-                self.space.map_element(window.clone(), location, true);
+                let window = self.restore_minimized_at(index);
                 self.reflow_windows();
                 window
             }
@@ -551,5 +732,37 @@ mod tests {
             "About AstraOS"
         );
         assert_eq!(percent_encode("About AstraOS"), "About%20AstraOS");
+    }
+
+    #[test]
+    fn dock_snapshot_encodes_open_menu_app_and_sanitizes_window_titles() {
+        let _guard = crate::state::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let runtime =
+            std::env::temp_dir().join(format!("astra-dock-test-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        // SAFETY: serialized by TEST_ENV_LOCK in unit tests.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+        let mut event_loop = smithay::reexports::calloop::EventLoop::try_new().unwrap();
+        let display = smithay::reexports::wayland_server::Display::new().unwrap();
+        let mut state = Astra::new(&mut event_loop, display, None, false).unwrap();
+        assert!(!state.dock_snapshot().contains("@menu:"));
+
+        state.set_dock_menu_app(Some("org.example.App".to_owned()));
+        assert!(state.dock_snapshot().contains("@menu:org.example.App"));
+
+        state.set_dock_menu_app(None);
+        assert!(!state.dock_snapshot().contains("@menu:"));
+
+        assert_eq!(
+            sanitize_window_title("Notes\t—\nDraft", "notes"),
+            "Notes — Draft"
+        );
+        assert_eq!(sanitize_window_title(" \t ", "terminal"), "Terminal");
+        drop(state);
+        let _ = std::fs::remove_dir_all(&runtime);
     }
 }

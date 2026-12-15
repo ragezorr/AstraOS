@@ -3,19 +3,20 @@ use std::{cell::RefCell, path::PathBuf, process::ExitCode};
 use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, Action, Anchor, App, AppIconImage, Appearance, ButtonSpec, ButtonVariant, Canvas,
-    ControlSize, ControlState, Event, Face, Keysym, MenuItem, MenuPlacement, MenuState, Metrics,
-    PANEL_HEIGHT, PANEL_POPOVER_MARGIN, Pointer, Rect, Theme, WidgetId, WindowControlsLayout,
-    WindowControlsSpec, WindowOptions, astraos_brand_icon, channel, draw_button,
-    draw_dock_menu_with_glass, draw_panel_menu_with_glass, draw_settings_card,
+    ControlSize, ControlState, Event, Face, Keysym, LauncherView, MenuItem, MenuPlacement,
+    MenuState, Metrics, PANEL_HEIGHT, PANEL_POPOVER_MARGIN, Pointer, Rect, Theme, WidgetId,
+    WindowControlsLayout, WindowControlsSpec, WindowOptions, astraos_brand_icon, channel,
+    draw_button, draw_dock_menu_with_glass, draw_panel_menu_with_glass, draw_settings_card,
     draw_settings_divider, draw_window_controls, render_offscreen, run, run_layer,
 };
 
 use crate::{
     centers::{OverlayGlass, popup_layer_options},
     dock::{self, pins},
+    launcher,
     sys::{
-        SystemInfo, dock_desktop_id, power_action, probe_system_info, query_ctl, send_ctl,
-        spawn_app,
+        SystemInfo, desktop_app_by_id, dock_desktop_id, power_action, probe_system_info, query_ctl,
+        send_ctl, spawn_app,
     },
 };
 
@@ -32,6 +33,49 @@ const DOCK_CLOSE: u32 = 23;
 const DOCK_PIN: u32 = 24;
 const DOCK_MINIMIZE: u32 = 25;
 const DOCK_EMPTY_TRASH: u32 = 26;
+const DOCK_SHOW_ALL: u32 = 27;
+const DOCK_HIDE: u32 = 28;
+const DOCK_SETTINGS: u32 = 29;
+const DOCK_VIEW_GRID: u32 = 30;
+const DOCK_VIEW_LIST: u32 = 31;
+const DOCK_WINDOW_BASE: u32 = 100;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DockWindowEntry {
+    id: u64,
+    visible: bool,
+    focused: bool,
+    title: String,
+}
+
+fn parse_dock_windows(raw: &str) -> Vec<DockWindowEntry> {
+    let mut windows = Vec::new();
+    for line in raw.lines() {
+        let mut fields = line.splitn(4, '\t');
+        let (Some(id), Some(state), Some(focused), Some(title)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let Ok(id) = id.parse::<u64>() else {
+            continue;
+        };
+        let clean = title.trim();
+        if id == 0 || clean.is_empty() {
+            continue;
+        }
+        windows.push(DockWindowEntry {
+            id,
+            visible: state == "visible",
+            focused: focused == "1",
+            title: clean.to_owned(),
+        });
+        if windows.len() >= 8 {
+            break;
+        }
+    }
+    windows
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DockWindows {
@@ -41,6 +85,7 @@ enum DockWindows {
 }
 
 enum DockMenuKind {
+    Apps,
     App(DockWindows),
     Trash { full: bool },
 }
@@ -51,6 +96,7 @@ pub struct DockMenu {
     pub placement: MenuPlacement,
     kind: DockMenuKind,
     desktop_id: Option<String>,
+    windows_list: Vec<DockWindowEntry>,
 }
 
 struct DockMenuActions {
@@ -58,6 +104,8 @@ struct DockMenuActions {
     locale: String,
     placement: MenuPlacement,
     pin: Option<(pins::DockPin, bool)>,
+    windows: Vec<DockWindowEntry>,
+    new_window_desktop_id: Option<String>,
 }
 
 impl DockMenu {
@@ -88,6 +136,8 @@ impl DockMenu {
                     DockMenuKind::Trash {
                         full: state == "full",
                     }
+                } else if app == dock::APPS_MENU_TARGET {
+                    DockMenuKind::Apps
                 } else {
                     DockMenuKind::App(match state.as_str() {
                         "visible" | "yes" => DockWindows::Visible,
@@ -96,13 +146,16 @@ impl DockMenu {
                     })
                 },
                 desktop_id,
+                windows_list: Vec::new(),
             },
             consumed,
         ))
     }
 
     fn pin_action(&self, locale: &str) -> Option<(pins::DockPin, bool)> {
-        if matches!(self.kind, DockMenuKind::Trash { .. }) || dock::is_builtin(&self.app) {
+        if matches!(self.kind, DockMenuKind::Apps | DockMenuKind::Trash { .. })
+            || dock::is_builtin(&self.app)
+        {
             return None;
         }
         if let Some(pin) = pins::current().into_iter().find(|pin| pin.key == self.app) {
@@ -121,7 +174,20 @@ impl DockMenu {
         ))
     }
 
-    fn items(&self, messages: &Messages, pinned: Option<bool>) -> Vec<MenuItem> {
+    fn resolved_desktop_id(&self, pin: Option<&(pins::DockPin, bool)>, locale: &str) -> Option<String> {
+        self.desktop_id
+            .clone()
+            .or_else(|| pin.map(|(p, _)| p.desktop_id.clone()))
+            .or_else(|| dock_desktop_id(&self.app, locale))
+    }
+
+    fn items(
+        &self,
+        messages: &Messages,
+        pinned: Option<bool>,
+        can_new_window: bool,
+        apps_view: LauncherView,
+    ) -> Vec<MenuItem> {
         let item = |id, key, separator_before| MenuItem {
             id,
             label: messages.get(key),
@@ -132,6 +198,20 @@ impl DockMenu {
             separator_before,
         };
         let windows = match self.kind {
+            DockMenuKind::Apps => {
+                return vec![
+                    item(DOCK_OPEN, "shell-dock-open-apps", false),
+                    MenuItem {
+                        checked: apps_view == LauncherView::Grid,
+                        ..item(DOCK_VIEW_GRID, "shell-apps-view-grid", true)
+                    },
+                    MenuItem {
+                        checked: apps_view == LauncherView::List,
+                        ..item(DOCK_VIEW_LIST, "shell-apps-view-list", false)
+                    },
+                    item(DOCK_SETTINGS, "shell-dock-settings", true),
+                ];
+            }
             DockMenuKind::App(windows) => windows,
             DockMenuKind::Trash { full } => {
                 return vec![
@@ -143,23 +223,43 @@ impl DockMenu {
                 ];
             }
         };
-        let mut items = vec![item(
-            DOCK_OPEN,
-            match windows {
-                DockWindows::Closed => "shell-dock-open",
-                DockWindows::Visible => "shell-dock-show",
-                DockWindows::Minimized => "shell-dock-restore",
-            },
-            false,
-        )];
-        if windows != DockWindows::Closed {
-            if dock::is_builtin(&self.app) {
-                items.push(item(DOCK_NEW, "shell-dock-new-window", false));
+
+        let mut items = Vec::new();
+        for (idx, win) in self.windows_list.iter().enumerate() {
+            items.push(MenuItem {
+                id: DOCK_WINDOW_BASE + idx as u32,
+                label: win.title.clone(),
+                shortcut: (!win.visible).then(|| messages.get("shell-dock-minimized-tag")),
+                icon: None,
+                checked: win.focused,
+                disabled: false,
+                separator_before: false,
+            });
+        }
+
+        let has_window_rows = !self.windows_list.is_empty();
+        if windows == DockWindows::Closed {
+            items.push(item(DOCK_OPEN, "shell-dock-open", has_window_rows));
+        } else {
+            let mut first_action = true;
+            let mut sep = || {
+                let s = first_action && has_window_rows;
+                first_action = false;
+                s
+            };
+            if self.windows_list.len() > 1
+                || (windows == DockWindows::Minimized && self.windows_list.is_empty())
+            {
+                items.push(item(DOCK_SHOW_ALL, "shell-dock-show-all", sep()));
+            } else if windows == DockWindows::Minimized && self.windows_list.len() == 1 {
+                items.push(item(DOCK_SHOW_ALL, "shell-dock-restore", sep()));
+            }
+            if can_new_window {
+                items.push(item(DOCK_NEW, "shell-dock-new-window", sep()));
             }
             if windows == DockWindows::Visible {
-                items.push(item(DOCK_MINIMIZE, "shell-dock-minimize", false));
+                items.push(item(DOCK_HIDE, "shell-dock-hide", sep()));
             }
-            items.push(item(DOCK_CLOSE, "shell-dock-close-windows", true));
         }
         if let Some(pinned) = pinned {
             items.push(item(
@@ -171,6 +271,9 @@ impl DockMenu {
                 },
                 true,
             ));
+        }
+        if windows != DockWindows::Closed {
+            items.push(item(DOCK_CLOSE, "shell-dock-quit", true));
         }
         items
     }
@@ -375,6 +478,18 @@ impl SystemMenuApp {
                 DOCK_EMPTY_TRASH if actions.app == dock::TRASH_MENU_TARGET => {
                     spawn_app("astra-files", &["--confirm-empty-trash"]);
                 }
+                DOCK_OPEN if actions.app == dock::APPS_MENU_TARGET => {
+                    send_ctl("launcher");
+                }
+                DOCK_VIEW_GRID => {
+                    launcher::set_saved_view(LauncherView::Grid);
+                }
+                DOCK_VIEW_LIST => {
+                    launcher::set_saved_view(LauncherView::List);
+                }
+                DOCK_SETTINGS => {
+                    spawn_app("astra-settings", &["--section", "dock"]);
+                }
                 DOCK_OPEN => dock::activate_app(
                     &actions.app,
                     actions
@@ -384,10 +499,19 @@ impl SystemMenuApp {
                         .map(|(pin, _)| pin.desktop_id.as_str()),
                     &actions.locale,
                 ),
-                DOCK_NEW | DOCK_CLOSE | DOCK_MINIMIZE => {
+                DOCK_NEW if !dock::is_builtin(&actions.app) => {
+                    if let Some(desktop_id) = &actions.new_window_desktop_id
+                        && let Some(entry) = desktop_app_by_id(desktop_id, &actions.locale)
+                    {
+                        entry.launch();
+                    }
+                }
+                DOCK_NEW | DOCK_CLOSE | DOCK_MINIMIZE | DOCK_SHOW_ALL | DOCK_HIDE => {
                     let command = match id {
                         DOCK_NEW => "new-dock",
                         DOCK_CLOSE => "close-dock",
+                        DOCK_SHOW_ALL => "show-all-dock",
+                        DOCK_HIDE => "hide-dock",
                         _ => "minimize-dock",
                     };
                     send_ctl(&format!("{command} {}", actions.app));
@@ -397,6 +521,13 @@ impl SystemMenuApp {
                         && let Err(error) = pins::set(pin, !pinned)
                     {
                         eprintln!("AstraOS Dock could not save the pin: {error}");
+                    }
+                }
+                id if id >= DOCK_WINDOW_BASE => {
+                    if let Some(win) = actions.windows.get((id - DOCK_WINDOW_BASE) as usize) {
+                        send_ctl(&format!("focus-dock-window {}", win.id));
+                    } else {
+                        return Action::Ignore;
                     }
                 }
                 _ => return Action::Ignore,
@@ -617,13 +748,38 @@ pub(super) fn run_dock_menu(
     snapshot: Option<PathBuf>,
 ) -> ExitCode {
     let instant = snapshot.is_some();
-    if !instant && let DockMenuKind::Trash { full } = &mut request.kind {
-        *full = astra_files::trash_has_items(&astra_files::trash_root().join("files"));
+    if !instant {
+        match &mut request.kind {
+            DockMenuKind::Trash { full } => {
+                *full = astra_files::trash_has_items(&astra_files::trash_root().join("files"));
+            }
+            DockMenuKind::App(windows) if *windows != DockWindows::Closed => {
+                if let Some(raw) = query_ctl(&format!("dock-windows {}", request.app)) {
+                    request.windows_list = parse_dock_windows(&raw);
+                }
+            }
+            _ => {}
+        }
     }
     let pin = request.pin_action(locale);
+    let new_window_desktop_id = if matches!(request.kind, DockMenuKind::App(_))
+        && !dock::is_builtin(&request.app)
+    {
+        request.resolved_desktop_id(pin.as_ref(), locale)
+    } else {
+        None
+    };
+    let can_new_window = dock::is_builtin(&request.app) || new_window_desktop_id.is_some();
+    let apps_view = if instant {
+        LauncherView::Grid
+    } else {
+        launcher::saved_view()
+    };
     let items = request.items(
         &Messages::new(locale),
         pin.as_ref().map(|(_, pinned)| *pinned),
+        can_new_window,
+        apps_view,
     );
     let mut menu = MenuState::default();
     menu.open_context_at(
@@ -637,6 +793,8 @@ pub(super) fn run_dock_menu(
         locale: locale.to_owned(),
         placement: request.placement,
         pin,
+        windows: request.windows_list,
+        new_window_desktop_id,
     };
     let app = SystemMenuApp::with_menu(appearance, menu, Some(actions), None, instant);
     run_menu(app, snapshot)
@@ -664,7 +822,9 @@ fn run_menu(mut app: SystemMenuApp, snapshot: Option<PathBuf>) -> ExitCode {
 
     let (screen_w, screen_h) = app.glass.screen_size();
     let options = if let Some(dock) = &app.dock_app {
-        let (surf_w, surf_h) = (360_i32.min(screen_w), 360_i32.min(screen_h));
+        let surf_w = 400_i32.min(screen_w);
+        let surf_h = ((app.menu.items.len() as i32 * 30 + 68).clamp(240, 540))
+            .min((screen_h - PANEL_HEIGHT - 12).max(200));
         let a = app.menu.anchor;
         let (surf_x, surf_y) = match dock.placement {
             MenuPlacement::Left => (
@@ -1092,14 +1252,15 @@ mod tests {
     #[test]
     fn dock_context_menu_opens_instantly_and_keeps_topbar_clickable() {
         let request = DockMenu {
-            app: "astra-terminal".into(),
+            app: "terminal".into(),
             anchor: Rect(420, 740, 48, 48),
             placement: MenuPlacement::Above,
             kind: DockMenuKind::App(DockWindows::Visible),
             desktop_id: None,
+            windows_list: Vec::new(),
         };
         let messages = Messages::new("en");
-        let items = request.items(&messages, None);
+        let items = request.items(&messages, None, true, LauncherView::Grid);
         let mut menu = MenuState::default();
         menu.open_context_at(request.anchor, items, request.placement, false);
         let mut app = SystemMenuApp::with_menu(
@@ -1110,6 +1271,8 @@ mod tests {
                 locale: "en".into(),
                 placement: request.placement,
                 pin: None,
+                windows: Vec::new(),
+                new_window_desktop_id: None,
             }),
             None,
             true,
@@ -1174,10 +1337,11 @@ mod tests {
                     placement: MenuPlacement::Left,
                     kind: DockMenuKind::Trash { full },
                     desktop_id: None,
+                    windows_list: Vec::new(),
                 };
                 assert!(request.pin_action(locale).is_none());
                 let messages = Messages::new(locale);
-                let items = request.items(&messages, None);
+                let items = request.items(&messages, None, false, LauncherView::Grid);
                 assert_eq!(items.len(), 2);
                 assert_eq!(items[1].id, DOCK_EMPTY_TRASH);
                 assert_eq!(items[1].disabled, !full);
@@ -1235,6 +1399,57 @@ mod tests {
                 assert_eq!(surface.height, ABOUT_HEIGHT);
                 assert!(app.hits.borrow().settings_btn.2 >= 160);
             }
+        }
+    }
+
+    #[test]
+    fn macos_dock_context_menus_include_windows_hide_show_all_new_window_and_apps_view() {
+        let parsed = parse_dock_windows("11\tvisible\t1\tProject Notes\n12\tminimized\t0\tInbox\n");
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].visible && parsed[0].focused);
+        assert!(!parsed[1].visible && !parsed[1].focused);
+
+        for locale in ["en", "uk", "ru"] {
+            let messages = Messages::new(locale);
+
+            // Multi-window third-party app: window list + Show All Windows + New Window + Hide + Pin + Quit
+            let app_req = DockMenu {
+                app: "org.example.app".into(),
+                anchor: Rect(420, 740, 48, 48),
+                placement: MenuPlacement::Above,
+                kind: DockMenuKind::App(DockWindows::Visible),
+                desktop_id: Some("org.example.App.desktop".into()),
+                windows_list: parsed.clone(),
+            };
+            let items = app_req.items(&messages, Some(false), true, LauncherView::Grid);
+            assert!(items.iter().all(|item| !item.label.starts_with("shell-")));
+            assert_eq!(items[0].id, DOCK_WINDOW_BASE);
+            assert!(items[0].checked);
+            assert_eq!(items[1].id, DOCK_WINDOW_BASE + 1);
+            assert!(items[1].shortcut.is_some());
+            assert!(items.iter().any(|i| i.id == DOCK_SHOW_ALL));
+            assert!(items.iter().any(|i| i.id == DOCK_NEW));
+            assert!(items.iter().any(|i| i.id == DOCK_HIDE));
+            assert!(items.iter().any(|i| i.id == DOCK_PIN));
+            assert!(items.iter().any(|i| i.id == DOCK_CLOSE));
+
+            // Apps button context menu: Open Apps + Grid/List View + Dock Settings
+            let apps_req = DockMenu {
+                app: dock::APPS_MENU_TARGET.into(),
+                anchor: Rect(200, 740, 48, 48),
+                placement: MenuPlacement::Above,
+                kind: DockMenuKind::Apps,
+                desktop_id: None,
+                windows_list: Vec::new(),
+            };
+            let apps_items = apps_req.items(&messages, None, false, LauncherView::List);
+            assert!(apps_items.iter().all(|item| !item.label.starts_with("shell-")));
+            assert_eq!(apps_items[0].id, DOCK_OPEN);
+            assert_eq!(apps_items[1].id, DOCK_VIEW_GRID);
+            assert!(!apps_items[1].checked);
+            assert_eq!(apps_items[2].id, DOCK_VIEW_LIST);
+            assert!(apps_items[2].checked);
+            assert_eq!(apps_items[3].id, DOCK_SETTINGS);
         }
     }
 }

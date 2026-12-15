@@ -117,6 +117,7 @@ pub struct AppEntry {
     pub categories: String,
     pub keywords: String,
     pub is_native: bool,
+    pub desktop_id: Option<String>,
 }
 
 impl AppEntry {
@@ -1174,6 +1175,7 @@ fn core_astra_apps(messages: &Messages, live: bool) -> Vec<AppEntry> {
             keywords: "files folder manager файли файловий менеджер файлы файловый менеджер"
                 .to_owned(),
             is_native: true,
+            desktop_id: None,
         },
         AppEntry {
             name: messages.get("shell-app-terminal"),
@@ -1184,6 +1186,7 @@ fn core_astra_apps(messages: &Messages, live: bool) -> Vec<AppEntry> {
             categories: "system;terminalemulator;".to_owned(),
             keywords: "terminal console shell термінал терминал".to_owned(),
             is_native: true,
+            desktop_id: None,
         },
         AppEntry {
             name: messages.get("shell-app-settings"),
@@ -1195,6 +1198,7 @@ fn core_astra_apps(messages: &Messages, live: bool) -> Vec<AppEntry> {
             keywords: "settings wifi audio display language theme dock налаштування настройки"
                 .to_owned(),
             is_native: true,
+            desktop_id: None,
         },
     ];
     if live {
@@ -1207,6 +1211,7 @@ fn core_astra_apps(messages: &Messages, live: bool) -> Vec<AppEntry> {
             categories: "system;".to_owned(),
             keywords: "install installer astraos встановити установить".to_owned(),
             is_native: true,
+            desktop_id: None,
         });
     }
     core
@@ -1260,7 +1265,42 @@ pub fn desktop_app_by_id(id: &str, locale: &str) -> Option<AppEntry> {
         .into_iter()
         .map(|dir| dir.join(id))
         .find(|path| path.is_file())?;
-    parse_desktop_entry(&fs::read_to_string(&path).ok()?, locale, true)
+    let mut entry = parse_desktop_entry(&fs::read_to_string(&path).ok()?, locale, true)?;
+    entry.desktop_id = Some(id.to_owned());
+    Some(entry)
+}
+
+fn sanitize_dock_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "app".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub fn app_dock_pin(app: &AppEntry) -> Option<(String, String)> {
+    if app.is_native {
+        return None;
+    }
+    let desktop_id = app.desktop_id.as_ref()?.clone();
+    if !valid_desktop_id(&desktop_id) {
+        return None;
+    }
+    let stem = desktop_id.strip_suffix(".desktop").unwrap_or(&desktop_id);
+    let key = sanitize_dock_key(stem);
+    if crate::dock::is_builtin(&key) {
+        return None;
+    }
+    Some((key, desktop_id))
 }
 
 pub fn dock_desktop_id(key: &str, locale: &str) -> Option<String> {
@@ -1335,7 +1375,7 @@ pub fn discover_apps(messages: &Messages, locale: &str, live: bool) -> Vec<AppEn
     for dir in desktop_application_dirs() {
         for path in desktop_files(&dir) {
             if let Ok(text) = fs::read_to_string(&path)
-                && let Some(app) = parse_desktop_entry(&text, locale, false)
+                && let Some(mut app) = parse_desktop_entry(&text, locale, false)
             {
                 if app.exec.contains("astra-installer") && !live {
                     continue;
@@ -1349,6 +1389,11 @@ pub fn discover_apps(messages: &Messages, locale: &str, live: bool) -> Vec<AppEn
                     continue;
                 }
                 seen_bins.push(bin);
+                app.desktop_id = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|id| valid_desktop_id(id))
+                    .map(str::to_owned);
                 external.push(app);
             }
         }
@@ -1553,6 +1598,7 @@ fn parse_desktop_entry(text: &str, locale: &str, include_no_display: bool) -> Op
         categories,
         keywords,
         is_native,
+        desktop_id: None,
     })
 }
 

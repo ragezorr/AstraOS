@@ -28,6 +28,7 @@ mod trash;
 
 const HIDE_GRACE_SECS: f32 = 0.45;
 const TRIGGER_STRIP_PX: i32 = 4;
+pub(crate) const APPS_MENU_TARGET: &str = "apps";
 pub(crate) const TRASH_MENU_TARGET: &str = "@trash";
 
 #[derive(Clone, Copy)]
@@ -96,6 +97,7 @@ struct DynamicDockApp {
 struct DockWatchState {
     pinned: PinnedIndicators,
     dynamic: Vec<DynamicDockApp>,
+    menu_app: Option<String>,
 }
 
 enum DockMessage {
@@ -151,6 +153,13 @@ fn indicator_from_counts(visible: &str, minimized: &str, active: &str) -> DockIn
 fn parse_dock_state(line: &str) -> DockWatchState {
     let mut state = DockWatchState::default();
     for record in line.split_whitespace() {
+        if let Some(encoded_menu) = record.strip_prefix("@menu:") {
+            let decoded = percent_decode(encoded_menu);
+            if !decoded.is_empty() {
+                state.menu_app = Some(decoded);
+            }
+            continue;
+        }
         if let Some(rest) = record.strip_prefix('+') {
             let mut fields = rest.splitn(5, ':');
             let (Some(key), Some(visible), Some(minimized), Some(active), label_raw) = (
@@ -485,11 +494,30 @@ impl DockApp {
         self.config.show_trash.then(|| self.slot_count() - 1)
     }
 
+    fn slot_for_menu_app(&self, key: &str) -> Option<usize> {
+        if key == APPS_MENU_TARGET {
+            return Some(0);
+        }
+        if key == TRASH_MENU_TARGET {
+            return self.trash_slot();
+        }
+        if let Some(idx) = builtin_slot(key) {
+            return Some(idx);
+        }
+        self.app_slots()
+            .position(|slot| slot.key == key)
+            .map(|pos| PINNED_SLOTS.len() + pos)
+    }
+
     fn open_context(&mut self, index: usize) -> Action {
         let Some((app, indicator, desktop_id)) = (if self.trash_slot() == Some(index) {
             Some((TRASH_MENU_TARGET, DockIndicator::None, None))
         } else if let Some(pinned) = PINNED_SLOTS.get(index) {
-            pinned.app.map(|key| (key, self.watch.pinned[index], None))
+            Some((
+                pinned.app.unwrap_or(APPS_MENU_TARGET),
+                self.watch.pinned[index],
+                None,
+            ))
         } else {
             self.app_slots()
                 .nth(index - PINNED_SLOTS.len())
@@ -957,6 +985,11 @@ impl App for DockApp {
         };
         let mag_amount = self.magnifier.amount() as f32;
         let pointer_axis = (mag_amount > 0.001).then_some(self.magnifier.focus() as f32);
+        let menu_open_slot = self
+            .watch
+            .menu_app
+            .as_deref()
+            .and_then(|key| self.slot_for_menu_app(key));
         let layout = draw_dock_with_motion(
             canvas,
             &mut a11y,
@@ -971,7 +1004,7 @@ impl App for DockApp {
                 bounce_px: self.bounce_offset_px(),
                 slide_offset,
                 compositor_glass: self.compositor_glass && !self.appearance.reduced_transparency,
-                menu_open_slot: None,
+                menu_open_slot,
             },
         );
         *self.layout.borrow_mut() = layout;
@@ -1190,5 +1223,15 @@ mod tests {
         assert!(mid_fall > 0.0 && mid_fall < peak_px);
         app.appearance.reduced_motion = true;
         assert_eq!(app.bounce_offset_px(), 0.0);
+    }
+
+    #[test]
+    fn dock_state_parses_open_menu_target_and_resolves_slot() {
+        let mut app = DockApp::new(Appearance::default(), DockConfig::default(), "en", false);
+        app.watch = parse_dock_state("files:1:0:1 @menu:apps");
+        assert_eq!(app.watch.menu_app.as_deref(), Some("apps"));
+        assert_eq!(app.slot_for_menu_app("apps"), Some(0));
+        assert_eq!(app.slot_for_menu_app("files"), Some(1));
+        assert_eq!(app.slot_for_menu_app(TRASH_MENU_TARGET), app.trash_slot());
     }
 }
