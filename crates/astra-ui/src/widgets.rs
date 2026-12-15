@@ -295,30 +295,23 @@ pub fn draw_button(
         mix_color(mix_color(base, hovered_col, hover), pressed_col, press)
     };
     let (tint, base_alpha, blur_px, ink) = match spec.variant {
-        ButtonVariant::Primary => {
-            let accent = if theme.is_dark() {
-                theme.accent
-            } else {
-                theme.accent.mix(Color(0, 0, 0), 76)
-            };
-            (
-                mix_accent(accent),
-                if effective_disabled { 115 } else { 255 },
-                3,
-                theme.on_accent,
-            )
-        }
+        ButtonVariant::Primary => (
+            mix_accent(theme.accent_fill),
+            if effective_disabled { 115 } else { 255 },
+            3,
+            theme.on_accent,
+        ),
         ButtonVariant::Danger => (
-            mix_accent(theme.danger),
-            if effective_disabled { 115 } else { 220 },
+            mix_accent(theme.danger_fill),
+            if effective_disabled { 115 } else { 255 },
             3,
             theme.on_accent,
         ),
         ButtonVariant::Warning => (
             mix_accent(theme.warning),
-            if effective_disabled { 115 } else { 224 },
+            if effective_disabled { 115 } else { 240 },
             3,
-            theme.on_accent,
+            Color(26, 26, 26),
         ),
         ButtonVariant::GlassOnDark => {
             let (base, alpha) = if effective_disabled {
@@ -347,7 +340,7 @@ pub fn draw_button(
                 if dark {
                     (Color(82, 82, 82), 75)
                 } else {
-                    (Color(240, 240, 245), 115)
+                    (Color(242, 242, 242), 115)
                 }
             } else {
                 let (rest_c, rest_a) = if dark {
@@ -358,19 +351,19 @@ pub fn draw_button(
                 let (hov_c, hov_a) = if dark {
                     (Color(150, 150, 150), 120.0)
                 } else {
-                    (Color(236, 236, 240), 204.0)
+                    (Color(238, 238, 238), 204.0)
                 };
                 let (prs_c, prs_a) = if dark {
                     (Color(162, 162, 162), 145.0)
                 } else {
-                    (Color(236, 236, 240), 218.0)
+                    (Color(238, 238, 238), 218.0)
                 };
                 let c = mix_color(mix_color(rest_c, hov_c, hover), prs_c, press);
                 let a = lerp(lerp(rest_a, hov_a, hover), prs_a, press).round() as u8;
                 (c, a)
             };
             let text_col = if effective_disabled {
-                theme.secondary
+                theme.tertiary
             } else {
                 theme.text
             };
@@ -909,12 +902,12 @@ pub fn draw_text_field(
 
     let (tint, alpha) = if spec.disabled {
         if theme.is_dark() {
-            (Color(65, 65, 72), 90)
+            (Color(66, 66, 66), 90)
         } else {
-            (Color(235, 235, 240), 130)
+            (Color(236, 236, 236), 130)
         }
     } else if theme.is_dark() {
-        (Color(92, 92, 100), 115)
+        (Color(92, 92, 92), 115)
     } else {
         (Color(255, 255, 255), 185)
     };
@@ -984,7 +977,7 @@ pub fn draw_text_field(
     );
 
     if state.text.is_empty() {
-        canvas.label(inner, spec.placeholder, Metrics::FONT_BODY, theme.secondary);
+        canvas.label(inner, spec.placeholder, Metrics::FONT_BODY, theme.tertiary);
         if spec.focused && !spec.disabled {
             canvas.fill(
                 Rect(inner.0, inner.1 + 9, 2, (inner.3 - 18).max(8)),
@@ -1186,7 +1179,7 @@ pub fn draw_search_field(
         _ => Metrics::FONT_SECONDARY,
     };
     if state.text.is_empty() {
-        canvas.label(inner, spec.placeholder, font_size, theme.secondary);
+        canvas.label(inner, spec.placeholder, font_size, theme.tertiary);
     } else {
         canvas.label(inner, &state.text, font_size, theme.text);
     }
@@ -1436,12 +1429,12 @@ pub fn draw_select(
     };
     let (tint, alpha) = if theme.is_dark() {
         (
-            mix_color(Color(86, 86, 94), Color(110, 110, 118), active),
+            mix_color(Color(86, 86, 86), Color(110, 110, 110), active),
             lerp(125.0, 160.0, active).round() as u8,
         )
     } else {
         (
-            mix_color(Color(252, 252, 255), Color(255, 255, 255), active),
+            mix_color(Color(252, 252, 252), Color(255, 255, 255), active),
             lerp(185.0, 215.0, active).round() as u8,
         )
     };
@@ -1465,7 +1458,7 @@ pub fn draw_select(
     );
 
     let ink = if state.disabled {
-        theme.secondary
+        theme.tertiary
     } else {
         theme.text
     };
@@ -1696,7 +1689,6 @@ pub fn draw_dock_menu_with_glass(
     const LARGE_SPACING: i32 = 12;
     const MENU_RADIUS: i32 = 13;
     const ROW_RADIUS: i32 = MENU_RADIUS - CONTENT_MARGIN;
-    const MENU_HIGHLIGHT: Color = Color(26, 118, 255);
 
     if !state.is_visible() || state.items.is_empty() {
         return None;
@@ -1847,21 +1839,16 @@ pub fn draw_dock_menu_with_glass(
         compositor_glass,
     );
 
-    let dark = theme.is_dark();
     let content_p = p * p.sqrt();
     let content_a = (content_p * 255.0).round() as u8;
-    let sep_col = if dark {
-        Color(255, 255, 255)
-    } else {
-        Color(0, 0, 0)
-    };
+    let (sep_col, base_sa) = theme.separator_tint();
     let mut row_rects = Vec::with_capacity(state.items.len());
     canvas.with_clip(bounds.inset(0, 2), |canvas| {
         let mut y = bounds.1 + CONTENT_MARGIN;
         let row_w = (bounds.2 - CONTENT_MARGIN * 2).max(0);
         for (idx, item) in state.items.iter().enumerate() {
             if item.separator_before {
-                let sa = (if dark { 38.0 } else { 26.0 } * content_p).round() as u8;
+                let sa = (f32::from(base_sa) * content_p).round() as u8;
                 if sa > 0 {
                     canvas.alpha_fill(
                         Rect(
@@ -1881,14 +1868,14 @@ pub fn draw_dock_menu_with_glass(
             if highlighted {
                 let ha = (255.0 * content_p).round() as u8;
                 if ha > 0 {
-                    canvas.rounded_aa(row, ROW_RADIUS, MENU_HIGHLIGHT, ha);
+                    canvas.rounded_aa(row, ROW_RADIUS, theme.accent_fill, ha);
                 }
             }
             if content_a > 0 {
                 let ink = if item.disabled {
-                    theme.secondary
+                    theme.tertiary
                 } else if highlighted {
-                    Color(255, 255, 255)
+                    theme.on_accent
                 } else {
                     theme.text
                 };
@@ -1931,7 +1918,7 @@ pub fn draw_dock_menu_with_glass(
                 );
                 if let Some(shortcut) = &item.shortcut {
                     let shortcut_ink = if highlighted {
-                        Color(255, 255, 255)
+                        theme.on_accent
                     } else {
                         theme.secondary
                     };
@@ -2007,7 +1994,6 @@ fn draw_menu_with_style(
         target
     };
 
-    let dark = theme.is_dark();
     let tint = style.tint;
     if let Some((appearance, compositor_glass)) = liquid_glass {
         canvas.dock_glass_surface(
@@ -2030,18 +2016,14 @@ fn draw_menu_with_style(
     let text_inset = if has_gutter { 28 } else { 10 };
     let content_p = p * p.sqrt();
     let content_a = (content_p * 255.0).round() as u8;
-    let sep_col = if dark {
-        Color(235, 235, 245)
-    } else {
-        Color(60, 60, 67)
-    };
+    let (sep_col, base_sa) = theme.separator_tint();
 
     let mut row_rects = Vec::with_capacity(state.items.len());
     canvas.with_clip(bounds.inset(0, 2), |canvas| {
         let mut y = bounds.1 + metrics.padding;
         for (idx, item) in state.items.iter().enumerate() {
             if item.separator_before {
-                let sa = (if dark { 34.0 } else { 28.0 } * content_p).round() as u8;
+                let sa = (f32::from(base_sa) * content_p).round() as u8;
                 if sa > 0 {
                     canvas.alpha_fill(Rect(bounds.0 + 13, y + 4, bounds.2 - 26, 1), sep_col, sa);
                 }
@@ -2058,13 +2040,13 @@ fn draw_menu_with_style(
             if highlighted {
                 let ha = (242.0 * content_p).round() as u8;
                 if ha > 0 {
-                    canvas.rounded_aa(row, Metrics::RADIUS_MENU_ITEM, theme.accent, ha);
+                    canvas.rounded_aa(row, Metrics::RADIUS_MENU_ITEM, theme.accent_fill, ha);
                 }
             }
 
             if content_a > 0 {
                 let ink = if item.disabled {
-                    theme.secondary.mix(theme.panel, 95)
+                    theme.tertiary
                 } else if highlighted {
                     theme.on_accent
                 } else {
@@ -2205,12 +2187,12 @@ pub fn draw_radio(
         canvas.specular_rim(rail, r, theme, false);
     }
     if t > 0.01 {
-        canvas.rounded_aa(rail, r, theme.accent, (t * 255.0).round() as u8);
+        canvas.rounded_aa(rail, r, theme.accent_fill, (t * 255.0).round() as u8);
         let dot_r = ((4.0 * t).round() as i32 - shrink).max(1);
         canvas.circle(cx, cy, dot_r, theme.on_accent);
     }
     let ink = if state.disabled {
-        theme.secondary
+        theme.tertiary
     } else {
         theme.text
     };
@@ -2278,7 +2260,7 @@ pub fn draw_checkbox(
         canvas.specular_rim(box_rect, r, theme, false);
     }
     if t > 0.01 {
-        canvas.rounded_aa(box_rect, r, theme.accent, (t * 255.0).round() as u8);
+        canvas.rounded_aa(box_rect, r, theme.accent_fill, (t * 255.0).round() as u8);
         if t > 0.35 {
             if spec.checked {
                 canvas.icon(box_rect, UiIcon::Check, theme.on_accent);
@@ -2296,7 +2278,7 @@ pub fn draw_checkbox(
         }
     }
     let ink = if state.disabled {
-        theme.secondary
+        theme.tertiary
     } else {
         theme.text
     };
@@ -2344,7 +2326,7 @@ pub fn draw_switch(
     let off = if theme.is_dark() {
         theme.border.mix(theme.secondary, 110)
     } else {
-        Color(110, 110, 122)
+        Color(116, 116, 116)
     };
     let track_color = mix_color(off, theme.accent, t);
     let track_alpha = lerp(92.0, 255.0, t).round() as u8;
@@ -2389,7 +2371,7 @@ pub fn draw_switch(
 
     if !spec.label.is_empty() {
         let ink = if state.disabled {
-            theme.secondary
+            theme.tertiary
         } else {
             theme.text
         };
@@ -2450,9 +2432,9 @@ pub fn draw_segmented_control(
     }
 
     let (bed_tint, bed_alpha) = if theme.is_dark() {
-        (Color(52, 52, 58), 160)
+        (Color(54, 54, 54), 160)
     } else {
-        (Color(228, 228, 234), 210)
+        (Color(230, 230, 230), 210)
     };
     canvas.glass_surface(
         bed,
@@ -2483,7 +2465,7 @@ pub fn draw_segmented_control(
         .clamp(inner.0 as f32, (inner.0 + inner.2 - seg_w) as f32) as i32;
     let thumb = Rect(thumb_x, inner.1, seg_w, inner.3);
     let thumb_tint = if theme.is_dark() {
-        Color(96, 96, 104)
+        Color(96, 96, 96)
     } else {
         Color(255, 255, 255)
     };
@@ -2697,7 +2679,7 @@ pub fn draw_step_sidebar(
                 canvas.icon(badge, UiIcon::Check, theme.accent);
             }
             StepState::Active => {
-                canvas.circle(badge.0 + 9, badge.1 + 9, 8, theme.accent);
+                canvas.circle(badge.0 + 9, badge.1 + 9, 8, theme.accent_fill);
                 canvas.text_centered(
                     badge,
                     &(idx + 1).to_string(),
@@ -2904,7 +2886,7 @@ fn draw_dialog_inner(
     let tint = if theme.is_dark() {
         Color(34, 34, 34)
     } else {
-        Color(252, 252, 254)
+        Color(252, 252, 252)
     };
     canvas.glass_surface(
         card,
@@ -3245,7 +3227,7 @@ pub fn draw_sidebar(
                 tint: if dark {
                     Color(30, 30, 30)
                 } else {
-                    Color(235, 234, 233)
+                    Color(236, 236, 236)
                 },
                 alpha: if dark { 226 } else { 224 },
                 blur: 4,
@@ -3319,18 +3301,18 @@ pub fn draw_sidebar(
                 }
             } else if is_hovered {
                 let hov = if dark {
-                    Color(235, 235, 245)
+                    Color(255, 255, 255)
                 } else {
-                    Color(60, 60, 67)
+                    Color(0, 0, 0)
                 };
-                canvas.alpha_rounded(row, radius, hov, if dark { 24 } else { 18 });
+                canvas.alpha_rounded(row, radius, hov, if dark { 22 } else { 16 });
             }
             if is_focused {
                 draw_focus_ring(canvas, row, radius, theme);
             }
 
             let icon_color = if item.disabled {
-                theme.secondary.mix(theme.panel, 45)
+                theme.tertiary
             } else if item.active && accent_selection && !preferences {
                 theme.accent
             } else {
@@ -3358,7 +3340,7 @@ pub fn draw_sidebar(
                 let label_x = if preferences { 44 } else { 32 };
                 let label_w = (row.2 - label_x - 4 - badge_w).max(20);
                 let text_color = if item.disabled {
-                    theme.secondary.mix(theme.panel, 45)
+                    theme.tertiary
                 } else {
                     theme.text
                 };
@@ -4040,9 +4022,9 @@ pub fn draw_tab_bar(
         GlassStyle {
             radius: bar_r,
             tint: if dark {
-                Color(58, 58, 64)
+                Color(58, 58, 58)
             } else {
-                Color(242, 242, 246)
+                Color(242, 242, 242)
             },
             alpha: if dark { 170 } else { 205 },
             blur: 3,
@@ -4093,7 +4075,7 @@ pub fn draw_tab_bar(
             GlassStyle {
                 radius: lens_r,
                 tint: if dark {
-                    Color(78, 78, 86)
+                    Color(80, 80, 80)
                 } else {
                     Color(255, 255, 255)
                 },
@@ -4371,7 +4353,7 @@ pub fn draw_sheet(
             tint: if dark {
                 Color(36, 36, 36)
             } else {
-                Color(248, 248, 252)
+                Color(248, 248, 248)
             },
             alpha: if dark { 222 } else { 228 },
             blur: 12,
@@ -4390,11 +4372,11 @@ pub fn draw_sheet(
     if spec.show_handle {
         let handle = Rect(rect.0 + (rect.2 - 36) / 2, rect.1 + 8, 36, 5);
         let h_color = if dark {
-            Color(235, 235, 245)
+            Color(255, 255, 255)
         } else {
-            Color(60, 60, 67)
+            Color(0, 0, 0)
         };
-        canvas.alpha_rounded(handle, 2, h_color, 78);
+        canvas.alpha_rounded(handle, 2, h_color, if dark { 64 } else { 56 });
         content_y += 10;
     }
 
@@ -4460,7 +4442,7 @@ pub fn draw_tooltip(
             tint: if dark {
                 Color(40, 40, 40)
             } else {
-                Color(252, 252, 255)
+                Color(252, 252, 252)
             },
             alpha: 236,
             blur: 6,
@@ -4729,7 +4711,7 @@ pub fn draw_ssd_titlebar(
     let bg = if dark {
         Color(38, 38, 38)
     } else {
-        Color(248, 249, 252)
+        Color(246, 246, 246)
     };
     let radius = Metrics::RADIUS_WINDOW;
 
@@ -4789,10 +4771,10 @@ pub fn draw_ssd_titlebar(
         let max_title_w = (w - side_pad * 2).max(0);
         if max_title_w >= 24 {
             let caption_color = match (dark, spec.active) {
-                (true, true) => Color(214, 217, 224),
-                (true, false) => Color(122, 125, 134),
-                (false, true) => Color(48, 52, 60),
-                (false, false) => Color(127, 132, 142),
+                (true, true) => Color(224, 224, 224),
+                (true, false) => Color(130, 130, 130),
+                (false, true) => Color(48, 48, 48),
+                (false, false) => Color(134, 134, 134),
             };
             let title_size = 13u16;
             let mut text = spec.title.to_owned();
@@ -4827,13 +4809,14 @@ pub fn draw_ssd_titlebar(
 
 /// An opaque group on the settings page.
 pub fn draw_preference_group(canvas: &mut Canvas<'_>, rect: Rect, theme: Theme) {
-    let fill = if theme.is_dark() {
-        theme.panel
+    let fill = theme.panel;
+    let border = if theme.is_dark() {
+        fill.mix(theme.border, 78)
     } else {
-        theme.panel.mix(theme.sidebar, 52)
+        theme.separator
     };
     canvas.rounded_aa(rect, Metrics::RADIUS_CARD, fill, 255);
-    canvas.stroke_rounded(rect, Metrics::RADIUS_CARD, 1, fill.mix(theme.border, 78));
+    canvas.stroke_rounded(rect, Metrics::RADIUS_CARD, 1, border);
 }
 
 pub fn draw_preference_heading(canvas: &mut Canvas<'_>, rect: Rect, label: &str, theme: Theme) {
@@ -5000,7 +4983,7 @@ pub fn draw_glass_preview(
             tint: if dark {
                 Color(38, 38, 38)
             } else {
-                Color(250, 250, 252)
+                Color(250, 250, 250)
             },
             alpha: if dark { 184 } else { 188 },
             blur: 10,
@@ -5095,7 +5078,7 @@ pub fn draw_wallpaper_tile(
     }
     if spec.selected {
         let badge = Rect(thumb.0 + thumb.2 - 22, thumb.1 + 6, 16, 16);
-        canvas.rounded_aa(badge, 8, theme.accent, 240);
+        canvas.rounded_aa(badge, 8, theme.accent_fill, 240);
         canvas.icon(Rect(badge.0 + 2, badge.1 + 2, 12, 12), UiIcon::Check, theme.on_accent);
     }
     canvas.text_centered(
@@ -5133,11 +5116,7 @@ pub fn draw_settings_card(
     appearance: Appearance,
 ) {
     let dark = theme.is_dark();
-    let tint = if dark {
-        Color(36, 36, 36)
-    } else {
-        Color(250, 250, 253)
-    };
+    let tint = theme.panel;
     canvas.glass_surface(
         rect,
         GlassStyle {
@@ -5159,16 +5138,8 @@ pub fn draw_settings_card(
 
 /// Hairline horizontal divider inside a `draw_settings_card` group.
 pub fn draw_settings_divider(canvas: &mut Canvas<'_>, rect: Rect, theme: Theme) {
-    let dark = theme.is_dark();
-    canvas.alpha_fill(
-        Rect(rect.0, rect.1, rect.2, 1),
-        if dark {
-            Color(255, 255, 255)
-        } else {
-            Color(0, 0, 0)
-        },
-        if dark { 24 } else { 18 },
-    );
+    let (color, alpha) = theme.separator_tint();
+    canvas.alpha_fill(Rect(rect.0, rect.1, rect.2, 1), color, alpha);
 }
 
 /// Settings row: title + optional subtitle on the left, 62x26 switch on the right.
@@ -5560,7 +5531,7 @@ pub fn draw_center_tile(
     let icon_rect = Rect(rect.0 + 10, rect.1 + (rect.3 - 30) / 2, 30, 30);
     let selected = spec.checked && !state.disabled;
     let (fill, ink) = if selected {
-        (theme.accent, theme.on_accent)
+        (theme.accent_fill, theme.on_accent)
     } else {
         (theme.highlight, theme.secondary)
     };
@@ -5635,9 +5606,9 @@ fn popover_style(
     GlassStyle {
         radius,
         tint: if dark {
-            Color(32, 34, 40)
+            Color(34, 34, 34)
         } else {
-            Color(246, 247, 251)
+            Color(248, 248, 248)
         },
         alpha: appearance.effective_glass_alpha(if dark { 188 } else { 208 }),
         blur: 0,
@@ -5722,12 +5693,7 @@ pub fn draw_popover_header(
 }
 
 pub fn draw_popover_divider(canvas: &mut Canvas<'_>, x: i32, y: i32, width: i32, theme: Theme) {
-    let color = if theme.is_dark() {
-        Color(235, 235, 245)
-    } else {
-        Color(60, 60, 67)
-    };
-    let alpha = if theme.is_dark() { 34 } else { 28 };
+    let (color, alpha) = theme.separator_tint();
     canvas.alpha_fill(Rect(x + 2, y, (width - 4).max(0), 1), color, alpha);
 }
 
@@ -5763,9 +5729,9 @@ pub fn draw_popover_switch(
         draw_focus_ring(canvas, track, 11, theme);
     }
     let off = if theme.is_dark() {
-        Color(118, 118, 128)
+        Color(120, 120, 120)
     } else {
-        Color(132, 132, 142)
+        Color(134, 134, 134)
     };
     let on = if state.disabled { off } else { theme.accent };
     let track_color = mix_color(off, on, t);
@@ -5851,9 +5817,9 @@ pub fn draw_popover_row(
     if let Some(icon) = spec.icon {
         let badge = Rect(x, rect.1 + (rect.3 - 26) / 2, 26, 26);
         let (fill, fill_a, icon_ink) = if spec.badge_active && !state.disabled {
-            (theme.accent, 255, theme.on_accent)
+            (theme.accent_fill, 255, theme.on_accent)
         } else if spec.badge_warning && !state.disabled {
-            (theme.warning, 255, Color(255, 255, 255))
+            (theme.warning, 255, Color(26, 26, 26))
         } else if theme.is_dark() {
             (Color(255, 255, 255), 32, theme.text)
         } else {
@@ -5878,7 +5844,7 @@ pub fn draw_popover_row(
             theme.secondary
         };
         if spec.badge_active {
-            canvas.rounded_aa(badge, 5, theme.accent, 255);
+            canvas.rounded_aa(badge, 5, theme.accent_fill, 255);
             canvas.text_centered(badge, code, Face::Interface, 10, theme.on_accent);
         } else {
             canvas.stroke_rounded(badge, 5, 1, border);
@@ -6099,7 +6065,7 @@ fn draw_cc_module_bg(
         let (fill, alpha) = if dark {
             (Color(255, 255, 255), 248)
         } else {
-            (theme.accent, 245)
+            (theme.accent_fill, 245)
         };
         canvas.rounded_aa(rect, radius, fill, alpha);
     } else if appearance.reduced_transparency {
@@ -6107,7 +6073,7 @@ fn draw_cc_module_bg(
         canvas.stroke_rounded(rect, radius, 1, theme.border);
     } else {
         let (fill, alpha) = if dark {
-            (Color(18, 20, 26), 152)
+            (Color(22, 22, 22), 152)
         } else {
             (Color(255, 255, 255), 210)
         };
@@ -6117,7 +6083,7 @@ fn draw_cc_module_bg(
             radius,
             1,
             if dark {
-                Color(255, 255, 255).mix(Color(18, 20, 26), 215)
+                Color(255, 255, 255).mix(Color(22, 22, 22), 215)
             } else {
                 Color(0, 0, 0).mix(Color(255, 255, 255), 232)
             },
@@ -6167,7 +6133,7 @@ pub fn draw_cc_pill_tile(
             // Dark Control Center active state: white circle with accent icon.
             (Color(255, 255, 255), 252, theme.accent)
         } else {
-            (theme.accent, 255, theme.on_accent)
+            (theme.accent_fill, 255, theme.on_accent)
         }
     } else if dark {
         (Color(255, 255, 255), 34, theme.text)
@@ -6259,7 +6225,7 @@ pub fn draw_cc_circle_button(
         theme.secondary
     } else if spec.active {
         if dark {
-            Color(18, 20, 24)
+            Color(22, 22, 22)
         } else {
             theme.on_accent
         }
@@ -7389,7 +7355,7 @@ mod tests {
                     "{mode:?} text on {wallpaper:?}: pressed background {pressed:?}"
                 );
                 assert!(theme.accent.contrast_ratio(pressed) >= 3.0);
-                assert!(theme.on_accent.contrast_ratio(theme.accent) >= 3.0);
+                assert!(theme.on_accent.contrast_ratio(theme.accent_fill) >= 4.5);
             }
         }
     }
@@ -8176,5 +8142,6 @@ mod tests {
         );
         assert_eq!(card_rgb.0, card_rgb.1);
         assert_eq!(card_rgb.1, card_rgb.2);
+        assert!(card_rgb.0 > Theme::for_settings(crate::ThemeMode::Dark).background.0);
     }
 }

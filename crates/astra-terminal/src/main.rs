@@ -793,7 +793,7 @@ impl Terminal {
                 }
                 if selected {
                     fg = self.theme.on_accent;
-                    bg = self.theme.accent;
+                    bg = self.theme.accent_fill;
                 }
                 let mut beam_cursor = false;
                 let mut underline_cursor = false;
@@ -801,7 +801,7 @@ impl Terminal {
                     match content.cursor.shape {
                         CursorShape::Block => {
                             fg = self.theme.on_accent;
-                            bg = self.theme.accent;
+                            bg = self.theme.accent_fill;
                         }
                         CursorShape::Beam => beam_cursor = true,
                         CursorShape::Underline => underline_cursor = true,
@@ -1197,24 +1197,47 @@ fn keyboard_bytes(event: KeyEvent, mods: Modifiers, application_cursor: bool) ->
 }
 
 fn ansi(color: Ansi, theme: Theme, palette: &alacritty_terminal::term::color::Colors) -> Color {
-    const BASE: [Color; 16] = [
-        Color(22, 28, 40),
-        Color(190, 37, 61),
-        Color(33, 121, 69),
-        Color(161, 105, 23),
-        Color(39, 88, 166),
-        Color(149, 68, 153),
-        Color(28, 115, 125),
-        Color(205, 215, 231),
-        Color(100, 115, 141),
-        Color(249, 102, 122),
-        Color(81, 193, 123),
-        Color(231, 175, 73),
-        Color(111, 155, 242),
-        Color(224, 137, 228),
-        Color(84, 192, 201),
-        Color(247, 249, 254),
+    const ANSI_LIGHT: [Color; 16] = [
+        Color(26, 26, 26),    // black
+        Color(194, 42, 46),   // red
+        Color(24, 130, 56),   // green
+        Color(148, 102, 0),   // yellow
+        Color(0, 100, 212),   // blue
+        Color(156, 46, 168),  // magenta
+        Color(14, 122, 138),  // cyan
+        Color(110, 110, 110), // white (readable on light bg)
+        Color(102, 102, 102), // bright black
+        Color(220, 50, 54),   // bright red
+        Color(32, 148, 68),   // bright green
+        Color(166, 114, 0),   // bright yellow
+        Color(0, 114, 232),   // bright blue
+        Color(178, 56, 192),  // bright magenta
+        Color(18, 138, 156),  // bright cyan
+        Color(72, 72, 72),    // bright white
     ];
+    const ANSI_DARK: [Color; 16] = [
+        Color(48, 48, 48),    // black
+        Color(255, 82, 84),   // red
+        Color(56, 209, 98),   // green
+        Color(242, 194, 52),  // yellow
+        Color(74, 164, 255),  // blue
+        Color(214, 122, 238), // magenta
+        Color(78, 206, 224),  // cyan
+        Color(212, 212, 212), // white
+        Color(132, 132, 132), // bright black
+        Color(255, 118, 120), // bright red
+        Color(102, 228, 134), // bright green
+        Color(255, 218, 96),  // bright yellow
+        Color(124, 190, 255), // bright blue
+        Color(232, 158, 248), // bright magenta
+        Color(122, 226, 240), // bright cyan
+        Color(245, 245, 245), // bright white
+    ];
+    let base = if theme.is_dark() {
+        &ANSI_DARK
+    } else {
+        &ANSI_LIGHT
+    };
     let rgb = |Rgb { r, g, b }| Color(r, g, b);
     let index = match color {
         Ansi::Spec(value) => return rgb(value),
@@ -1225,7 +1248,7 @@ fn ansi(color: Ansi, theme: Theme, palette: &alacritty_terminal::term::color::Co
         return rgb(color);
     }
     match index {
-        0..=15 => BASE[index],
+        0..=15 => base[index],
         16..=231 => {
             let i = index - 16;
             let channel = |step| if step == 0 { 0 } else { 55 + 40 * step as u8 };
@@ -1279,6 +1302,28 @@ mod tests {
                 let body_px = (240 * WIDTH + 420) as usize * 4;
                 assert_eq!(surface.pixels[header_px + 3], 255);
                 assert_eq!(surface.pixels[body_px + 3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn ansi_palettes_adapt_and_stay_legible_in_both_themes() {
+        let palette = alacritty_terminal::term::color::Colors::default();
+        let light = Theme::light();
+        let dark = Theme::dark();
+        for idx in 0u8..16 {
+            let lcol = ansi(Ansi::Indexed(idx), light, &palette);
+            let dcol = ansi(Ansi::Indexed(idx), dark, &palette);
+            assert_ne!(lcol, dcol, "ANSI index {idx} should adapt between themes");
+            assert!(
+                lcol.contrast_ratio(light.background) >= 3.8,
+                "light ANSI index {idx} ({lcol:?}) lacks contrast"
+            );
+            if idx >= 1 {
+                assert!(
+                    dcol.contrast_ratio(dark.background) >= 4.4,
+                    "dark ANSI index {idx} ({dcol:?}) lacks contrast"
+                );
             }
         }
     }

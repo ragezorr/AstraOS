@@ -276,11 +276,15 @@ pub struct Theme {
     pub sidebar: Color,
     pub highlight: Color,
     pub border: Color,
+    pub separator: Color,
     pub text: Color,
     pub secondary: Color,
+    pub tertiary: Color,
     pub accent: Color,
+    pub accent_fill: Color,
     pub on_accent: Color,
     pub danger: Color,
+    pub danger_fill: Color,
     pub success: Color,
     pub warning: Color,
 }
@@ -305,10 +309,23 @@ impl Theme {
         }
     }
 
+    /// Translucent hairline separator matching macOS `separatorColor`.
+    pub const fn separator_tint(self) -> (Color, u8) {
+        if self.background.0 < 128 {
+            (Color(255, 255, 255), 32)
+        } else {
+            (Color(0, 0, 0), 26)
+        }
+    }
+
     /// Settings uses a raised surface for its full window of grouped controls.
     pub const fn for_settings(mode: ThemeMode) -> Self {
         match mode {
-            ThemeMode::Light => Self::LIGHT,
+            ThemeMode::Light => Self {
+                background: Color(245, 245, 245),
+                panel: Color(255, 255, 255),
+                ..Self::LIGHT
+            },
             ThemeMode::Dark => Self {
                 background: Color(42, 42, 42),
                 ..Self::DARK
@@ -320,14 +337,13 @@ impl Theme {
     pub const fn for_status_popover(mode: ThemeMode) -> Self {
         match mode {
             ThemeMode::Light => Self {
-                secondary: Color(82, 82, 88),
+                secondary: Color(82, 82, 82),
                 accent: Color(0, 106, 208),
                 ..Self::LIGHT
             },
             ThemeMode::Dark => Self {
                 secondary: Color(217, 217, 217),
                 accent: Color(98, 188, 255),
-                on_accent: Self::DARK.background,
                 ..Self::DARK
             },
         }
@@ -339,15 +355,19 @@ impl Theme {
 
     const LIGHT: Self = Self {
         background: Color(255, 255, 255),
-        panel: Color(250, 250, 252),
-        sidebar: Color(238, 237, 236),
+        panel: Color(250, 250, 250),
+        sidebar: Color(238, 238, 238),
         highlight: Color(255, 255, 255),
-        border: Color(220, 220, 224),
-        text: Color(24, 24, 27),
-        secondary: Color(96, 96, 102),
+        border: Color(220, 220, 220),
+        separator: Color(230, 230, 230),
+        text: Color(26, 26, 26),
+        secondary: Color(98, 98, 98),
+        tertiary: Color(138, 138, 138),
         accent: Color(0, 136, 255),
+        accent_fill: Color(0, 100, 225),
         on_accent: Color(255, 255, 255),
         danger: Color(255, 56, 60),
+        danger_fill: Color(215, 38, 46),
         success: Color(52, 199, 89),
         warning: Color(255, 149, 0),
     };
@@ -358,11 +378,15 @@ impl Theme {
         sidebar: Color(45, 45, 45),
         highlight: Color(62, 62, 62),
         border: Color(71, 71, 71),
+        separator: Color(56, 56, 56),
         text: Color(242, 242, 242),
         secondary: Color(185, 185, 185),
-        accent: Color(43, 145, 255),
-        on_accent: Color(18, 18, 18),
-        danger: Color(255, 123, 132),
+        tertiary: Color(130, 130, 130),
+        accent: Color(0, 145, 255),
+        accent_fill: Color(0, 89, 209),
+        on_accent: Color(255, 255, 255),
+        danger: Color(255, 66, 69),
+        danger_fill: Color(217, 44, 50),
         success: Color(48, 209, 88),
         warning: Color(255, 159, 10),
     };
@@ -2366,9 +2390,9 @@ impl<'a> Canvas<'a> {
         reduced_transparency: bool,
     ) {
         let tint = if theme.is_dark() {
-            Color(30, 30, 34)
+            Color(34, 34, 34)
         } else {
-            Color(250, 250, 252)
+            Color(250, 250, 250)
         };
         let alpha = if elevated { 226 } else { 208 };
         let blur = if elevated { 12 } else { 8 };
@@ -4141,6 +4165,7 @@ mod tests {
         for theme in [
             Theme::light(),
             Theme::dark(),
+            Theme::for_settings(ThemeMode::Light),
             Theme::for_settings(ThemeMode::Dark),
         ] {
             assert!(theme.text.contrast_ratio(theme.background) >= 4.5);
@@ -4150,17 +4175,46 @@ mod tests {
             assert!(theme.secondary.contrast_ratio(theme.panel) >= 4.5);
             assert!(theme.secondary.contrast_ratio(theme.sidebar) >= 4.5);
             assert!(theme.on_accent.contrast_ratio(theme.accent) >= 3.0);
+            assert!(theme.on_accent.contrast_ratio(theme.accent_fill) >= 4.5);
             assert!(theme.on_accent.contrast_ratio(theme.danger) >= 3.0);
+            assert!(theme.on_accent.contrast_ratio(theme.danger_fill) >= 4.5);
             assert!(theme.accent.contrast_ratio(theme.background) >= 3.0);
+            assert_eq!(theme.on_accent, Color(255, 255, 255));
         }
     }
 
     #[test]
     fn dark_settings_surfaces_use_neutral_grays() {
-        let theme = Theme::for_settings(ThemeMode::Dark);
-        for Color(r, g, b) in [theme.background, theme.sidebar, theme.panel, theme.border] {
-            assert_eq!((r, g), (g, b));
+        for theme in [
+            Theme::light(),
+            Theme::dark(),
+            Theme::for_settings(ThemeMode::Light),
+            Theme::for_settings(ThemeMode::Dark),
+        ] {
+            for Color(r, g, b) in [
+                theme.background,
+                theme.sidebar,
+                theme.panel,
+                theme.highlight,
+                theme.border,
+                theme.separator,
+                theme.text,
+                theme.secondary,
+                theme.tertiary,
+            ] {
+                assert_eq!((r, g), (g, b));
+            }
         }
+        let light_settings = Theme::for_settings(ThemeMode::Light);
+        assert!(
+            light_settings.sidebar.relative_luminance()
+                < light_settings.background.relative_luminance()
+        );
+        assert!(
+            light_settings.background.relative_luminance()
+                < light_settings.panel.relative_luminance()
+        );
+        let theme = Theme::for_settings(ThemeMode::Dark);
         assert!(Theme::dark().background.relative_luminance() < theme.background.relative_luminance());
         assert!(theme.background.relative_luminance() < theme.panel.relative_luminance());
     }

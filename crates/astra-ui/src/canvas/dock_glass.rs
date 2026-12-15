@@ -268,7 +268,7 @@ impl Canvas<'_> {
                 DockGlassSurface::Tray => dock_tint(appearance.glass_intensity, dark),
                 DockGlassSurface::Tooltip => {
                     let tint = if dark {
-                        Color(43, 43, 48)
+                        Color(44, 44, 44)
                     } else {
                         Color(255, 255, 255)
                     };

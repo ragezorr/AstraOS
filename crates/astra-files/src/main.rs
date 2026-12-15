@@ -2288,10 +2288,11 @@ impl App for FilesApp {
                         12,
                         theme.secondary,
                     );
+                    let (sep_col, sep_a) = theme.separator_tint();
                     canvas.alpha_fill(
                         Rect(content_rect.0, hdr_y + 24, content_rect.2 - 12, 1),
-                        theme.border,
-                        180,
+                        sep_col,
+                        sep_a,
                     );
 
                     let list_top = content_rect.1 + LIST_HEADER_HEIGHT;
@@ -2331,6 +2332,13 @@ impl App for FilesApp {
                                     Color(0, 0, 0)
                                 };
                                 canvas.alpha_rounded(row, 8, c, if dark { 18 } else { 12 });
+                            } else if idx % 2 == 1 {
+                                let c = if dark {
+                                    Color(255, 255, 255)
+                                } else {
+                                    Color(0, 0, 0)
+                                };
+                                canvas.alpha_rounded(row, 8, c, if dark { 10 } else { 8 });
                             }
                             let (icon, icon_col) = entry_icon_and_color(entry, theme);
                             canvas.icon(Rect(row.0 + 10, row.1 + 8, 16, 16), icon, icon_col);
