@@ -163,7 +163,7 @@ pub(super) struct LauncherApp {
     app_categories: Vec<LauncherCategory>,
     pinned_keys: HashSet<String>,
     prefs: LauncherPrefs,
-    live: bool,
+    interactive: bool,
     active_category: LauncherCategory,
     query: TextInputState,
     page: usize,
@@ -193,12 +193,13 @@ impl LauncherApp {
             .iter()
             .map(|a| classify_app_category(&a.categories, a.badge, &a.exec))
             .collect();
-        let prefs = if live {
+        let interactive = !instant;
+        let prefs = if interactive {
             state_path().map(|p| read_prefs(&p)).unwrap_or_default()
         } else {
             LauncherPrefs::default()
         };
-        let pinned_keys = if live {
+        let pinned_keys = if interactive {
             pins::current().into_iter().map(|p| p.key).collect()
         } else {
             HashSet::new()
@@ -219,7 +220,7 @@ impl LauncherApp {
             app_categories,
             pinned_keys,
             prefs,
-            live,
+            interactive,
             active_category: LauncherCategory::All,
             query: TextInputState::new("", false),
             page: 0,
@@ -243,7 +244,7 @@ impl LauncherApp {
     }
 
     fn save_prefs(&self) {
-        if self.live
+        if self.interactive
             && let Some(path) = state_path()
         {
             let _ = write_prefs(&path, &self.prefs);
@@ -369,7 +370,7 @@ impl LauncherApp {
             key: key.clone(),
             desktop_id,
         };
-        if self.live
+        if self.interactive
             && let Err(error) = pins::set(&pin, !currently_pinned)
         {
             eprintln!("AstraOS Apps could not save Dock pin: {error}");
@@ -446,7 +447,7 @@ impl LauncherApp {
     fn launch_app_index(&mut self, app_idx: usize) -> Action {
         if let Some(app) = self.apps.get(app_idx).cloned() {
             self.record_launch(app_idx);
-            if self.live {
+            if self.interactive {
                 app.launch();
             }
             return self.begin_close();
@@ -1300,5 +1301,15 @@ mod tests {
         let esc = app.event(fake_key(Keysym::Escape));
         assert!(matches!(esc, Action::Redraw));
         assert!(app.context_menu.is_none());
+    }
+
+    #[test]
+    fn interactive_launcher_is_enabled_outside_live_iso_sessions() {
+        let appearance = Appearance::default();
+        let normal_session = LauncherApp::new(appearance, "en", false, false);
+        assert!(normal_session.interactive);
+
+        let snapshot_session = LauncherApp::new(appearance, "en", true, true);
+        assert!(!snapshot_session.interactive);
     }
 }
