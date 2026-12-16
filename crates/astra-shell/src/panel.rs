@@ -13,10 +13,10 @@ use std::{
 
 use astra_i18n::Messages;
 use astra_ui::{
-    A11yTree, Action, Anchor, App, Appearance, Canvas, Color, ControlState, Event, FocusManager,
-    KeyboardInteractivity, Keysym, Layer, LayerOptions, Metrics, PANEL_HEIGHT, PanelItemSpec,
-    PanelStyle, Pointer, Rect, UiIcon, WidgetId, channel, draw_panel_item, panel_item_width_full,
-    render_offscreen, run_layer,
+    A11yTree, Action, Anchor, App, AppIconImage, Appearance, Canvas, Color, ControlState, Event,
+    FocusManager, KeyboardInteractivity, Keysym, Layer, LayerOptions, Metrics, PANEL_HEIGHT,
+    PanelItemSpec, PanelStyle, Pointer, Rect, UiIcon, WidgetId, channel, draw_panel_item,
+    panel_item_width_full, panel_item_width_with_image, render_offscreen, run_layer,
 };
 
 use crate::{
@@ -40,6 +40,8 @@ enum PanelMsg {
     DeviceUsage(DeviceUsage),
     NotificationState(usize, bool),
     ActiveOverlay(Option<PanelAction>),
+    ActiveTrayOverlay(Option<String>),
+    TrayItems(Vec<crate::tray::TrayItem>),
     Backdrop(Color, bool),
     ActiveApp(Option<(String, String)>),
 }
@@ -55,6 +57,7 @@ enum PanelAction {
     Network,
     ControlCenter,
     NotificationCenter,
+    Tray(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -63,6 +66,7 @@ struct Item<'a> {
     name: &'a str,
     label: Option<&'a str>,
     icon: Option<UiIcon>,
+    icon_image: Option<&'a AppIconImage>,
     badge_label: bool,
     bold: bool,
     dnd: bool,
@@ -71,7 +75,18 @@ struct Item<'a> {
 
 impl PanelAction {
     fn id(self) -> WidgetId {
-        WidgetId(self as u64 + 1)
+        match self {
+            Self::SystemMenu => WidgetId(1),
+            Self::AppMenu => WidgetId(2),
+            Self::Install => WidgetId(3),
+            Self::Layout => WidgetId(4),
+            Self::Sound => WidgetId(5),
+            Self::Battery => WidgetId(6),
+            Self::Network => WidgetId(7),
+            Self::ControlCenter => WidgetId(8),
+            Self::NotificationCenter => WidgetId(9),
+            Self::Tray(idx) => WidgetId(1000 + idx as u64),
+        }
     }
 
     fn from_overlay_name(name: &str) -> Option<Self> {
@@ -112,6 +127,7 @@ impl PanelAction {
             Self::NotificationCenter => {
                 send_ctl("notification-center");
             }
+            Self::Tray(_) => {}
         }
     }
 }
@@ -130,7 +146,10 @@ struct PanelApp {
     notifications: Option<zbus::blocking::Connection>,
     notification_count: usize,
     dnd: bool,
+    tray: Option<crate::tray::TrayHandle>,
+    tray_items: Vec<crate::tray::TrayItem>,
     active_overlay: Option<PanelAction>,
+    active_tray_service: Option<String>,
     active_app: Option<(String, String)>,
     mean_color: Color,
     light_fg: bool,
@@ -169,7 +188,10 @@ impl PanelApp {
             notifications: None,
             notification_count: 0,
             dnd: false,
+            tray: None,
+            tray_items: Vec::new(),
             active_overlay: None,
+            active_tray_service: None,
             active_app: None,
             mean_color: Color(12, 21, 34),
             light_fg: true,
@@ -199,6 +221,17 @@ impl PanelApp {
             .borrow()
             .iter()
             .find_map(|(control, bounds)| bounds.contains(x, y).then_some(*control))
+    }
+
+    fn activate_control(&self, control: PanelAction, bounds: Rect) {
+        if let PanelAction::Tray(idx) = control {
+            if let (Some(tray), Some(item)) = (&self.tray, self.tray_items.get(idx)) {
+                let anchor_x = bounds.0 + bounds.2 / 2;
+                tray.activate(item, anchor_x, PANEL_HEIGHT, anchor_x);
+            }
+        } else {
+            control.activate(bounds, self.active_app.as_ref());
+        }
     }
 
     fn active_app_title(&self) -> Option<String> {
@@ -309,6 +342,12 @@ impl App for PanelApp {
                 PanelMsg::ActiveOverlay(next) if self.active_overlay != next => {
                     self.active_overlay = next;
                 }
+                PanelMsg::ActiveTrayOverlay(next) if self.active_tray_service != next => {
+                    self.active_tray_service = next;
+                }
+                PanelMsg::TrayItems(items) => {
+                    self.tray_items = items;
+                }
                 PanelMsg::Backdrop(mean_color, light_fg)
                     if self.mean_color != mean_color || self.light_fg != light_fg =>
                 {
@@ -342,14 +381,15 @@ impl App for PanelApp {
                         focus.tab_next();
                     }
                     Keysym::Return | Keysym::KP_Enter | Keysym::space => {
-                        if let Some((control, bounds)) = self
+                        let matched = self
                             .hits
-                            .get_mut()
+                            .borrow()
                             .iter()
                             .find(|(control, _)| focus.is_focused(control.id()))
-                        {
+                            .copied();
+                        if let Some((control, bounds)) = matched {
                             send_ctl("unfocus-panel");
-                            control.activate(*bounds, self.active_app.as_ref());
+                            self.activate_control(control, bounds);
                         }
                     }
                     _ => return Action::Ignore,
@@ -387,6 +427,17 @@ impl App for PanelApp {
                     PanelAction::ControlCenter => {
                         spawn_app("astra-settings", &["--section", "menubar"]);
                     }
+                    PanelAction::Tray(idx) => {
+                        if let (Some(tray), Some(item)) = (&self.tray, self.tray_items.get(idx)) {
+                            let anchor_x = self
+                                .hits
+                                .borrow()
+                                .iter()
+                                .find(|(a, _)| *a == action)
+                                .map_or(x, |(_, b)| b.0 + b.2 / 2);
+                            tray.context_menu(item, anchor_x, PANEL_HEIGHT, anchor_x);
+                        }
+                    }
                     _ => return Action::Ignore,
                 }
             }
@@ -398,13 +449,14 @@ impl App for PanelApp {
                     if self.keyboard_active {
                         send_ctl("unfocus-panel");
                     }
-                    if let Some((_, bounds)) = self
+                    let matched = self
                         .hits
-                        .get_mut()
+                        .borrow()
                         .iter()
                         .find(|(item, _)| *item == pressed)
-                    {
-                        pressed.activate(*bounds, self.active_app.as_ref());
+                        .map(|(_, bounds)| *bounds);
+                    if let Some(bounds) = matched {
+                        self.activate_control(pressed, bounds);
                     }
                 }
             }
@@ -447,6 +499,7 @@ impl App for PanelApp {
                 name: system_menu_name.as_str(),
                 label: None,
                 icon: Some(UiIcon::AstraMark),
+                icon_image: None,
                 badge_label: false,
                 bold: false,
                 dnd: false,
@@ -457,6 +510,7 @@ impl App for PanelApp {
                 name: app_item_label,
                 label: Some(app_item_label),
                 icon: None,
+                icon_image: None,
                 badge_label: false,
                 bold: app_item_bold,
                 dnd: false,
@@ -469,6 +523,7 @@ impl App for PanelApp {
                 name: install.as_str(),
                 label: Some(install.as_str()),
                 icon: Some(UiIcon::Disk),
+                icon_image: None,
                 badge_label: false,
                 bold: false,
                 dnd: false,
@@ -490,13 +545,39 @@ impl App for PanelApp {
         let battery_icon = self
             .battery
             .map(|battery| battery.icon(self.appearance.show_battery_percentage));
-        // Menu-bar status order: Input · Sound · Battery · Network · Control Center · Date & Time.
-        let right = [
+        let tray_fallback = self.messages.get("shell-tray-item");
+        // Menu-bar status order: Tray · Input · Sound · Battery · Network · Control Center · Date & Time.
+        let mut right: Vec<Item<'_>> = self
+            .tray_items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let raw_name = item.display_name();
+                let name = if raw_name.is_empty() {
+                    tray_fallback.as_str()
+                } else {
+                    raw_name
+                };
+                Item {
+                    action: PanelAction::Tray(idx),
+                    name,
+                    label: None,
+                    icon: item.icon.is_none().then_some(UiIcon::Apps),
+                    icon_image: item.icon.as_ref(),
+                    badge_label: false,
+                    bold: false,
+                    dnd: false,
+                    badge_count: 0,
+                }
+            })
+            .collect();
+        right.extend([
             Item {
                 action: PanelAction::Layout,
                 name: keyboard_name.as_str(),
                 label: Some(self.layout.as_str()),
                 icon: None,
+                icon_image: None,
                 badge_label: true,
                 bold: false,
                 dnd: false,
@@ -507,6 +588,7 @@ impl App for PanelApp {
                 name: volume_name.as_str(),
                 label: None,
                 icon: Some(self.volume_icon()),
+                icon_image: None,
                 badge_label: false,
                 bold: false,
                 dnd: false,
@@ -517,6 +599,7 @@ impl App for PanelApp {
                 name: battery_name.as_deref().unwrap_or_default(),
                 label: battery_pct.as_deref(),
                 icon: battery_icon,
+                icon_image: None,
                 badge_label: false,
                 bold: false,
                 dnd: false,
@@ -527,6 +610,7 @@ impl App for PanelApp {
                 name: network.as_str(),
                 label: None,
                 icon: Some(self.net.panel_icon()),
+                icon_image: None,
                 badge_label: false,
                 bold: false,
                 dnd: false,
@@ -537,12 +621,13 @@ impl App for PanelApp {
                 name: quick.as_str(),
                 label: None,
                 icon: Some(UiIcon::ControlCenter),
+                icon_image: None,
                 badge_label: false,
                 bold: false,
                 dnd: false,
                 badge_count: 0,
             },
-        ];
+        ]);
         let right: Vec<_> = right
             .into_iter()
             .filter(|item| match item.action {
@@ -554,10 +639,11 @@ impl App for PanelApp {
             .collect();
 
         let item_w = |canvas: &mut Canvas<'_>, item: Item<'_>| {
-            panel_item_width_full(
+            panel_item_width_with_image(
                 canvas,
                 item.label,
                 item.icon,
+                item.icon_image.is_some(),
                 item.badge_label,
                 item.bold,
                 item.dnd,
@@ -640,7 +726,14 @@ impl App for PanelApp {
         let mut draw_item = |canvas: &mut Canvas<'_>, item: Item<'_>, x: i32| {
             let width = item_w(canvas, item);
             let bounds = Rect(x, 0, width, h);
-            let active = self.active_overlay == Some(item.action);
+            let active = match item.action {
+                PanelAction::Tray(idx) => self
+                    .tray_items
+                    .get(idx)
+                    .zip(self.active_tray_service.as_deref())
+                    .is_some_and(|(t, active)| t.bus_name == active),
+                other => self.active_overlay == Some(other),
+            };
             focus.register(item.action.id(), true);
             let plate = draw_panel_item(
                 canvas,
@@ -651,6 +744,7 @@ impl App for PanelApp {
                     name: item.name,
                     label: item.label,
                     icon: item.icon,
+                    icon_image: item.icon_image,
                     active,
                     label_before_icon: item.action == PanelAction::Battery,
                     badge_label: item.badge_label,
@@ -713,6 +807,7 @@ impl App for PanelApp {
                     name: &name,
                     label: Some(clock_label),
                     icon: None,
+                    icon_image: None,
                     badge_label: false,
                     bold: false,
                     dnd: self.dnd,
@@ -1001,6 +1096,14 @@ pub(super) fn run_panel(
         eprintln!("astra-shell notification service: {err}");
     })
     .ok();
+    let tray_tx = tx.clone();
+    app.tray = crate::tray::start(move |items| {
+        let _ = tray_tx.send(PanelMsg::TrayItems(items));
+    })
+    .map_err(|err| {
+        eprintln!("astra-shell tray service: {err}");
+    })
+    .ok();
     send_ctl("ensure-dock");
 
     let panel_watch = connect_panel_watch();
@@ -1019,8 +1122,18 @@ pub(super) fn run_panel(
             watcher_active.store(true, Ordering::Relaxed);
             for line in BufReader::new(stream).lines().map_while(Result::ok) {
                 let mut parts = line.split_whitespace();
-                let overlay = parts.next().and_then(PanelAction::from_overlay_name);
+                let first = parts.next();
+                let overlay = first.and_then(PanelAction::from_overlay_name);
+                let tray_overlay = first
+                    .and_then(|name| name.strip_prefix("tray:"))
+                    .map(str::to_owned);
                 if tx_watch.send(PanelMsg::ActiveOverlay(overlay)).is_err() {
+                    return;
+                }
+                if tx_watch
+                    .send(PanelMsg::ActiveTrayOverlay(tray_overlay))
+                    .is_err()
+                {
                     return;
                 }
                 let seq = parts.next().and_then(|s| s.parse::<u64>().ok());
@@ -1459,6 +1572,63 @@ mod tests {
             ("none", None),
         ] {
             assert_eq!(PanelAction::from_overlay_name(wire), expected);
+        }
+    }
+
+    #[test]
+    fn panel_renders_tray_items_with_hit_rects_highlight_and_narrow_fit() {
+        let mut app = PanelApp::with_defaults(Appearance::default(), "en", false);
+        app.clock = ("12:34".into(), "Wed 16 Dec".into());
+        let icon = AppIconImage::from_rgba(16, 16, [255, 64, 192, 255].repeat(16 * 16)).unwrap();
+        app.tray_items = vec![
+            crate::tray::TrayItem {
+                id: ":1.10/StatusNotifierItem".into(),
+                bus_name: ":1.10".into(),
+                object_path: "/StatusNotifierItem".into(),
+                iface: "org.kde.StatusNotifierItem".into(),
+                title: "Sync Client".into(),
+                tooltip: String::new(),
+                status: "Active".into(),
+                item_is_menu: false,
+                menu_path: Some("/Menu".into()),
+                icon: Some(icon),
+            },
+            crate::tray::TrayItem {
+                id: ":1.11/StatusNotifierItem".into(),
+                bus_name: ":1.11".into(),
+                object_path: "/StatusNotifierItem".into(),
+                iface: "org.kde.StatusNotifierItem".into(),
+                title: "Fallback Icon".into(),
+                tooltip: String::new(),
+                status: "Active".into(),
+                item_is_menu: true,
+                menu_path: None,
+                icon: None,
+            },
+        ];
+        app.active_tray_service = Some(":1.10".into());
+
+        for width in [320, 1280] {
+            app.size.0 = width;
+            let surface = render_offscreen(width, PANEL_HEIGHT, 1, |canvas| {
+                app.draw(canvas);
+            })
+            .unwrap();
+            assert_eq!(surface.width, width);
+            let hits = app.hits.borrow();
+            assert!(
+                hits.windows(2)
+                    .all(|pair| pair[0].1.0 + pair[0].1.2 <= pair[1].1.0)
+            );
+            let tray0 = hits.iter().find(|(a, _)| *a == PanelAction::Tray(0)).unwrap().1;
+            let tray1 = hits.iter().find(|(a, _)| *a == PanelAction::Tray(1)).unwrap().1;
+            let layout = hits.iter().find(|(a, _)| *a == PanelAction::Layout).unwrap().1;
+            assert!(tray0.0 + tray0.2 <= tray1.0);
+            assert!(tray1.0 + tray1.2 <= layout.0);
+            assert_eq!(
+                app.control_at(tray0.0 + tray0.2 / 2, PANEL_HEIGHT / 2),
+                Some(PanelAction::Tray(0))
+            );
         }
     }
 }

@@ -83,6 +83,64 @@ pub fn load_desktop_icon(icon_name: &str) -> Option<AppIconImage> {
     load_icon_from_path(&path)
 }
 
+/// Loads a desktop or StatusNotifierItem icon by name or absolute path, searching an optional
+/// custom theme directory (`IconThemePath`) before falling back to system icon themes.
+pub fn load_desktop_icon_with_theme_path(
+    icon_name: &str,
+    theme_path: Option<&Path>,
+) -> Option<AppIconImage> {
+    let decoded = decode_file_uri(icon_name.trim());
+    let trimmed = decoded.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if Path::new(trimmed).is_absolute() {
+        let path = resolve_icon_path(trimmed)?;
+        return load_icon_from_path(&path);
+    }
+    if let Some(dir) = theme_path.filter(|d| d.is_dir()) {
+        let direct = dir.join(trimmed);
+        if (is_supported_icon_file(&direct)
+            || (direct.is_file() && sniff_icon_kind(&direct).is_some()))
+            && let Some(img) = load_icon_from_path(&direct)
+        {
+            return Some(img);
+        }
+        let stem = strip_known_ext(trimmed);
+        for ext in ["png", "svg", "svgz"] {
+            let candidate = dir.join(format!("{stem}.{ext}"));
+            if candidate.is_file()
+                && let Some(img) = load_icon_from_path(&candidate)
+            {
+                return Some(img);
+            }
+        }
+        if let Some(found) = find_in_theme(
+            dir,
+            stem,
+            &[
+                "status",
+                "apps",
+                "panel",
+                "categories",
+                "devices",
+                "places",
+                "actions",
+            ],
+        ) && let Some(img) = load_icon_from_path(&found)
+        {
+            return Some(img);
+        }
+        let dirs = [dir.to_path_buf()];
+        if let Some(found) = resolve_icon_path_in_dirs(trimmed, &dirs, &dirs)
+            && let Some(img) = load_icon_from_path(&found)
+        {
+            return Some(img);
+        }
+    }
+    load_desktop_icon(trimmed)
+}
+
 /// Loads a `.png`, `.svg`, or `.svgz` icon file (including extensionless temp PNG/SVG files)
 /// into an `AppIconImage` ready for AstraOS tile framing.
 pub fn load_icon_from_path(path: &Path) -> Option<AppIconImage> {
@@ -212,6 +270,13 @@ fn find_in_theme(theme_dir: &Path, stem: &str, categories: &[&str]) -> Option<Pa
         ("48x48", "png"),
         ("32x32", "png"),
         ("256x256@2", "png"),
+        ("24x24", "png"),
+        ("22x22", "png"),
+        ("16x16", "png"),
+        ("24x24", "svg"),
+        ("22x22", "svg"),
+        ("16x16", "svg"),
+        ("symbolic", "svg"),
     ];
 
     for &cat in categories {
@@ -232,7 +297,7 @@ fn find_in_theme(theme_dir: &Path, stem: &str, categories: &[&str]) -> Option<Pa
                 return Some(alt);
             }
         }
-        for numeric in ["128", "64", "48", "scalable"] {
+        for numeric in ["128", "64", "48", "scalable", "32", "24", "22", "16", "symbolic"] {
             for ext in ["svg", "png"] {
                 let candidate = theme_dir
                     .join(cat)
@@ -261,6 +326,7 @@ fn resolve_icon_path_in_dirs(
         "mimetypes",
         "actions",
         "status",
+        "panel",
     ];
 
     // 1. Standard `hicolor` apps icons (where almost all third-party apps install official logos).
@@ -598,5 +664,25 @@ mod tests {
         fs::write(&bad_path, bytes).unwrap();
 
         assert!(decode_png_file(&bad_path).is_none());
+    }
+
+    #[test]
+    fn loads_icon_from_custom_theme_path_and_small_panel_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom_theme = dir.path().join("tray-icons");
+        let status_dir = custom_theme.join("22x22/status");
+        fs::create_dir_all(&status_dir).unwrap();
+
+        let rgba = [30u8, 200, 120, 255].repeat(22 * 22);
+        save_rgba_png(&status_dir.join("sync-ok.png"), 22, 22, &rgba).unwrap();
+        save_rgba_png(&custom_theme.join("direct-badge.png"), 16, 16, &[255, 40, 40, 255].repeat(16 * 16)).unwrap();
+
+        let from_status =
+            load_desktop_icon_with_theme_path("sync-ok", Some(&custom_theme)).expect("loads 22x22/status");
+        assert_eq!((from_status.width(), from_status.height()), (22, 22));
+
+        let from_direct =
+            load_desktop_icon_with_theme_path("direct-badge", Some(&custom_theme)).expect("loads direct file");
+        assert_eq!((from_direct.width(), from_direct.height()), (16, 16));
     }
 }

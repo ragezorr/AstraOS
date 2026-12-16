@@ -29,8 +29,8 @@ pub use dock::{
 };
 #[cfg(feature = "icon-loader")]
 pub use icon_loader::{
-    astraos_brand_icon, load_desktop_icon, load_icon_from_path, load_png_image,
-    load_svg_icon_bytes, resolve_icon_path, save_rgba_png,
+    astraos_brand_icon, load_desktop_icon, load_desktop_icon_with_theme_path, load_icon_from_path,
+    load_png_image, load_svg_icon_bytes, resolve_icon_path, save_rgba_png,
 };
 pub use launcher::{
     LauncherCategory, LauncherCategoryChip, LauncherDir, LauncherItem, LauncherLayout,
@@ -89,7 +89,7 @@ pub use widgets::{
     draw_window_controls, menu_bounds, notification_action_bounds,
     notification_clear_bounds, notification_dismiss_bounds, notification_widget_rects,
     panel_item_plate_rect, panel_item_width, panel_item_width_ex, panel_item_width_full,
-    pill_slider_track,
+    panel_item_width_with_image, pill_slider_track,
     pill_slider_value_from_x, slider_key_step, slider_value_from_x, ssd_controls_layout,
 };
 

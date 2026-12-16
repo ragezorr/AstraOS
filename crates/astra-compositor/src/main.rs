@@ -65,6 +65,7 @@ struct CalloopData {
     lock_respawn_attempts: u8,
     system_menu_child: Option<Child>,
     app_menu_child: Option<(String, Child)>,
+    tray_menu_child: Option<(String, Child)>,
     dock_menu_child: Option<Child>,
     quick_settings_child: Option<Child>,
     notification_center_child: Option<Child>,
@@ -115,6 +116,13 @@ impl CalloopData {
             self.app_menu_child = None;
         }
         if self
+            .tray_menu_child
+            .as_mut()
+            .is_some_and(|(_, child)| !matches!(child.try_wait(), Ok(None)))
+        {
+            self.tray_menu_child = None;
+        }
+        if self
             .status_popup_child
             .as_mut()
             .is_some_and(|(_, child)| !matches!(child.try_wait(), Ok(None)))
@@ -142,6 +150,9 @@ impl CalloopData {
         if let Some((_, child)) = self.app_menu_child.take() {
             to_kill.push(child);
         }
+        if let Some((_, child)) = self.tray_menu_child.take() {
+            to_kill.push(child);
+        }
         if let Some((_, child)) = self.status_popup_child.take() {
             to_kill.push(child);
         }
@@ -158,6 +169,8 @@ impl CalloopData {
             Some("system-menu".to_owned())
         } else if self.app_menu_child.is_some() {
             Some("app-menu".to_owned())
+        } else if let Some((service, _)) = &self.tray_menu_child {
+            Some(format!("tray:{service}"))
         } else if self.quick_settings_child.is_some() {
             Some("control-center".to_owned())
         } else if self.notification_center_child.is_some() {
@@ -378,6 +391,27 @@ impl CalloopData {
                 match self.state.spawn_shell_args(&args) {
                     Ok(child) => self.app_menu_child = Some((key, child)),
                     Err(err) => eprintln!("Could not launch AstraOS App Menu: {err}"),
+                }
+            }
+        }
+        if let Some((service, menu_path, anchor_x)) = self.state.open_tray_menu.take()
+            && can_open_overlay
+        {
+            let same_open = self
+                .tray_menu_child
+                .as_ref()
+                .is_some_and(|(active, _)| *active == service);
+            self.close_panel_overlays();
+            if !same_open {
+                let args = vec![
+                    "--tray-menu".to_owned(),
+                    service.clone(),
+                    menu_path,
+                    anchor_x.to_string(),
+                ];
+                match self.state.spawn_shell_args(&args) {
+                    Ok(child) => self.tray_menu_child = Some((service, child)),
+                    Err(err) => eprintln!("Could not launch AstraOS Tray Menu: {err}"),
                 }
             }
         }
@@ -674,6 +708,7 @@ fn main() -> AppResult {
         lock_respawn_attempts: 0,
         system_menu_child: None,
         app_menu_child: None,
+        tray_menu_child: None,
         dock_menu_child: None,
         quick_settings_child: None,
         notification_center_child: None,
@@ -710,6 +745,7 @@ pub(crate) fn test_calloop_data(state: Astra) -> CalloopData {
         lock_respawn_attempts: 0,
         system_menu_child: None,
         app_menu_child: None,
+        tray_menu_child: None,
         dock_menu_child: None,
         quick_settings_child: None,
         notification_center_child: None,

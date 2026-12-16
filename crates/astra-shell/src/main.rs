@@ -10,6 +10,7 @@ mod screenshot;
 mod status_popup;
 mod sys;
 mod system_menu;
+mod tray;
 
 use std::{cell::RefCell, path::PathBuf, process::ExitCode};
 
@@ -38,6 +39,7 @@ enum Mode {
     Launcher,
     SystemMenu,
     AppMenu(String, i32),
+    TrayMenu(String, String, i32),
     DockMenu(system_menu::DockMenu),
     About,
     ControlCenter,
@@ -104,6 +106,22 @@ fn parse_cli() -> Result<Cli, String> {
                     .ok_or("missing --app-menu anchor x")?;
                 cli.mode = Mode::AppMenu(key, anchor_x);
                 i += 3;
+            }
+            "--tray-menu" => {
+                let service = args
+                    .get(i + 1)
+                    .cloned()
+                    .ok_or("missing --tray-menu service")?;
+                let menu_path = args
+                    .get(i + 2)
+                    .cloned()
+                    .ok_or("missing --tray-menu path")?;
+                let anchor_x = args
+                    .get(i + 3)
+                    .and_then(|value| value.parse().ok())
+                    .ok_or("missing --tray-menu anchor x")?;
+                cli.mode = Mode::TrayMenu(service, menu_path, anchor_x);
+                i += 4;
             }
             "--about" => {
                 cli.mode = Mode::About;
@@ -245,6 +263,9 @@ fn main() -> ExitCode {
         Mode::SystemMenu => system_menu::run_system_menu(appearance, &locale, cli.snapshot),
         Mode::AppMenu(key, anchor_x) => {
             system_menu::run_app_menu(&key, anchor_x, appearance, &locale, cli.snapshot)
+        }
+        Mode::TrayMenu(service, menu_path, anchor_x) => {
+            system_menu::run_tray_menu(&service, &menu_path, anchor_x, appearance, &locale, cli.snapshot)
         }
         Mode::About => system_menu::run_about(appearance, &locale, cli.snapshot),
         Mode::ControlCenter => {

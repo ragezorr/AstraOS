@@ -1,7 +1,8 @@
 use std::{
     collections::{HashSet, VecDeque},
-    fs, io,
-    os::unix::fs::MetadataExt,
+    fs,
+    io::{self, Read},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -17,9 +18,17 @@ pub struct FileEntry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_symlink: bool,
+    pub is_executable: bool,
     pub size: u64,
     pub hidden: bool,
     pub relative_dir: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutableFormat {
+    ElfBinary,
+    ShebangScript,
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +124,9 @@ fn build_file_entry(
         sym_meta
     };
     let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+    let is_executable = meta
+        .as_ref()
+        .is_some_and(|m| !is_dir && (m.mode() & 0o111) != 0);
     let size = meta
         .as_ref()
         .map_or(0, |m| if is_dir { 0 } else { m.len() });
@@ -123,6 +135,7 @@ fn build_file_entry(
         path,
         is_dir,
         is_symlink,
+        is_executable,
         size,
         hidden,
         relative_dir,
@@ -618,6 +631,80 @@ pub fn terminal_command_for_dir(dir: &Path) -> Command {
     cmd
 }
 
+fn is_shared_library_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if name.ends_with(".so") {
+        return true;
+    }
+    if let Some(idx) = name.rfind(".so.") {
+        let ver = &name[idx + 4..];
+        return !ver.is_empty() && ver.chars().all(|c| c.is_ascii_digit() || c == '.');
+    }
+    false
+}
+
+pub fn sniff_executable_format(path: &Path) -> ExecutableFormat {
+    let Ok(mut file) = fs::File::open(path) else {
+        return ExecutableFormat::Other;
+    };
+    let mut buf = [0u8; 20];
+    let Ok(n) = file.read(&mut buf) else {
+        return ExecutableFormat::Other;
+    };
+    let head = &buf[..n];
+    if head.len() >= 18 && head.starts_with(b"\x7fELF") {
+        let e_type = match head[5] {
+            1 => u16::from_le_bytes([head[16], head[17]]),
+            2 => u16::from_be_bytes([head[16], head[17]]),
+            _ => return ExecutableFormat::Other,
+        };
+        if e_type == 2 || (e_type == 3 && !is_shared_library_name(path)) {
+            return ExecutableFormat::ElfBinary;
+        }
+        return ExecutableFormat::Other;
+    }
+    if head.starts_with(b"#!") {
+        return ExecutableFormat::ShebangScript;
+    }
+    ExecutableFormat::Other
+}
+
+pub fn set_executable(path: &Path, executable: bool) -> io::Result<()> {
+    let mode = fs::metadata(path)?.mode();
+    let new_mode = if executable {
+        mode | 0o100 | ((mode & 0o040) >> 2) | ((mode & 0o004) >> 2)
+    } else {
+        mode & !0o111
+    };
+    fs::set_permissions(path, fs::Permissions::from_mode(new_mode))
+}
+
+pub fn program_command(path: &Path) -> Command {
+    let mut cmd = Command::new(path);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        cmd.current_dir(parent);
+    }
+    cmd
+}
+
+pub fn terminal_command_for_program(path: &Path, exit_prompt: &str) -> Command {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("/"));
+    let mut cmd = terminal_command_for_dir(parent);
+    cmd.arg("-e")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg("\"$1\"; status=$?; printf '\\n[%s] %s ' \"$status\" \"$2\"; read -r _")
+        .arg("--")
+        .arg(path)
+        .arg(exit_prompt);
+    cmd
+}
+
 pub fn format_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = KIB * 1024.0;
@@ -945,5 +1032,84 @@ mod tests {
                     .and_then(|v| v.parse().ok())
             })
             .unwrap_or(1000)
+    }
+
+    #[test]
+    fn sniffs_elf_pie_shared_lib_shebang_and_plain_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_elf = |ei_data: u8, e_type: u16| -> Vec<u8> {
+            let mut bytes = vec![0u8; 20];
+            bytes[0..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2; // ELF64
+            bytes[5] = ei_data;
+            let t = if ei_data == 1 {
+                e_type.to_le_bytes()
+            } else {
+                e_type.to_be_bytes()
+            };
+            bytes[16..18].copy_from_slice(&t);
+            bytes
+        };
+
+        let exec_bin = tmp.path().join("mytool");
+        fs::write(&exec_bin, make_elf(1, 2)).unwrap();
+        assert_eq!(sniff_executable_format(&exec_bin), ExecutableFormat::ElfBinary);
+
+        let pie_bin = tmp.path().join("pietool");
+        fs::write(&pie_bin, make_elf(1, 3)).unwrap();
+        assert_eq!(sniff_executable_format(&pie_bin), ExecutableFormat::ElfBinary);
+
+        let be_bin = tmp.path().join("betool");
+        fs::write(&be_bin, make_elf(2, 2)).unwrap();
+        assert_eq!(sniff_executable_format(&be_bin), ExecutableFormat::ElfBinary);
+
+        let so_lib = tmp.path().join("libfoo.so");
+        fs::write(&so_lib, make_elf(1, 3)).unwrap();
+        assert_eq!(sniff_executable_format(&so_lib), ExecutableFormat::Other);
+
+        let so_ver = tmp.path().join("libfoo.so.1.2");
+        fs::write(&so_ver, make_elf(1, 3)).unwrap();
+        assert_eq!(sniff_executable_format(&so_ver), ExecutableFormat::Other);
+
+        let script = tmp.path().join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho ok\n").unwrap();
+        assert_eq!(sniff_executable_format(&script), ExecutableFormat::ShebangScript);
+
+        let txt = tmp.path().join("notes.txt");
+        fs::write(&txt, "hello world").unwrap();
+        assert_eq!(sniff_executable_format(&txt), ExecutableFormat::Other);
+    }
+
+    #[test]
+    fn list_directory_tracks_executable_bit_and_set_executable_toggles_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("app");
+        fs::write(&bin, b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x02\0\x3e\0").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let entries = list_directory(tmp.path(), false, "").unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].is_executable);
+
+        set_executable(&bin, true).unwrap();
+        assert_eq!(fs::metadata(&bin).unwrap().mode() & 0o111, 0o111);
+        let entries = list_directory(tmp.path(), false, "").unwrap();
+        assert!(entries[0].is_executable);
+
+        set_executable(&bin, false).unwrap();
+        assert_eq!(fs::metadata(&bin).unwrap().mode() & 0o111, 0);
+
+        let cmd = program_command(&bin);
+        assert_eq!(cmd.get_program(), bin.as_os_str());
+        assert_eq!(cmd.get_current_dir(), Some(tmp.path()));
+
+        let tcmd = terminal_command_for_program(&bin, "Press Enter");
+        let args: Vec<_> = tcmd.get_args().collect();
+        assert_eq!(args[0], "--working-directory");
+        assert_eq!(args[1], tmp.path().as_os_str());
+        assert_eq!(args[2], "-e");
+        assert_eq!(args[3], "/bin/sh");
+        assert!(args.contains(&bin.as_os_str()));
+        assert!(args.contains(&std::ffi::OsStr::new("Press Enter")));
     }
 }

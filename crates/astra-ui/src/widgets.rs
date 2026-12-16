@@ -3526,6 +3526,7 @@ pub struct PanelItemSpec<'a> {
     pub name: &'a str,
     pub label: Option<&'a str>,
     pub icon: Option<UiIcon>,
+    pub icon_image: Option<&'a AppIconImage>,
     pub active: bool,
     pub label_before_icon: bool,
     pub badge_label: bool,
@@ -3549,6 +3550,7 @@ fn panel_item_content_width(
     canvas: &Canvas<'_>,
     label: Option<&str>,
     icon: Option<UiIcon>,
+    has_icon_image: bool,
     badge_label: bool,
     bold: bool,
     dnd: bool,
@@ -3566,8 +3568,11 @@ fn panel_item_content_width(
             canvas.measure_text(text, face, Metrics::FONT_SECONDARY)
         }
     });
-    let icon_width = icon.map_or(0, UiIcon::logical_width);
-    let icon_gap = if label.is_some() && icon.is_some() {
+    let icon_width = icon
+        .map(UiIcon::logical_width)
+        .unwrap_or(if has_icon_image { 16 } else { 0 });
+    let has_icon = icon.is_some() || has_icon_image;
+    let icon_gap = if label.is_some() && has_icon {
         Metrics::SPACE_XS
     } else {
         0
@@ -3600,6 +3605,36 @@ pub fn panel_item_width_ex(
     panel_item_width_full(canvas, label, icon, badge_label, false, false, 0)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn panel_item_width_with_image(
+    canvas: &Canvas<'_>,
+    label: Option<&str>,
+    icon: Option<UiIcon>,
+    has_icon_image: bool,
+    badge_label: bool,
+    bold: bool,
+    dnd: bool,
+    badge_count: usize,
+) -> i32 {
+    let has_icon = icon.is_some() || has_icon_image;
+    let pad = if badge_label || (label.is_none() && has_icon) {
+        16
+    } else {
+        Metrics::SPACE_MD
+    };
+    (panel_item_content_width(
+        canvas,
+        label,
+        icon,
+        has_icon_image,
+        badge_label,
+        bold,
+        dnd,
+        badge_count,
+    ) + pad)
+        .max(Metrics::CONTROL_COMPACT + 2)
+}
+
 pub fn panel_item_width_full(
     canvas: &Canvas<'_>,
     label: Option<&str>,
@@ -3609,13 +3644,16 @@ pub fn panel_item_width_full(
     dnd: bool,
     badge_count: usize,
 ) -> i32 {
-    let pad = if badge_label || (label.is_none() && icon.is_some()) {
-        16
-    } else {
-        Metrics::SPACE_MD
-    };
-    (panel_item_content_width(canvas, label, icon, badge_label, bold, dnd, badge_count) + pad)
-        .max(Metrics::CONTROL_COMPACT + 2)
+    panel_item_width_with_image(
+        canvas,
+        label,
+        icon,
+        false,
+        badge_label,
+        bold,
+        dnd,
+        badge_count,
+    )
 }
 
 pub fn panel_item_plate_rect(bounds: Rect, content_width: i32) -> Rect {
@@ -3639,6 +3677,7 @@ pub fn draw_panel_item(
         canvas,
         spec.label,
         spec.icon,
+        spec.icon_image.is_some(),
         spec.badge_label,
         spec.bold,
         spec.dnd,
@@ -3676,12 +3715,19 @@ pub fn draw_panel_item(
         let mut x = b.0 + x_offset;
         let mut last_icon: Option<Rect> = None;
 
-        let mut draw_icon_part = |canvas: &mut Canvas<'_>, x: &mut i32, icon: UiIcon| {
-            let iw = icon.logical_width();
-            let icon_bounds = Rect(*x, b.1, iw, b.3);
-            canvas.icon(icon_bounds, icon, ink);
-            last_icon = Some(icon_bounds);
-            *x += iw + Metrics::SPACE_XS;
+        let mut draw_icon_part = |canvas: &mut Canvas<'_>, x: &mut i32| {
+            if let Some(icon) = spec.icon {
+                let iw = icon.logical_width();
+                let icon_bounds = Rect(*x, b.1, iw, b.3);
+                canvas.icon(icon_bounds, icon, ink);
+                last_icon = Some(icon_bounds);
+                *x += iw + Metrics::SPACE_XS;
+            } else if let Some(image) = spec.icon_image {
+                let icon_bounds = Rect(*x, b.1 + (b.3 - 16) / 2, 16, 16);
+                canvas.icon_image(icon_bounds, image);
+                last_icon = Some(icon_bounds);
+                *x += 16 + Metrics::SPACE_XS;
+            }
         };
 
         let draw_label_part = |canvas: &mut Canvas<'_>, x: &mut i32, label: &str| {
@@ -3738,12 +3784,12 @@ pub fn draw_panel_item(
             if let Some(label) = spec.label {
                 draw_label_part(canvas, &mut x, label);
             }
-            if let Some(icon) = spec.icon {
-                draw_icon_part(canvas, &mut x, icon);
+            if spec.icon.is_some() || spec.icon_image.is_some() {
+                draw_icon_part(canvas, &mut x);
             }
         } else {
-            if let Some(icon) = spec.icon {
-                draw_icon_part(canvas, &mut x, icon);
+            if spec.icon.is_some() || spec.icon_image.is_some() {
+                draw_icon_part(canvas, &mut x);
             }
             if let Some(label) = spec.label {
                 draw_label_part(canvas, &mut x, label);
@@ -7239,6 +7285,7 @@ mod tests {
                     name: "Control",
                     label: None,
                     icon: Some(UiIcon::ControlCenter),
+                    icon_image: None,
                     active: false,
                     label_before_icon: false,
                     badge_label: false,

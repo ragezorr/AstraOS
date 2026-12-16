@@ -106,6 +106,7 @@ pub struct Astra {
     pub open_launcher: bool,
     pub open_system_menu: bool,
     pub open_app_menu: Option<(String, i32)>,
+    pub open_tray_menu: Option<(String, String, i32)>,
     pub open_about: bool,
     pub open_quick_settings: bool,
     pub open_notification_center: bool,
@@ -236,6 +237,7 @@ impl Astra {
             open_launcher: false,
             open_system_menu: false,
             open_app_menu: None,
+            open_tray_menu: None,
             open_about: false,
             open_quick_settings: false,
             open_notification_center: false,
@@ -1560,6 +1562,22 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
             {
                 state.open_app_menu = Some((key.to_owned(), anchor));
             }
+        } else if let Some(rest) = trimmed.strip_prefix("tray-menu\t") {
+            let mut parts = rest.split('\t');
+            if let (Some(service), Some(menu_path), Some(anchor), None) = (
+                parts.next().filter(|s| {
+                    !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                }),
+                parts.next().filter(|p| {
+                    p.starts_with('/') && !p.chars().any(|c| c.is_whitespace() || c.is_control())
+                }),
+                parts.next().and_then(|s| s.parse::<i32>().ok()),
+                parts.next(),
+            ) && !state.greeter_mode
+                && !state.lock_active
+            {
+                state.open_tray_menu = Some((service.to_owned(), menu_path.to_owned(), anchor));
+            }
         } else if trimmed == "about" {
             if !state.greeter_mode && !state.lock_active {
                 state.open_about = true;
@@ -1923,6 +1941,48 @@ mod tests {
         assert!(!state.idle_suspended);
         assert!(state.needs_redraw);
         assert!(state.lock_active);
+
+        drop(state);
+        let _ = fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn tray_menu_control_command_validates_service_path_and_lock_state() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime =
+            std::env::temp_dir().join(format!("astra-tray-ctl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let mut state = Astra::new(&mut event_loop, display, None, false).unwrap();
+
+        let send = |state: &mut Astra, msg: &[u8]| {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client.write_all(msg).unwrap();
+            let _ = client.shutdown(std::net::Shutdown::Write);
+            handle_control_stream(state, server);
+        };
+
+        // Invalid path (must start with '/') is ignored.
+        send(&mut state, b"tray-menu\t:1.42\tMenuBar\t980\n");
+        assert_eq!(state.open_tray_menu, None);
+
+        // Valid command arms open_tray_menu when unlocked.
+        send(&mut state, b"tray-menu\t:1.42\t/MenuBar\t980\n");
+        assert_eq!(
+            state.open_tray_menu,
+            Some((":1.42".to_owned(), "/MenuBar".to_owned(), 980))
+        );
+
+        // Ignored while locked.
+        state.open_tray_menu = None;
+        state.lock_active = true;
+        send(&mut state, b"tray-menu\t:1.42\t/MenuBar\t980\n");
+        assert_eq!(state.open_tray_menu, None);
 
         drop(state);
         let _ = fs::remove_dir_all(&runtime);

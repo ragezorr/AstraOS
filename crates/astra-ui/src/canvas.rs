@@ -1462,6 +1462,24 @@ impl<'a> Canvas<'a> {
         );
     }
 
+    /// Draws an RGBA icon image centered and aspect-ratio-preserved (contain-fit) inside `rect`.
+    pub fn icon_image(&mut self, rect: Rect, image: &AppIconImage) {
+        let (iw, ih) = (image.width(), image.height());
+        if rect.2 <= 0 || rect.3 <= 0 || iw == 0 || ih == 0 {
+            return;
+        }
+        let scale_fit = (rect.2 as f32 / iw as f32).min(rect.3 as f32 / ih as f32);
+        let draw_w = (iw as f32 * scale_fit).round().max(1.0) as i32;
+        let draw_h = (ih as f32 * scale_fit).round().max(1.0) as i32;
+        let dst = Rect(
+            rect.0 + (rect.2 - draw_w) / 2,
+            rect.1 + (rect.3 - draw_h) / 2,
+            draw_w,
+            draw_h,
+        );
+        self.blit_premul_rgba(dst, 0, (iw, ih), image.premul_rgba(), (0.0, 0.0, iw as f32, ih as f32));
+    }
+
     pub fn wallpaper_preview(&mut self, rect: Rect, image: &crate::wallpaper::WallpaperImage) {
         self.rounded_rgba(rect, Metrics::RADIUS_CARD, image.size(), image.rgba());
     }
@@ -1483,6 +1501,30 @@ impl<'a> Canvas<'a> {
         if rect.2 <= 0 || rect.3 <= 0 || width == 0 || height == 0 {
             return;
         }
+        let (crop_x, crop_y, crop_w, crop_h) = crate::wallpaper::cover_crop(
+            (f64::from(width), f64::from(height)),
+            (f64::from(rect.2), f64::from(rect.3)),
+        );
+        self.blit_premul_rgba(
+            rect,
+            radius,
+            (width, height),
+            rgba,
+            (crop_x as f32, crop_y as f32, crop_w as f32, crop_h as f32),
+        );
+    }
+
+    fn blit_premul_rgba(
+        &mut self,
+        rect: Rect,
+        radius: i32,
+        (width, height): (u32, u32),
+        rgba: &[u8],
+        (crop_x, crop_y, crop_w, crop_h): (f32, f32, f32, f32),
+    ) {
+        if rect.2 <= 0 || rect.3 <= 0 || width == 0 || height == 0 {
+            return;
+        }
         let scale = self.scale;
         let bounds = self.clip.intersection(Rect(
             rect.0 * scale,
@@ -1499,12 +1541,6 @@ impl<'a> Canvas<'a> {
         let cx = rect.0 as f32 + half_w;
         let cy = rect.1 as f32 + half_h;
         let rad = (radius.min(rect.2 / 2).min(rect.3 / 2).max(0)) as f32;
-        let (crop_x, crop_y, crop_w, crop_h) = crate::wallpaper::cover_crop(
-            (f64::from(width), f64::from(height)),
-            (f64::from(rect.2), f64::from(rect.3)),
-        );
-        let (crop_x, crop_y, crop_w, crop_h) =
-            (crop_x as f32, crop_y as f32, crop_w as f32, crop_h as f32);
         let iw = width as usize;
         let ih = height as usize;
 
@@ -4687,5 +4723,20 @@ mod tests {
             .map(|px| Color(px[2], px[1], px[0]).relative_luminance())
             .fold(1.0_f32, f32::min);
         assert!(min_luma < 0.72, "soft shadow must darken around white glyphs, got min luma {min_luma}");
+    }
+
+    #[test]
+    fn icon_image_contain_fits_wide_aspect_without_cropping() {
+        // 16x8 solid orange icon rendered inside a 16x16 square should keep top/bottom margins empty.
+        let wide = AppIconImage::from_rgba(16, 8, [255, 128, 0, 255].repeat(16 * 8)).unwrap();
+        let surface = render_offscreen(16, 16, 1, |canvas| {
+            canvas.clear_transparent();
+            canvas.icon_image(Rect(0, 0, 16, 16), &wide);
+        })
+        .unwrap();
+        // Top row (y = 0) and bottom row (y = 15) must remain transparent; center (8, 8) opaque.
+        assert_eq!(surface.pixels[3], 0);
+        assert_eq!(surface.pixels[(15 * 16) * 4 + 3], 0);
+        assert!(surface.pixels[(8 * 16 + 8) * 4 + 3] > 200);
     }
 }

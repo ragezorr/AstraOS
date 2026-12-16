@@ -40,6 +40,55 @@ const DOCK_SETTINGS: u32 = 29;
 const DOCK_VIEW_GRID: u32 = 30;
 const DOCK_VIEW_LIST: u32 = 31;
 const DOCK_WINDOW_BASE: u32 = 100;
+const TRAY_BACK_ID: u32 = u32::MAX;
+const TRAY_ITEM_BASE: u32 = 1000;
+
+struct TrayMenuState {
+    service: String,
+    menu_path: String,
+    anchor_x: i32,
+    back_label: String,
+    nodes: Vec<crate::tray::DbusMenuNode>,
+    stack: Vec<Vec<crate::tray::DbusMenuNode>>,
+}
+
+impl TrayMenuState {
+    fn build_items(&self) -> Vec<MenuItem> {
+        let mut items = Vec::new();
+        if !self.stack.is_empty() {
+            items.push(MenuItem {
+                id: TRAY_BACK_ID,
+                label: self.back_label.clone(),
+                shortcut: None,
+                icon: None,
+                checked: false,
+                disabled: false,
+                separator_before: false,
+            });
+        }
+        let mut pending_sep = !items.is_empty();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            if !node.visible {
+                continue;
+            }
+            if node.is_separator {
+                pending_sep = !items.is_empty();
+                continue;
+            }
+            items.push(MenuItem {
+                id: TRAY_ITEM_BASE + idx as u32,
+                label: node.label.clone(),
+                shortcut: node.has_submenu.then(|| "›".to_owned()),
+                icon: None,
+                checked: node.checked,
+                disabled: !node.enabled,
+                separator_before: pending_sep,
+            });
+            pending_sep = false;
+        }
+        items
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct DockWindowEntry {
@@ -405,6 +454,7 @@ pub(super) struct SystemMenuApp {
     menu: MenuState,
     dock_app: Option<DockMenuActions>,
     app_menu: Option<(String, i32)>,
+    tray_menu: Option<TrayMenuState>,
     glass: OverlayGlass,
     hits: RefCell<SystemMenuHits>,
 }
@@ -414,7 +464,7 @@ impl SystemMenuApp {
         let messages = Messages::new(locale);
         let mut menu = MenuState::default();
         menu.open_at_settled(menu_anchor(), system_menu_items(&messages));
-        Self::with_menu(appearance, menu, None, None, instant)
+        Self::with_menu(appearance, menu, None, None, None, instant)
     }
 
     pub(super) fn new_app_menu(
@@ -433,8 +483,33 @@ impl SystemMenuApp {
             menu,
             None,
             Some((key.to_owned(), anchor_x)),
+            None,
             instant,
         )
+    }
+
+    pub(super) fn new_tray_menu(
+        service: &str,
+        menu_path: &str,
+        anchor_x: i32,
+        nodes: Vec<crate::tray::DbusMenuNode>,
+        appearance: Appearance,
+        locale: &str,
+        instant: bool,
+    ) -> Self {
+        let messages = Messages::new(locale);
+        let tray = TrayMenuState {
+            service: service.to_owned(),
+            menu_path: menu_path.to_owned(),
+            anchor_x,
+            back_label: messages.get("shell-tray-back"),
+            nodes,
+            stack: Vec::new(),
+        };
+        let mut menu = MenuState::default();
+        let anchor = Rect(anchor_x.max(PANEL_POPOVER_MARGIN), PANEL_HEIGHT, 1, 1);
+        menu.open_at_settled(anchor, tray.build_items());
+        Self::with_menu(appearance, menu, None, None, Some(tray), instant)
     }
 
     fn with_menu(
@@ -442,6 +517,7 @@ impl SystemMenuApp {
         mut menu: MenuState,
         dock_app: Option<DockMenuActions>,
         app_menu: Option<(String, i32)>,
+        tray_menu: Option<TrayMenuState>,
         instant: bool,
     ) -> Self {
         menu.highlighted = None;
@@ -457,6 +533,7 @@ impl SystemMenuApp {
             menu,
             dock_app,
             app_menu,
+            tray_menu,
             glass: OverlayGlass::new(namespace, !instant),
             hits: RefCell::new(SystemMenuHits::default()),
         }
@@ -477,6 +554,42 @@ impl SystemMenuApp {
     }
 
     fn activate(&mut self, id: u32) -> Action {
+        if let Some(tray) = &mut self.tray_menu {
+            if id == TRAY_BACK_ID {
+                if let Some(prev) = tray.stack.pop() {
+                    tray.nodes = prev;
+                    let anchor = self.menu.anchor;
+                    self.menu.open_at_settled(anchor, tray.build_items());
+                    self.menu.highlighted = None;
+                    return Action::Redraw;
+                }
+                return Action::Ignore;
+            }
+            let Some(idx) = id.checked_sub(TRAY_ITEM_BASE).map(|v| v as usize) else {
+                return Action::Ignore;
+            };
+            let Some(node) = tray.nodes.get(idx).cloned() else {
+                return Action::Ignore;
+            };
+            if node.has_submenu {
+                let children = if !node.children.is_empty() {
+                    node.children
+                } else {
+                    crate::tray::fetch_dbusmenu_submenu(&tray.service, &tray.menu_path, node.id)
+                        .unwrap_or_default()
+                };
+                if !children.is_empty() {
+                    let prev = std::mem::replace(&mut tray.nodes, children);
+                    tray.stack.push(prev);
+                    let anchor = self.menu.anchor;
+                    self.menu.open_at_settled(anchor, tray.build_items());
+                    self.menu.highlighted = None;
+                    return Action::Redraw;
+                }
+            }
+            crate::tray::activate_dbusmenu_item(&tray.service, &tray.menu_path, node.id);
+            return self.begin_close();
+        }
         if let Some((key, _)) = &self.app_menu {
             let command = match id {
                 DOCK_NEW => "new-dock",
@@ -683,6 +796,11 @@ impl App for SystemMenuApp {
                             Action::Ignore
                         }
                     }
+                    Keysym::Left | Keysym::BackSpace
+                        if self.tray_menu.as_ref().is_some_and(|t| !t.stack.is_empty()) =>
+                    {
+                        self.activate(TRAY_BACK_ID)
+                    }
                     _ => Action::Ignore,
                 }
             }
@@ -764,6 +882,40 @@ pub(super) fn run_app_menu(
     run_menu(app, snapshot)
 }
 
+pub(super) fn run_tray_menu(
+    service: &str,
+    menu_path: &str,
+    anchor_x: i32,
+    appearance: Appearance,
+    locale: &str,
+    snapshot: Option<PathBuf>,
+) -> ExitCode {
+    let nodes = if snapshot.is_some() {
+        Vec::new()
+    } else {
+        match crate::tray::fetch_dbusmenu(service, menu_path) {
+            Ok(nodes) => nodes,
+            Err(err) => {
+                eprintln!("astra-shell tray-menu fetch failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+    let app = SystemMenuApp::new_tray_menu(
+        service,
+        menu_path,
+        anchor_x,
+        nodes,
+        appearance,
+        locale,
+        snapshot.is_some(),
+    );
+    if app.menu.items.is_empty() && snapshot.is_none() {
+        return ExitCode::SUCCESS;
+    }
+    run_menu(app, snapshot)
+}
+
 pub(super) fn run_dock_menu(
     mut request: DockMenu,
     appearance: Appearance,
@@ -819,7 +971,7 @@ pub(super) fn run_dock_menu(
         windows: request.windows_list,
         new_window_desktop_id,
     };
-    let app = SystemMenuApp::with_menu(appearance, menu, Some(actions), None, instant);
+    let app = SystemMenuApp::with_menu(appearance, menu, Some(actions), None, None, instant);
     run_menu(app, snapshot)
 }
 
@@ -870,6 +1022,24 @@ fn run_menu(mut app: SystemMenuApp, snapshot: Option<PathBuf>) -> ExitCode {
             Anchor::TOP | Anchor::LEFT,
             (surf_w as u32, surf_h as u32),
             (surf_y, 0, 0, surf_x),
+        )
+    } else if let Some(tray) = &app.tray_menu {
+        let surf_w = 340_i32.min(screen_w);
+        let surf_h = ((app.menu.items.len() as i32 * 30 + 64).clamp(160, 560))
+            .min((screen_h - PANEL_HEIGHT - 12).max(160));
+        let surf_x = (tray.anchor_x - surf_w / 2).clamp(0, (screen_w - surf_w).max(0));
+        app.menu.anchor = Rect(
+            (tray.anchor_x - surf_x).clamp(8, (surf_w - 8).max(8)),
+            PANEL_HEIGHT,
+            1,
+            1,
+        );
+        app.size = (surf_w, surf_h);
+        popup_layer_options(
+            namespace,
+            Anchor::TOP | Anchor::LEFT,
+            (surf_w as u32, surf_h as u32),
+            (0, 0, 0, surf_x),
         )
     } else if let Some((_, anchor_x)) = app.app_menu {
         let surf_w = 300_i32.min(screen_w);
@@ -1298,6 +1468,7 @@ mod tests {
                 windows: Vec::new(),
                 new_window_desktop_id: None,
             }),
+            None,
             None,
             true,
         );

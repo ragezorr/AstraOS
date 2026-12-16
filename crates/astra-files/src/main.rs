@@ -27,10 +27,11 @@ use astra_ui::{
     draw_toolbar_group, draw_toolbar_title, draw_window_controls, render_offscreen,
 };
 use ops::{
-    ConflictPolicy, FileEntry, NameError, OpError, copy_paths_with_progress, create_folder,
-    empty_trash_in, format_size, list_directory, move_to_trash_in, rename_entry,
-    restore_from_trash_in, search_directory_recursive, terminal_command_for_dir, trash_files_dir,
-    trash_root,
+    ConflictPolicy, ExecutableFormat, FileEntry, NameError, OpError, copy_paths_with_progress,
+    create_folder, empty_trash_in, format_size, list_directory, move_to_trash_in, program_command,
+    rename_entry, restore_from_trash_in, search_directory_recursive, set_executable,
+    sniff_executable_format, terminal_command_for_dir, terminal_command_for_program,
+    trash_files_dir, trash_root,
 };
 
 const HEADER: i32 = 52;
@@ -90,6 +91,10 @@ const ACT_FOLDER_TERMINAL: u32 = 13;
 const ACT_OPEN_CONTAINING: u32 = 14;
 const ACT_MOUNT_DRIVE: u32 = 15;
 const ACT_EJECT_DRIVE: u32 = 16;
+const ACT_RUN: u32 = 17;
+const ACT_RUN_TERMINAL: u32 = 18;
+const ACT_OPEN_DEFAULT: u32 = 19;
+const ACT_TOGGLE_EXEC: u32 = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -131,6 +136,12 @@ enum Modal {
         focus_btn: usize, // 0=Cancel, 1=KeepBoth, 2=Replace
     },
     EmptyTrash {
+        focus_confirm: bool,
+    },
+    ConfirmRun {
+        path: PathBuf,
+        name: String,
+        in_terminal: bool,
         focus_confirm: bool,
     },
 }
@@ -955,16 +966,109 @@ impl FilesApp {
     }
 
     fn open_selected(&mut self) {
-        let Some(first) = self.single_entry() else {
+        let Some(first) = self.single_entry().cloned() else {
             return;
         };
         if first.is_dir {
-            self.navigate_to(first.path.clone(), true);
+            self.navigate_to(first.path, true);
+            return;
+        }
+        match sniff_executable_format(&first.path) {
+            ExecutableFormat::ElfBinary => {
+                if first.is_executable {
+                    self.launch_program(&first.path, &first.name, false);
+                } else {
+                    self.modal = Some(Modal::ConfirmRun {
+                        path: first.path,
+                        name: first.name,
+                        in_terminal: false,
+                        focus_confirm: true,
+                    });
+                }
+            }
+            ExecutableFormat::ShebangScript if first.is_executable => {
+                self.launch_program(&first.path, &first.name, false);
+            }
+            _ => {
+                self.open_with_default(&first.path, &first.name);
+            }
+        }
+    }
+
+    fn launch_program(&mut self, path: &Path, name: &str, in_terminal: bool) {
+        let cmd = if in_terminal {
+            let prompt = self.messages.get("files-terminal-exit-prompt");
+            terminal_command_for_program(path, &prompt)
         } else {
-            // Try xdg-open if available, reaping child on a detached waiter thread.
-            let mut cmd = std::process::Command::new("xdg-open");
-            cmd.arg(&first.path);
-            let _ = spawn_detached(cmd);
+            program_command(path)
+        };
+        if let Err(err) = spawn_detached(cmd) {
+            let detail = err.to_string();
+            let msg = self
+                .messages
+                .get_with_args("files-err-launch", &[("name", name), ("detail", &detail)]);
+            self.banner = Some((AlertKind::Error, msg));
+        }
+    }
+
+    fn open_with_default(&mut self, path: &Path, name: &str) {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(path);
+        if let Err(err) = spawn_detached(cmd) {
+            let detail = err.to_string();
+            let msg = self
+                .messages
+                .get_with_args("files-err-launch", &[("name", name), ("detail", &detail)]);
+            self.banner = Some((AlertKind::Error, msg));
+        }
+    }
+
+    fn run_selected(&mut self, in_terminal: bool) {
+        let Some(first) = self.single_entry().cloned() else {
+            return;
+        };
+        if first.is_dir {
+            return;
+        }
+        if !first.is_executable {
+            if let Err(err) = set_executable(&first.path, true) {
+                let msg = self
+                    .messages
+                    .get_with_args("files-err-operation", &[("detail", &err.to_string())]);
+                self.banner = Some((AlertKind::Error, msg));
+                return;
+            }
+            self.reload_dir();
+        }
+        self.launch_program(&first.path, &first.name, in_terminal);
+    }
+
+    fn toggle_selected_executable(&mut self) {
+        let Some(first) = self.single_entry().cloned() else {
+            return;
+        };
+        if first.is_dir {
+            return;
+        }
+        if let Err(err) = set_executable(&first.path, !first.is_executable) {
+            let msg = self
+                .messages
+                .get_with_args("files-err-operation", &[("detail", &err.to_string())]);
+            self.banner = Some((AlertKind::Error, msg));
+            return;
+        }
+        self.reload_dir();
+    }
+
+    fn entry_kind_label(&self, entry: &FileEntry) -> String {
+        if entry.is_symlink {
+            self.messages.get("files-kind-link")
+        } else if entry.is_dir {
+            self.messages.get("files-kind-folder")
+        } else if entry.is_executable && !is_document_or_media_extension(&entry.path) {
+            self.messages.get("files-kind-program")
+        } else {
+            self.messages.get("files-kind-file")
         }
     }
 
@@ -1195,7 +1299,116 @@ impl FilesApp {
             } else {
                 let single = self.single_entry();
                 if let Some(entry) = single {
-                    items.push(item(ACT_OPEN, "files-action-open", Some("Enter"), false));
+                    if entry.is_dir {
+                        items.push(item(ACT_OPEN, "files-action-open", Some("Enter"), false));
+                    } else {
+                        match sniff_executable_format(&entry.path) {
+                            ExecutableFormat::ElfBinary => {
+                                let run_key = if entry.is_executable {
+                                    "files-action-run"
+                                } else {
+                                    "files-action-run-as-program"
+                                };
+                                items.push(item(ACT_RUN, run_key, Some("Enter"), false));
+                                items.push(item(
+                                    ACT_RUN_TERMINAL,
+                                    "files-action-run-terminal",
+                                    None,
+                                    false,
+                                ));
+                                items.push(MenuItem {
+                                    checked: entry.is_executable,
+                                    ..item(
+                                        ACT_TOGGLE_EXEC,
+                                        "files-action-executable",
+                                        None,
+                                        false,
+                                    )
+                                });
+                            }
+                            ExecutableFormat::ShebangScript => {
+                                if entry.is_executable {
+                                    items.push(item(
+                                        ACT_RUN,
+                                        "files-action-run",
+                                        Some("Enter"),
+                                        false,
+                                    ));
+                                    items.push(item(
+                                        ACT_RUN_TERMINAL,
+                                        "files-action-run-terminal",
+                                        None,
+                                        false,
+                                    ));
+                                    items.push(item(
+                                        ACT_OPEN_DEFAULT,
+                                        "files-action-open",
+                                        None,
+                                        false,
+                                    ));
+                                } else {
+                                    items.push(item(
+                                        ACT_OPEN,
+                                        "files-action-open",
+                                        Some("Enter"),
+                                        false,
+                                    ));
+                                    items.push(item(
+                                        ACT_RUN,
+                                        "files-action-run-as-program",
+                                        None,
+                                        false,
+                                    ));
+                                    items.push(item(
+                                        ACT_RUN_TERMINAL,
+                                        "files-action-run-terminal",
+                                        None,
+                                        false,
+                                    ));
+                                }
+                                items.push(MenuItem {
+                                    checked: entry.is_executable,
+                                    ..item(
+                                        ACT_TOGGLE_EXEC,
+                                        "files-action-executable",
+                                        None,
+                                        false,
+                                    )
+                                });
+                            }
+                            ExecutableFormat::Other => {
+                                items.push(item(
+                                    ACT_OPEN,
+                                    "files-action-open",
+                                    Some("Enter"),
+                                    false,
+                                ));
+                                if entry.is_executable {
+                                    items.push(item(
+                                        ACT_RUN,
+                                        "files-action-run-as-program",
+                                        None,
+                                        false,
+                                    ));
+                                    items.push(item(
+                                        ACT_RUN_TERMINAL,
+                                        "files-action-run-terminal",
+                                        None,
+                                        false,
+                                    ));
+                                    items.push(MenuItem {
+                                        checked: true,
+                                        ..item(
+                                            ACT_TOGGLE_EXEC,
+                                            "files-action-executable",
+                                            None,
+                                            false,
+                                        )
+                                    });
+                                }
+                            }
+                        }
+                    }
                     if !self.search.text().trim().is_empty()
                         && !toolbar
                         && entry
@@ -1295,6 +1508,14 @@ impl FilesApp {
         self.menu.close();
         match action_id {
             ACT_OPEN => self.open_selected(),
+            ACT_RUN => self.run_selected(false),
+            ACT_RUN_TERMINAL => self.run_selected(true),
+            ACT_OPEN_DEFAULT => {
+                if let Some(first) = self.single_entry().cloned() {
+                    self.open_with_default(&first.path, &first.name);
+                }
+            }
+            ACT_TOGGLE_EXEC => self.toggle_selected_executable(),
             ACT_OPEN_CONTAINING => self.open_containing_folder(),
             ACT_MOUNT_DRIVE => {
                 if let Some(idx) = self.menu_drive_idx.take() {
@@ -1390,6 +1611,24 @@ impl FilesApp {
                     self.start_empty_trash();
                 }
             }
+            Modal::ConfirmRun {
+                path,
+                name,
+                in_terminal,
+                focus_confirm,
+            } => {
+                if focus_confirm {
+                    if let Err(err) = set_executable(&path, true) {
+                        let msg = self
+                            .messages
+                            .get_with_args("files-err-operation", &[("detail", &err.to_string())]);
+                        self.banner = Some((AlertKind::Error, msg));
+                    } else {
+                        self.reload_dir();
+                        self.launch_program(&path, &name, in_terminal);
+                    }
+                }
+            }
         }
     }
 
@@ -1438,17 +1677,19 @@ impl FilesApp {
                 }
                 _ => Action::Ignore,
             },
-            Some(Modal::EmptyTrash { focus_confirm }) => match key.keysym {
-                Keysym::Tab | Keysym::Left | Keysym::Right => {
-                    *focus_confirm = !*focus_confirm;
-                    Action::Redraw
+            Some(Modal::EmptyTrash { focus_confirm } | Modal::ConfirmRun { focus_confirm, .. }) => {
+                match key.keysym {
+                    Keysym::Tab | Keysym::Left | Keysym::Right => {
+                        *focus_confirm = !*focus_confirm;
+                        Action::Redraw
+                    }
+                    Keysym::Return | Keysym::KP_Enter | Keysym::space => {
+                        self.submit_modal();
+                        Action::Redraw
+                    }
+                    _ => Action::Ignore,
                 }
-                Keysym::Return | Keysym::KP_Enter | Keysym::space => {
-                    self.submit_modal();
-                    Action::Redraw
-                }
-                _ => Action::Ignore,
-            },
+            }
             None => Action::Ignore,
         }
     }
@@ -1802,7 +2043,8 @@ impl FilesApp {
                     if hits.modal_confirm.is_some_and(|r| r.contains(x, y)) {
                         match modal {
                             Modal::Conflict { focus_btn, .. } => *focus_btn = 2,
-                            Modal::EmptyTrash { focus_confirm } => *focus_confirm = true,
+                            Modal::EmptyTrash { focus_confirm }
+                            | Modal::ConfirmRun { focus_confirm, .. } => *focus_confirm = true,
                             _ => {}
                         }
                         self.submit_modal();
@@ -2759,13 +3001,7 @@ impl App for FilesApp {
                                     theme.secondary,
                                 );
                             }
-                            let kind = if entry.is_symlink {
-                                self.messages.get("files-kind-link")
-                            } else if entry.is_dir {
-                                self.messages.get("files-kind-folder")
-                            } else {
-                                self.messages.get("files-kind-file")
-                            };
+                            let kind = self.entry_kind_label(entry);
                             canvas.text(
                                 Rect(kind_col_x, row.1, 90, row.3),
                                 &kind,
@@ -2985,11 +3221,7 @@ impl App for FilesApp {
                                 14,
                                 theme.text,
                             );
-                            let kind = if entry.is_symlink {
-                                self.messages.get("files-kind-link")
-                            } else {
-                                self.messages.get("files-kind-file")
-                            };
+                            let kind = self.entry_kind_label(entry);
                             let meta = format!("{} · {}", kind, format_size(entry.size));
                             let mw = canvas
                                 .measure_text(&meta, Face::Interface, 12)
@@ -3140,6 +3372,46 @@ impl App for FilesApp {
                             confirm_id: ids::DIALOG_CONFIRM,
                             confirm_label: &self.messages.get("files-action-empty-trash"),
                             dangerous: true,
+                            cancel_state: ControlState {
+                                focused: !*focus_confirm,
+                                ..Default::default()
+                            },
+                            confirm_state: ControlState {
+                                focused: *focus_confirm,
+                                ..Default::default()
+                            },
+                            open_progress: 1.0,
+                            pointer: self.pointer,
+                        },
+                        theme,
+                        appearance,
+                    );
+                    modal_cancel = Some(layout.cancel_rect);
+                    modal_confirm = Some(layout.confirm_rect);
+                }
+                Modal::ConfirmRun {
+                    name,
+                    focus_confirm,
+                    ..
+                } => {
+                    let title = self
+                        .messages
+                        .get_with_args("files-dialog-run-title", &[("name", name)]);
+                    let body = self
+                        .messages
+                        .get_with_args("files-dialog-run-body", &[("name", name)]);
+                    let layout = draw_dialog(
+                        canvas,
+                        &mut a11y,
+                        &DialogSpec {
+                            id: ids::DIALOG,
+                            title: &title,
+                            body: &body,
+                            cancel_id: ids::DIALOG_CANCEL,
+                            cancel_label: &self.messages.get("files-dialog-cancel"),
+                            confirm_id: ids::DIALOG_CONFIRM,
+                            confirm_label: &self.messages.get("files-dialog-run-confirm"),
+                            dangerous: false,
                             cancel_state: ControlState {
                                 focused: !*focus_confirm,
                                 ..Default::default()
@@ -3402,16 +3674,62 @@ fn draw_conflict_modal(
     (layout.close_rect, c_rect, kb_rect, rep_rect)
 }
 
+fn is_document_or_media_extension(path: &Path) -> bool {
+    let Some(ext) = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+    else {
+        return false;
+    };
+    matches!(
+        ext.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "svg"
+            | "gif"
+            | "bmp"
+            | "ico"
+            | "md"
+            | "txt"
+            | "pdf"
+            | "doc"
+            | "docx"
+            | "odt"
+            | "rtf"
+            | "log"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "xz"
+            | "zst"
+            | "7z"
+            | "iso"
+    )
+}
+
 fn entry_icon_and_color(entry: &FileEntry, theme: Theme) -> (UiIcon, Color) {
     if entry.is_dir {
         return (UiIcon::Folder, Color(46, 152, 255));
+    }
+    let dark = theme.is_dark();
+    if entry.is_executable && !is_document_or_media_extension(&entry.path) {
+        return (
+            UiIcon::Terminal,
+            if dark {
+                Color(98, 214, 148)
+            } else {
+                Color(34, 152, 86)
+            },
+        );
     }
     let ext = entry
         .path
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    let dark = theme.is_dark();
     match ext.as_deref() {
         Some("png" | "jpg" | "jpeg" | "webp" | "svg" | "gif" | "bmp" | "ico") => {
             (UiIcon::Image, Color(242, 146, 36))
@@ -3505,6 +3823,7 @@ mod tests {
                 path: dir.path().join(format!("File {i}")),
                 is_dir: false,
                 is_symlink: false,
+                is_executable: false,
                 size: 0,
                 hidden: false,
                 relative_dir: None,
@@ -3627,6 +3946,7 @@ mod tests {
                 path: dir.path().join(name),
                 is_dir,
                 is_symlink: false,
+                is_executable: false,
                 size: 0,
                 hidden: false,
                 relative_dir: None,
@@ -3748,6 +4068,7 @@ mod tests {
             path: nested.join("alpha-nested.txt"),
             is_dir: false,
             is_symlink: false,
+            is_executable: false,
             size: 6,
             hidden: false,
             relative_dir: Some("sub".into()),
@@ -3810,5 +4131,152 @@ mod tests {
                 assert_eq!(s_cols.width, WIDTH);
             }
         }
+    }
+
+    #[test]
+    fn open_selected_runs_executable_program_and_prompts_for_non_executable_elf() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran.txt");
+        let script = tmp.path().join("run-me");
+        std::fs::write(&script, "#!/bin/sh\necho launched > ran.txt\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let elf_nonexec = tmp.path().join("my-binary");
+        let mut elf_bytes = vec![0u8; 20];
+        elf_bytes[0..4].copy_from_slice(b"\x7fELF");
+        elf_bytes[4] = 2;
+        elf_bytes[5] = 1;
+        elf_bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
+        std::fs::write(&elf_nonexec, elf_bytes).unwrap();
+        std::fs::set_permissions(&elf_nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (tx, _rx) = channel::channel();
+        let mut app = FilesApp::new(
+            tmp.path().to_path_buf(),
+            Appearance::default(),
+            Messages::new("en"),
+            tx,
+        );
+
+        // Selecting and opening the executable script spawns it directly in its directory.
+        let run_idx = app.entries.iter().position(|e| e.name == "run-me").unwrap();
+        app.select_entry(run_idx, false);
+        app.open_selected();
+        assert!(app.modal.is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !marker.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap().trim(),
+            "launched"
+        );
+
+        // Selecting and opening a non-executable ELF opens ConfirmRun modal.
+        let elf_idx = app
+            .entries
+            .iter()
+            .position(|e| e.name == "my-binary")
+            .unwrap();
+        app.select_entry(elf_idx, false);
+        app.open_selected();
+        assert!(matches!(
+            app.modal,
+            Some(Modal::ConfirmRun {
+                focus_confirm: true,
+                ..
+            })
+        ));
+        app.submit_modal();
+        assert!(app.modal.is_none());
+        assert_ne!(
+            std::fs::metadata(&elf_nonexec).unwrap().permissions().mode() & 0o111,
+            0
+        );
+    }
+
+    #[test]
+    fn context_menu_exposes_program_actions_for_elf_binaries_and_keeps_regular_files_clean() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let make_elf = || {
+            let mut b = vec![0u8; 20];
+            b[0..4].copy_from_slice(b"\x7fELF");
+            b[4] = 2;
+            b[5] = 1;
+            b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN PIE
+            b
+        };
+        let exec_bin = tmp.path().join("tool-exec");
+        std::fs::write(&exec_bin, make_elf()).unwrap();
+        std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let nonexec_bin = tmp.path().join("tool-raw");
+        std::fs::write(&nonexec_bin, make_elf()).unwrap();
+        std::fs::set_permissions(&nonexec_bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        std::fs::write(tmp.path().join("plain.txt"), "hello").unwrap();
+
+        let (tx, _rx) = channel::channel();
+        let mut app = FilesApp::new(
+            tmp.path().to_path_buf(),
+            Appearance::default(),
+            Messages::new("en"),
+            tx,
+        );
+        let actions = |app: &FilesApp| app.menu.items.iter().map(|i| i.id).collect::<Vec<_>>();
+
+        let idx_exec = app
+            .entries
+            .iter()
+            .position(|e| e.name == "tool-exec")
+            .unwrap();
+        app.select_entry(idx_exec, false);
+        app.open_menu(Rect(100, 100, 1, 1), FilesMenu::Selection);
+        assert_eq!(
+            actions(&app),
+            [
+                ACT_RUN,
+                ACT_RUN_TERMINAL,
+                ACT_TOGGLE_EXEC,
+                ACT_COPY,
+                ACT_RENAME,
+                ACT_TRASH
+            ]
+        );
+        assert!(app.menu.items.iter().find(|i| i.id == ACT_TOGGLE_EXEC).unwrap().checked);
+
+        let idx_nonexec = app
+            .entries
+            .iter()
+            .position(|e| e.name == "tool-raw")
+            .unwrap();
+        app.select_entry(idx_nonexec, false);
+        app.open_menu(Rect(100, 100, 1, 1), FilesMenu::Selection);
+        assert_eq!(
+            actions(&app),
+            [
+                ACT_RUN,
+                ACT_RUN_TERMINAL,
+                ACT_TOGGLE_EXEC,
+                ACT_COPY,
+                ACT_RENAME,
+                ACT_TRASH
+            ]
+        );
+        assert!(!app.menu.items.iter().find(|i| i.id == ACT_TOGGLE_EXEC).unwrap().checked);
+
+        let idx_plain = app
+            .entries
+            .iter()
+            .position(|e| e.name == "plain.txt")
+            .unwrap();
+        app.select_entry(idx_plain, false);
+        app.open_menu(Rect(100, 100, 1, 1), FilesMenu::Selection);
+        assert_eq!(actions(&app), [ACT_OPEN, ACT_COPY, ACT_RENAME, ACT_TRASH]);
     }
 }
