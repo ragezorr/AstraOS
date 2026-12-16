@@ -26,8 +26,8 @@ use crate::{
 
 use crate::sys::{
     AudioSummary, DeviceUsage, NetworkSummary, active_wifi_details, connect_panel_watch,
-    probe_audio, probe_device_usage, probe_network, probe_panel_clock, probe_xkb_short, send_ctl,
-    spawn_app,
+    probe_audio, probe_device_usage, probe_network, probe_panel_clock, probe_xkb_short, query_ctl,
+    send_ctl, spawn_app,
 };
 
 enum PanelMsg {
@@ -911,6 +911,57 @@ fn watch_network(tx: &channel::Sender<PanelMsg>) -> zbus::Result<bool> {
     Ok(true)
 }
 
+fn acquire_sleep_delay_inhibitor(
+    manager: &zbus::blocking::Proxy<'_>,
+) -> Option<zbus::zvariant::OwnedFd> {
+    manager
+        .call::<_, _, zbus::zvariant::OwnedFd>(
+            "Inhibit",
+            &(
+                "sleep",
+                "AstraOS",
+                "Prepare display and lock screen for sleep",
+                "delay",
+            ),
+        )
+        .ok()
+}
+
+fn watch_sleep() -> zbus::Result<()> {
+    use zbus::blocking::{Connection, Proxy};
+
+    let connection = Connection::system()?;
+    let manager = Proxy::new(
+        &connection,
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+    )?;
+    let mut delay_inhibitor = acquire_sleep_delay_inhibitor(&manager);
+    let signals = manager.receive_signal("PrepareForSleep")?;
+    for message in signals {
+        let Ok(going_to_sleep) = message.body().deserialize::<bool>() else {
+            continue;
+        };
+        if going_to_sleep {
+            if send_ctl("prepare-sleep") {
+                for _ in 0..24 {
+                    if query_ctl("is-sleep-ready").as_deref().map(str::trim) == Some("yes") {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            }
+            delay_inhibitor = None;
+        } else {
+            delay_inhibitor = acquire_sleep_delay_inhibitor(&manager);
+            let _ = send_ctl("resume-from-sleep");
+        }
+    }
+    let _ = delay_inhibitor;
+    Ok(())
+}
+
 pub(super) fn run_panel(
     appearance: Appearance,
     locale: &str,
@@ -1057,6 +1108,20 @@ pub(super) fn run_panel(
                         let _ = cache.save();
                     }
                     std::thread::sleep(Duration::from_secs(30 * 60));
+                }
+            })
+            .ok();
+    }
+
+    if !live {
+        std::thread::Builder::new()
+            .name("astra-sleep-watcher".into())
+            .spawn(|| {
+                loop {
+                    match watch_sleep() {
+                        Ok(()) => std::thread::sleep(Duration::from_secs(2)),
+                        Err(_) => std::thread::sleep(Duration::from_secs(15)),
+                    }
                 }
             })
             .ok();

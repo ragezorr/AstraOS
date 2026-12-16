@@ -147,6 +147,9 @@ pub struct Astra {
     pub power_config: astra_ui::PowerConfig,
     pub last_activity: std::time::Instant,
     pub display_blanked: bool,
+    pub drm_mode: bool,
+    pub drm_blanked: bool,
+    pub pending_drm_reset: bool,
     pub idle_suspended: bool,
     pub pending_suspend: bool,
     pub idle_disabled: bool,
@@ -272,6 +275,9 @@ impl Astra {
             power_config: astra_ui::PowerConfig::current(),
             last_activity: start_time,
             display_blanked: false,
+            drm_mode: false,
+            drm_blanked: false,
+            pending_drm_reset: false,
             idle_suspended: false,
             pending_suspend: false,
             idle_disabled: greeter_mode || std::env::var_os("ASTRA_DISABLE_IDLE").is_some(),
@@ -1115,11 +1121,7 @@ impl Astra {
         if self.power_config.suspend_secs > 0 && !self.idle_suspended {
             let threshold = Duration::from_secs(u64::from(self.power_config.suspend_secs));
             if elapsed >= threshold {
-                if self.power_config.lock_on_suspend && !self.lock_active {
-                    self.open_lock = true;
-                }
-                self.idle_suspended = true;
-                self.pending_suspend = true;
+                self.request_suspend();
             } else {
                 let deadline = self.last_activity + threshold;
                 next = Some(next.map_or(deadline, |cur| cur.min(deadline)));
@@ -1127,6 +1129,37 @@ impl Astra {
         }
 
         next
+    }
+
+    pub fn prepare_for_sleep(&mut self) {
+        if self.greeter_mode {
+            return;
+        }
+        if self.power_config.lock_on_suspend && !self.lock_active {
+            self.open_lock = true;
+        }
+        self.display_blanked = true;
+        self.idle_suspended = true;
+    }
+
+    pub fn request_suspend(&mut self) {
+        if self.greeter_mode {
+            return;
+        }
+        self.prepare_for_sleep();
+        self.pending_suspend = true;
+    }
+
+    pub fn handle_resume(&mut self) {
+        self.pending_suspend = false;
+        self.pending_drm_reset = true;
+        self.note_activity();
+        self.needs_redraw = true;
+    }
+
+    pub fn is_sleep_ready(&self) -> bool {
+        (!self.power_config.lock_on_suspend || self.lock_active)
+            && (!self.drm_mode || self.drm_blanked)
     }
 
     pub fn handle_lid_switch(&mut self, closed: bool) {
@@ -1147,11 +1180,7 @@ impl Astra {
                 self.needs_redraw = true;
             }
             astra_ui::LidCloseAction::Suspend => {
-                if self.power_config.lock_on_suspend && !self.lock_active {
-                    self.open_lock = true;
-                }
-                self.display_blanked = true;
-                self.pending_suspend = true;
+                self.request_suspend();
                 self.needs_redraw = true;
             }
         }
@@ -1560,6 +1589,20 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
                 state.power_config.lock_on_suspend,
                 state.power_config.lid_close_action.as_str(),
             );
+        } else if trimmed == "suspend" {
+            if !state.greeter_mode {
+                state.request_suspend();
+            }
+        } else if trimmed == "prepare-sleep" {
+            if !state.greeter_mode {
+                state.prepare_for_sleep();
+            }
+        } else if trimmed == "resume-from-sleep" {
+            if !state.greeter_mode {
+                state.handle_resume();
+            }
+        } else if trimmed == "is-sleep-ready" {
+            let _ = writeln!(stream, "{}", if state.is_sleep_ready() { "yes" } else { "no" });
         } else if trimmed == "logout" {
             if !state.greeter_mode && !state.lock_active {
                 state.running = false;
@@ -1814,6 +1857,72 @@ mod tests {
         assert!(state.open_lock);
         assert!(state.display_blanked);
         assert!(state.pending_suspend);
+
+        drop(state);
+        let _ = fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn sleep_prepare_readiness_and_resume_preserve_session_and_lock() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime =
+            std::env::temp_dir().join(format!("astra-sleep-test-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let mut state = Astra::new(&mut event_loop, display, None, false).unwrap();
+        state.power_config.lock_on_suspend = true;
+
+        // Non-DRM mode: readiness depends only on lock_active when lock_on_suspend is true.
+        state.drm_mode = false;
+        state.prepare_for_sleep();
+        assert!(state.open_lock);
+        assert!(state.display_blanked);
+        assert!(state.idle_suspended);
+        assert!(!state.pending_suspend);
+        assert!(!state.is_sleep_ready());
+
+        state.lock_active = true;
+        assert!(state.is_sleep_ready());
+
+        // DRM mode: readiness also requires drm_blanked.
+        state.drm_mode = true;
+        state.drm_blanked = false;
+        assert!(!state.is_sleep_ready());
+        state.drm_blanked = true;
+        assert!(state.is_sleep_ready());
+
+        // Without lock_on_suspend, readiness still waits for drm_blanked in DRM mode.
+        state.lock_active = false;
+        state.power_config.lock_on_suspend = false;
+        state.drm_blanked = false;
+        assert!(!state.is_sleep_ready());
+        state.drm_blanked = true;
+        assert!(state.is_sleep_ready());
+
+        // request_suspend marks pending_suspend and prepares sleep state.
+        state.power_config.lock_on_suspend = true;
+        state.open_lock = false;
+        state.lock_active = false;
+        state.request_suspend();
+        assert!(state.pending_suspend);
+        assert!(state.open_lock);
+        assert!(state.display_blanked);
+
+        // Resume clears suspend/blank state, schedules DRM reset, and keeps lock_active intact.
+        state.lock_active = true;
+        state.needs_redraw = false;
+        state.handle_resume();
+        assert!(!state.pending_suspend);
+        assert!(state.pending_drm_reset);
+        assert!(!state.display_blanked);
+        assert!(!state.idle_suspended);
+        assert!(state.needs_redraw);
+        assert!(state.lock_active);
 
         drop(state);
         let _ = fs::remove_dir_all(&runtime);

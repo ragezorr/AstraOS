@@ -227,7 +227,14 @@ impl CalloopData {
         }
         self.state.publish_dock();
         self.state.popups.cleanup();
-        self.state.display_handle.flush_clients()?;
+        if let Err(err) = self.state.display_handle.flush_clients()
+            && !matches!(
+                err.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            )
+        {
+            return Err(err.into());
+        }
         self.children
             .retain_mut(|process| match process.try_wait() {
                 Ok(None) => true,

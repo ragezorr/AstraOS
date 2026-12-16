@@ -570,7 +570,9 @@ impl SystemMenuApp {
                 Action::Close
             }
             MENU_SLEEP => {
-                power_action("suspend");
+                if !send_ctl("suspend") {
+                    power_action("suspend");
+                }
                 Action::Close
             }
             MENU_RESTART => {
