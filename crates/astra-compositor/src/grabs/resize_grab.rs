@@ -127,16 +127,21 @@ impl PointerGrab<Astra> for ResizeSurfaceGrab {
             handle.unset_grab(self, data, event.serial, event.time, true);
             return;
         }
-        let Some(xdg) = self.window.toplevel() else {
+        let (min_size, max_size) = if let Some(xdg) = self.window.toplevel() {
+            compositor::with_states(xdg.wl_surface(), |states| {
+                let mut guard = states.cached_state.get::<SurfaceCachedState>();
+                let data = guard.current();
+                (data.min_size, data.max_size)
+            })
+        } else if let Some(x11) = self.window.x11_surface() {
+            (
+                x11.min_size().unwrap_or_default(),
+                x11.max_size().unwrap_or_default(),
+            )
+        } else {
             handle.unset_grab(self, data, event.serial, event.time, true);
             return;
         };
-
-        let (min_size, max_size) = compositor::with_states(xdg.wl_surface(), |states| {
-            let mut guard = states.cached_state.get::<SurfaceCachedState>();
-            let data = guard.current();
-            (data.min_size, data.max_size)
-        });
 
         let min_width = min_size.w.max(1);
         let min_height = min_size.h.max(1);
@@ -164,11 +169,23 @@ impl PointerGrab<Astra> for ResizeSurfaceGrab {
                 .is_none_or(|t| now.saturating_duration_since(t) >= RESIZE_CONFIGURE_INTERVAL)
                 || self.window.geometry().size == self.last_sent_size;
             if ready {
-                xdg.with_pending_state(|state| {
-                    state.states.set(xdg_toplevel::State::Resizing);
-                    state.size = Some(self.last_window_size);
-                });
-                xdg.send_pending_configure();
+                if let Some(xdg) = self.window.toplevel() {
+                    xdg.with_pending_state(|state| {
+                        state.states.set(xdg_toplevel::State::Resizing);
+                        state.size = Some(self.last_window_size);
+                    });
+                    xdg.send_pending_configure();
+                } else if let Some(x11) = self.window.x11_surface() {
+                    let mut loc = self.initial_rect.loc;
+                    if self.edges.intersects(ResizeEdge::LEFT) {
+                        loc.x += self.initial_rect.size.w - self.last_window_size.w;
+                    }
+                    if self.edges.intersects(ResizeEdge::TOP) {
+                        loc.y += self.initial_rect.size.h - self.last_window_size.h;
+                    }
+                    let _ = x11.configure(Rectangle::new(loc, self.last_window_size));
+                    data.space.map_element(self.window.clone(), loc, false);
+                }
                 self.last_sent_size = self.last_window_size;
                 self.last_configure_at = Some(now);
             }
@@ -212,6 +229,16 @@ impl PointerGrab<Astra> for ResizeSurfaceGrab {
                         initial_rect: self.initial_rect,
                     };
                 });
+            } else if let Some(x11) = self.window.x11_surface() {
+                let mut loc = self.initial_rect.loc;
+                if self.edges.intersects(ResizeEdge::LEFT) {
+                    loc.x += self.initial_rect.size.w - self.last_window_size.w;
+                }
+                if self.edges.intersects(ResizeEdge::TOP) {
+                    loc.y += self.initial_rect.size.h - self.last_window_size.h;
+                }
+                let _ = x11.configure(Rectangle::new(loc, self.last_window_size));
+                data.space.map_element(self.window.clone(), loc, false);
             }
         }
     }
@@ -380,7 +407,7 @@ impl ResizeSurfaceState {
 pub fn handle_commit(space: &mut Space<Window>, surface: &WlSurface) -> Option<()> {
     let window = space
         .elements()
-        .find(|w| w.toplevel().unwrap().wl_surface() == surface)
+        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
         .cloned()?;
 
     let mut window_loc = space.element_location(&window)?;

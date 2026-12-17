@@ -111,7 +111,7 @@ impl XdgShellHandler for Astra {
                 return;
             };
             let (_, maximized, _) = surface_title_and_states(wl_surface);
-            let initial_window_location = if maximized {
+            let initial_window_location = if maximized || self.is_window_snapped(wl_surface) {
                 self.restore_window_for_drag(&surface, start_data.location)
                     .or_else(|| self.space.element_location(&window))
             } else {
@@ -125,6 +125,7 @@ impl XdgShellHandler for Astra {
                 start_data,
                 window,
                 initial_window_location,
+                moved: false,
             };
 
             self.grab_cursor = Some(astra_ui::CursorShape::Grabbing);
@@ -378,7 +379,7 @@ pub fn handle_commit(popups: &mut PopupManager, space: &mut Space<Window>, surfa
     // Handle toplevel commits.
     let maybe_window = space
         .elements()
-        .find(|w| w.toplevel().unwrap().wl_surface() == surface)
+        .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == surface))
         .cloned();
     if let Some(window) = maybe_window {
         let (initial_configure_sent, app_id) = with_states(surface, |states| {

@@ -5,7 +5,7 @@ use smithay::{
         Switch, SwitchState, SwitchToggleEvent,
     },
     input::{
-        keyboard::{FilterResult, Keycode, LedState, keysyms},
+        keyboard::{FilterResult, Keycode, LedState, ModifiersState, keysyms},
         pointer::{
             AxisFrame, ButtonEvent, Focus, GrabStartData as PointerGrabStartData, MotionEvent,
             RelativeMotionEvent,
@@ -16,11 +16,11 @@ use smithay::{
         wayland_server::{Resource, protocol::wl_surface::WlSurface},
     },
     utils::SERIAL_COUNTER,
-    wayland::shell::wlr_layer::Layer,
+    wayland::{seat::WaylandFocus, shell::wlr_layer::Layer},
 };
 
 use crate::{
-    decoration::{TitlebarButton, surface_title_and_states},
+    decoration::{SnapSide, TitlebarButton, surface_title_and_states},
     grabs::MoveSurfaceGrab,
     state::Astra,
 };
@@ -42,6 +42,116 @@ fn hardware_action(key: u32) -> Option<&'static str> {
         keysyms::KEY_XF86MonBrightnessDown => "brightness-down",
         _ => return None,
     })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    Terminal,
+    Files,
+    Installer,
+    Launcher,
+    Panel,
+    Dock,
+    Lock,
+    Close,
+    Minimize,
+    SnapLeft,
+    SnapRight,
+    Maximize,
+    RestoreOrMinimize,
+    SwitcherStep { reverse: bool },
+    SwitcherCommit,
+    SwitcherCancel,
+    Screenshot(&'static str),
+    Hardware(&'static str),
+}
+
+fn match_shortcut(
+    modifiers: &ModifiersState,
+    symbol: u32,
+    raw_latin: Option<u32>,
+    switcher_active: bool,
+) -> Option<Shortcut> {
+    if let Some(action) = hardware_action(symbol) {
+        return Some(Shortcut::Hardware(action));
+    }
+    let latin = raw_latin.unwrap_or(symbol);
+    if switcher_active {
+        return match (symbol, latin) {
+            (keysyms::KEY_Escape, _) => Some(Shortcut::SwitcherCancel),
+            (keysyms::KEY_Return | keysyms::KEY_KP_Enter, _) => Some(Shortcut::SwitcherCommit),
+            (keysyms::KEY_ISO_Left_Tab, _) => Some(Shortcut::SwitcherStep { reverse: true }),
+            (keysyms::KEY_Tab, _) => Some(Shortcut::SwitcherStep {
+                reverse: modifiers.shift,
+            }),
+            (keysyms::KEY_Left, _) => Some(Shortcut::SwitcherStep { reverse: true }),
+            (keysyms::KEY_Right, _) => Some(Shortcut::SwitcherStep { reverse: false }),
+            _ => None,
+        };
+    }
+    if modifiers.alt && !modifiers.ctrl && !modifiers.logo {
+        match symbol {
+            keysyms::KEY_Tab => {
+                return Some(Shortcut::SwitcherStep {
+                    reverse: modifiers.shift,
+                });
+            }
+            keysyms::KEY_ISO_Left_Tab => {
+                return Some(Shortcut::SwitcherStep { reverse: true });
+            }
+            _ => {}
+        }
+    }
+    if symbol == keysyms::KEY_Print {
+        return Some(Shortcut::Screenshot("toggle"));
+    }
+    if modifiers.logo && modifiers.shift {
+        match latin {
+            keysyms::KEY_3 | keysyms::KEY_numbersign => {
+                return Some(Shortcut::Screenshot("full-now"));
+            }
+            keysyms::KEY_4 | keysyms::KEY_dollar => {
+                return Some(Shortcut::Screenshot("selection"));
+            }
+            keysyms::KEY_5 | keysyms::KEY_percent => {
+                return Some(Shortcut::Screenshot("toggle"));
+            }
+            _ => {}
+        }
+    }
+    match (modifiers.logo, latin) {
+        (true, keysyms::KEY_Return) => Some(Shortcut::Terminal),
+        (true, keysyms::KEY_e | keysyms::KEY_E) => Some(Shortcut::Files),
+        (true, keysyms::KEY_i | keysyms::KEY_I) => Some(Shortcut::Installer),
+        (true, keysyms::KEY_space | keysyms::KEY_d | keysyms::KEY_D) => Some(Shortcut::Launcher),
+        (true, keysyms::KEY_F2) => Some(Shortcut::Panel),
+        (true, keysyms::KEY_F3) => Some(Shortcut::Dock),
+        (true, keysyms::KEY_l | keysyms::KEY_L) => Some(Shortcut::Lock),
+        (true, keysyms::KEY_q | keysyms::KEY_Q) => Some(Shortcut::Close),
+        (true, keysyms::KEY_m | keysyms::KEY_M) => Some(Shortcut::Minimize),
+        (true, keysyms::KEY_Left) => Some(Shortcut::SnapLeft),
+        (true, keysyms::KEY_Right) => Some(Shortcut::SnapRight),
+        (true, keysyms::KEY_Up) => Some(Shortcut::Maximize),
+        (true, keysyms::KEY_Down) => Some(Shortcut::RestoreOrMinimize),
+        _ => None,
+    }
+}
+
+fn is_modifier_keysym(symbol: u32) -> bool {
+    matches!(
+        symbol,
+        keysyms::KEY_Shift_L
+            | keysyms::KEY_Shift_R
+            | keysyms::KEY_Alt_L
+            | keysyms::KEY_Alt_R
+            | keysyms::KEY_Control_L
+            | keysyms::KEY_Control_R
+            | keysyms::KEY_Super_L
+            | keysyms::KEY_Super_R
+            | keysyms::KEY_Meta_L
+            | keysyms::KEY_Meta_R
+            | keysyms::KEY_ISO_Level3_Shift
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -136,14 +246,20 @@ impl Astra {
                             .layer_surface_under(loc, &[Layer::Overlay, Layer::Top])
                             .is_none()
                         && let Some((window, Some(hit_btn))) = self.hit_test_titlebar(loc)
-                        && let Some(toplevel) = window.toplevel().cloned()
-                        && toplevel.wl_surface().id() == pressed_id
+                        && let Some(wl) = window.wl_surface().map(|s| s.into_owned())
+                        && wl.id() == pressed_id
                         && hit_btn == pressed_btn
                     {
                         match pressed_btn {
-                            TitlebarButton::Close => toplevel.send_close(),
-                            TitlebarButton::Minimize => self.minimize_dock_window(&toplevel),
-                            TitlebarButton::Maximize => self.toggle_window_maximize(&toplevel),
+                            TitlebarButton::Close => {
+                                if let Some(toplevel) = window.toplevel() {
+                                    toplevel.send_close();
+                                } else if let Some(x11) = window.x11_surface() {
+                                    let _ = x11.close();
+                                }
+                            }
+                            TitlebarButton::Minimize => self.minimize_window_elem(&window),
+                            TitlebarButton::Maximize => self.toggle_window_maximize_elem(&window),
                         }
                     }
                     return;
@@ -192,21 +308,28 @@ impl Astra {
                         );
                         pointer.frame(self);
                         if button == BTN_LEFT
-                            && let Some(toplevel) = window.toplevel().cloned()
+                            && let Some(wl) = window.wl_surface().map(|s| s.into_owned())
                         {
-                            let surf_id = toplevel.wl_surface().id();
+                            let surf_id = wl.id();
                             if let Some(btn) = hit_btn {
                                 self.decorations.set_pressed(Some((surf_id, btn)));
                                 self.needs_redraw = true;
                             } else if self.decorations.register_titlebar_click(surf_id) {
-                                self.toggle_window_maximize(&toplevel);
+                                self.toggle_window_maximize_elem(&window);
                             } else {
-                                let (_, maximized, _) =
-                                    surface_title_and_states(toplevel.wl_surface());
-                                let initial_window_location = if maximized {
-                                    self.restore_window_for_drag(&toplevel, loc).unwrap_or_else(
-                                        || self.space.element_location(&window).unwrap_or_default(),
-                                    )
+                                let is_max = window
+                                    .toplevel()
+                                    .is_some_and(|t| surface_title_and_states(t.wl_surface()).1)
+                                    || window.x11_surface().is_some_and(|x| x.is_maximized());
+                                let is_snapped = self.is_window_snapped(&wl)
+                                    || window.x11_surface().is_some_and(|x| {
+                                        self.decorations.is_x11_snapped(x.window_id())
+                                    });
+                                let initial_window_location = if is_max || is_snapped {
+                                    self.restore_window_elem_for_drag(&window, loc)
+                                        .unwrap_or_else(|| {
+                                            self.space.element_location(&window).unwrap_or_default()
+                                        })
                                 } else {
                                     self.space.element_location(&window).unwrap_or_default()
                                 };
@@ -218,6 +341,7 @@ impl Astra {
                                     },
                                     window,
                                     initial_window_location,
+                                    moved: false,
                                 };
                                 self.grab_cursor = Some(astra_ui::CursorShape::Grabbing);
                                 pointer.set_grab(self, grab, serial, Focus::Clear);
@@ -231,7 +355,12 @@ impl Astra {
                     } else {
                         self.space.elements().for_each(|window| {
                             window.set_activated(false);
-                            window.toplevel().unwrap().send_pending_configure();
+                            if let Some(x11) = window.x11_surface() {
+                                let _ = x11.set_activated(false);
+                            }
+                            if let Some(tl) = window.toplevel() {
+                                tl.send_pending_configure();
+                            }
                         });
                         keyboard.set_focus(self, Option::<WlSurface>::None, serial);
                     }
@@ -298,27 +427,13 @@ impl Astra {
     }
 
     pub(crate) fn process_key_event(&mut self, keycode: Keycode, key_state: KeyState, time: u32) {
-        #[derive(Clone, Copy)]
-        enum Shortcut {
-            Terminal,
-            Files,
-            Installer,
-            Launcher,
-            Panel,
-            Dock,
-            Lock,
-            Close,
-            Minimize,
-            Screenshot(&'static str),
-            Hardware(&'static str),
-        }
-
         let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
         let serial = SERIAL_COUNTER.next_serial();
         let prev_layout = keyboard.modifier_state().serialized.layout_effective;
         let block_shortcuts = self.greeter_mode || self.lock_active;
+        let switcher_active = self.switcher.active && !block_shortcuts;
         let action = keyboard.input(
             self,
             keycode,
@@ -327,66 +442,47 @@ impl Astra {
             time,
             |_, modifiers, key| {
                 let symbol = key.modified_sym().raw();
+                let raw_latin = key.raw_latin_sym_or_raw_current_sym().map(|s| s.raw());
                 if let Some(action) = hardware_action(symbol) {
                     return FilterResult::Intercept(Shortcut::Hardware(action));
                 }
                 if block_shortcuts {
                     return FilterResult::Forward;
                 }
-                if symbol == keysyms::KEY_Print {
-                    return FilterResult::Intercept(Shortcut::Screenshot("toggle"));
-                }
-                if modifiers.logo
-                    && modifiers.shift
-                    && let Some(raw) = key.raw_latin_sym_or_raw_current_sym().map(|s| s.raw())
-                {
-                    match raw {
-                        keysyms::KEY_3 | keysyms::KEY_numbersign => {
-                            return FilterResult::Intercept(Shortcut::Screenshot("full-now"));
+                match match_shortcut(modifiers, symbol, raw_latin, switcher_active) {
+                    Some(shortcut) => FilterResult::Intercept(shortcut),
+                    None if switcher_active => {
+                        // Do not leak unrelated keypresses to the focused app while Alt+Tab HUD is open,
+                        // but allow modifier keys (e.g. Shift for Alt+Shift+Tab) through untouched.
+                        if key_state == KeyState::Pressed && !is_modifier_keysym(symbol) {
+                            FilterResult::Intercept(Shortcut::SwitcherCancel)
+                        } else {
+                            FilterResult::Forward
                         }
-                        keysyms::KEY_4 | keysyms::KEY_dollar => {
-                            return FilterResult::Intercept(Shortcut::Screenshot("selection"));
-                        }
-                        keysyms::KEY_5 | keysyms::KEY_percent => {
-                            return FilterResult::Intercept(Shortcut::Screenshot("toggle"));
-                        }
-                        _ => {}
                     }
-                }
-                match (modifiers.logo, symbol) {
-                    (true, keysyms::KEY_Return) => FilterResult::Intercept(Shortcut::Terminal),
-                    (true, keysyms::KEY_e | keysyms::KEY_E) => {
-                        FilterResult::Intercept(Shortcut::Files)
-                    }
-                    (true, keysyms::KEY_i | keysyms::KEY_I) => {
-                        FilterResult::Intercept(Shortcut::Installer)
-                    }
-                    (true, keysyms::KEY_space | keysyms::KEY_d | keysyms::KEY_D) => {
-                        FilterResult::Intercept(Shortcut::Launcher)
-                    }
-                    (true, keysyms::KEY_F2) => FilterResult::Intercept(Shortcut::Panel),
-                    (true, keysyms::KEY_F3) => FilterResult::Intercept(Shortcut::Dock),
-                    (true, keysyms::KEY_l | keysyms::KEY_L) => {
-                        FilterResult::Intercept(Shortcut::Lock)
-                    }
-                    (true, keysyms::KEY_q | keysyms::KEY_Q) => {
-                        FilterResult::Intercept(Shortcut::Close)
-                    }
-                    (true, _)
-                        if key.raw_latin_sym_or_raw_current_sym().is_some_and(|sym| {
-                            matches!(sym.raw(), keysyms::KEY_m | keysyms::KEY_M)
-                        }) =>
-                    {
-                        FilterResult::Intercept(Shortcut::Minimize)
-                    }
-                    _ => FilterResult::Forward,
+                    None => FilterResult::Forward,
                 }
             },
         );
         if keyboard.modifier_state().serialized.layout_effective != prev_layout {
             self.notify_panel_refresh();
         }
+        if self.switcher.active && !keyboard.modifier_state().alt {
+            self.commit_window_switcher(serial);
+            return;
+        }
         if key_state == KeyState::Pressed {
+            let focused_window = || {
+                self.seat
+                    .get_keyboard()
+                    .and_then(|kb| kb.current_focus())
+                    .and_then(|focus| {
+                        self.space
+                            .elements()
+                            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &focus))
+                            .cloned()
+                    })
+            };
             match action {
                 Some(Shortcut::Terminal) => self.open_terminal = true,
                 Some(Shortcut::Files) => self.open_files = true,
@@ -401,23 +497,37 @@ impl Astra {
                 Some(Shortcut::Lock) => self.open_lock = true,
                 Some(Shortcut::Screenshot(mode)) => self.open_screenshot = Some(mode.to_owned()),
                 Some(Shortcut::Hardware(action)) => self.handle_hardware_key(action),
+                Some(Shortcut::SwitcherStep { reverse }) => self.step_window_switcher(reverse),
+                Some(Shortcut::SwitcherCommit) => self.commit_window_switcher(serial),
+                Some(Shortcut::SwitcherCancel) => self.cancel_window_switcher(),
+                Some(Shortcut::SnapLeft) => {
+                    if let Some(window) = focused_window() {
+                        self.snap_window(&window, SnapSide::Left);
+                    }
+                }
+                Some(Shortcut::SnapRight) => {
+                    if let Some(window) = focused_window() {
+                        self.snap_window(&window, SnapSide::Right);
+                    }
+                }
+                Some(Shortcut::Maximize) => {
+                    if let Some(window) = focused_window() {
+                        self.maximize_window_elem(&window);
+                    }
+                }
+                Some(Shortcut::RestoreOrMinimize) => {
+                    if let Some(window) = focused_window() {
+                        self.restore_or_minimize_window(&window);
+                    }
+                }
                 Some(action @ (Shortcut::Close | Shortcut::Minimize)) => {
-                    let surface = self
-                        .seat
-                        .get_keyboard()
-                        .and_then(|keyboard| keyboard.current_focus())
-                        .and_then(|focus| {
-                            self.space
-                                .elements()
-                                .filter_map(smithay::desktop::Window::toplevel)
-                                .find(|surface| surface.wl_surface() == &focus)
-                                .cloned()
-                        });
-                    if let Some(surface) = surface {
+                    if let Some(window) = focused_window() {
                         if matches!(action, Shortcut::Minimize) {
-                            self.minimize_dock_window(&surface);
-                        } else {
+                            self.minimize_window_elem(&window);
+                        } else if let Some(surface) = window.toplevel() {
                             surface.send_close();
+                        } else if let Some(x11) = window.x11_surface() {
+                            let _ = x11.close();
                         }
                     }
                 }
@@ -455,7 +565,7 @@ impl Astra {
             };
             let next_hover = titlebar_hit
                 .as_ref()
-                .and_then(|(w, btn)| Some((w.toplevel()?.wl_surface().id(), (*btn)?)));
+                .and_then(|(w, btn)| Some((w.wl_surface()?.id(), (*btn)?)));
             if self.decorations.set_hovered(next_hover) {
                 self.needs_redraw = true;
             }
@@ -568,5 +678,92 @@ mod tests {
         assert!(state.panel_refresh_seq > seq_after_first);
 
         let _ = std::fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn shortcuts_work_on_cyrillic_layouts_and_support_snap_and_alt_tab() {
+        let logo = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_shortcut(
+                &logo,
+                keysyms::KEY_Cyrillic_shorti,
+                Some(keysyms::KEY_q),
+                false
+            ),
+            Some(Shortcut::Close)
+        );
+        assert_eq!(
+            match_shortcut(&logo, keysyms::KEY_Cyrillic_u, Some(keysyms::KEY_e), false),
+            Some(Shortcut::Files)
+        );
+        assert_eq!(
+            match_shortcut(&logo, keysyms::KEY_Cyrillic_sha, Some(keysyms::KEY_i), false),
+            Some(Shortcut::Installer)
+        );
+        assert_eq!(
+            match_shortcut(&logo, keysyms::KEY_Cyrillic_ve, Some(keysyms::KEY_d), false),
+            Some(Shortcut::Launcher)
+        );
+        assert_eq!(
+            match_shortcut(&logo, keysyms::KEY_Cyrillic_de, Some(keysyms::KEY_l), false),
+            Some(Shortcut::Lock)
+        );
+        assert_eq!(
+            match_shortcut(
+                &logo,
+                keysyms::KEY_Cyrillic_softsign,
+                Some(keysyms::KEY_m),
+                false
+            ),
+            Some(Shortcut::Minimize)
+        );
+        assert_eq!(
+            match_shortcut(&logo, keysyms::KEY_Left, None, false),
+            Some(Shortcut::SnapLeft)
+        );
+        assert_eq!(
+            match_shortcut(&logo, keysyms::KEY_Right, None, false),
+            Some(Shortcut::SnapRight)
+        );
+        assert_eq!(
+            match_shortcut(&logo, keysyms::KEY_Up, None, false),
+            Some(Shortcut::Maximize)
+        );
+        assert_eq!(
+            match_shortcut(&logo, keysyms::KEY_Down, None, false),
+            Some(Shortcut::RestoreOrMinimize)
+        );
+
+        let alt = ModifiersState {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_shortcut(&alt, keysyms::KEY_Tab, None, false),
+            Some(Shortcut::SwitcherStep { reverse: false })
+        );
+        let alt_shift = ModifiersState {
+            alt: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            match_shortcut(&alt_shift, keysyms::KEY_ISO_Left_Tab, None, false),
+            Some(Shortcut::SwitcherStep { reverse: true })
+        );
+        assert_eq!(
+            match_shortcut(&alt, keysyms::KEY_Escape, None, true),
+            Some(Shortcut::SwitcherCancel)
+        );
+        assert_eq!(
+            match_shortcut(&alt, keysyms::KEY_Return, None, true),
+            Some(Shortcut::SwitcherCommit)
+        );
+        assert!(is_modifier_keysym(keysyms::KEY_Shift_L));
+        assert!(is_modifier_keysym(keysyms::KEY_Alt_L));
+        assert!(!is_modifier_keysym(keysyms::KEY_a));
     }
 }

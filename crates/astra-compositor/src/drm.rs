@@ -37,6 +37,7 @@ use smithay::{
     },
     utils::{DeviceFd, Transform},
 };
+use smithay::reexports::input::TapButtonMap;
 
 use crate::{
     AppResult, CalloopData,
@@ -52,6 +53,20 @@ use crate::{
 
 const FLIP_TIMEOUT: Duration = Duration::from_secs(2);
 const DRM_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+fn configure_libinput_device(device: &mut smithay::reexports::input::Device) {
+    if device.config_tap_finger_count() > 0 {
+        let _ = device.config_tap_set_enabled(true);
+        let _ = device.config_tap_set_drag_enabled(true);
+        let _ = device.config_tap_set_button_map(TapButtonMap::LeftRightMiddle);
+        if device.config_scroll_has_natural_scroll() {
+            let _ = device.config_scroll_set_natural_scroll_enabled(true);
+        }
+        if device.config_dwt_is_available() {
+            let _ = device.config_dwt_set_enabled(true);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BlankAction {
@@ -248,6 +263,7 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
             LibinputInputBackend::new(input),
             |event, _, data| match event {
                 InputEvent::DeviceAdded { mut device } => {
+                    configure_libinput_device(&mut device);
                     if device.has_capability(DeviceCapability::Keyboard) {
                         if let Some(keyboard) = data.state.seat.get_keyboard() {
                             device.led_update(keyboard_leds(keyboard.led_state()));
@@ -625,6 +641,12 @@ where
                     &output,
                     &mut elements,
                     data.state.panel_glass.as_ref(),
+                );
+                data.state.insert_switcher_overlay(
+                    &mut renderer,
+                    &output,
+                    &mut elements,
+                    cursor_count,
                 );
             }
             match submit_drm_frame(&mut surface, &mut renderer, &mut tracker, &elements) {

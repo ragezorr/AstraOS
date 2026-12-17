@@ -74,6 +74,9 @@ package_astra-compositor() {
         'seatd'
         'wayland'
     )
+    optdepends=(
+        'xorg-xwayland: Run legacy X11 applications'
+    )
     local _bin _root
     _bin=$(_binary_dir)
     _root=$(_workspace_root)
@@ -115,6 +118,10 @@ package_astra-shell() {
         "$pkgdir/usr/share/polkit-1/rules.d/50-astraos-network.rules"
     install -Dm644 "$startdir/files/50-astraos-power.rules" \
         "$pkgdir/usr/share/polkit-1/rules.d/50-astraos-power.rules"
+    install -Dm644 "$startdir/files/astraos-portals.conf" \
+        "$pkgdir/usr/share/xdg-desktop-portal/astraos-portals.conf"
+    install -Dm644 "$startdir/files/astraos.portal" \
+        "$pkgdir/usr/share/xdg-desktop-portal/portals/astraos.portal"
 }
 
 package_astra-greeter() {
@@ -239,6 +246,11 @@ package_astra-desktop() {
         "astra-settings=$pkgver-$pkgrel"
         'astra-cursor-theme'
         'astra-plymouth-theme'
+        'gnome-keyring'
+        'noto-fonts-emoji'
         'sof-firmware'
+        'xdg-desktop-portal'
+        'xdg-desktop-portal-gtk'
+        'xorg-xwayland'
     )
 }

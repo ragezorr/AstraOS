@@ -637,10 +637,27 @@ where
             if !output_geo.overlaps(bbox) {
                 continue;
             }
-            let Some(toplevel) = window.toplevel() else {
-                continue;
-            };
-            let wl_surface = toplevel.wl_surface();
+            let (wl_surface, app_id, fullscreen, server_decorated) =
+                if let Some(toplevel) = window.toplevel() {
+                    let wl = toplevel.wl_surface().clone();
+                    let app_id = surface_app_id(&wl);
+                    let (_, _, fullscreen) = surface_title_and_states(&wl);
+                    let server_decorated = state.decorations.is_decorated(&wl);
+                    (wl, app_id, fullscreen, server_decorated)
+                } else if let Some(x11) = window.x11_surface() {
+                    let Some(wl) = x11.wl_surface() else {
+                        continue;
+                    };
+                    let class = x11.class();
+                    let app_id = (!class.trim().is_empty()).then_some(class);
+                    let fullscreen = x11.is_fullscreen() || x11.is_override_redirect();
+                    let server_decorated =
+                        !x11.is_override_redirect() && state.decorations.is_decorated(&wl);
+                    (wl, app_id, fullscreen, server_decorated)
+                } else {
+                    continue;
+                };
+            let wl_surface = &wl_surface;
             let origin_phys = (render_loc - output_geo.loc).to_physical_precise_round(output_scale);
 
             // 1. XDG popups render in front of the window and are never clipped by its corners.
@@ -662,9 +679,6 @@ where
             elements.extend(popup_elements);
 
             // 2. Toplevel surface tree (root surface + subsurfaces) with rounded corners.
-            let app_id = surface_app_id(wl_surface);
-            let (_, _, fullscreen) = surface_title_and_states(wl_surface);
-            let server_decorated = state.decorations.is_decorated(wl_surface);
             let corner_radii = window_corner_radii(
                 app_id.as_deref(),
                 server_decorated,

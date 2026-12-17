@@ -230,6 +230,8 @@ pub fn run(event_loop: &mut EventLoop<CalloopData>, data: &mut CalloopData) -> A
                         &mut elements,
                         data.state.panel_glass.as_ref(),
                     );
+                    data.state
+                        .insert_switcher_overlay(renderer, &output, &mut elements, cursor_count);
                     elements
                 }
             };

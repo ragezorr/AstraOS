@@ -11,7 +11,9 @@ mod panel_contrast;
 mod rounded_window;
 mod screenshot;
 mod state;
+mod switcher;
 mod wallpaper;
+mod xwayland;
 
 use std::{
     error::Error,
@@ -235,6 +237,11 @@ impl CalloopData {
     fn update_clients(&mut self) -> AppResult {
         let before_windows = self.state.space.elements().count();
         self.state.space.refresh();
+        if self.state.lock_active {
+            self.state.cancel_window_switcher();
+        } else if self.state.switcher.prune_dead() {
+            self.state.needs_redraw = true;
+        }
         if self.state.space.elements().count() != before_windows {
             self.state.dock_changed();
         }
@@ -720,6 +727,8 @@ fn main() -> AppResult {
         exit_with_client: opts.exit_with_client,
     };
     wallpaper::DesktopWallpaper::start(event_loop.handle(), &mut data);
+    data.state.init_xwayland(event_loop.handle());
+    data.state.publish_activation_environment();
     if opts.use_drm {
         drm::run(&mut event_loop, &mut data)
     } else {

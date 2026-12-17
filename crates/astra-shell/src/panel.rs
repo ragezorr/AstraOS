@@ -148,6 +148,7 @@ struct PanelApp {
     dnd: bool,
     tray: Option<crate::tray::TrayHandle>,
     tray_items: Vec<crate::tray::TrayItem>,
+    portal: Option<crate::portal::PortalHandle>,
     active_overlay: Option<PanelAction>,
     active_tray_service: Option<String>,
     active_app: Option<(String, String)>,
@@ -190,6 +191,7 @@ impl PanelApp {
             dnd: false,
             tray: None,
             tray_items: Vec::new(),
+            portal: None,
             active_overlay: None,
             active_tray_service: None,
             active_app: None,
@@ -281,7 +283,12 @@ impl App for PanelApp {
             Event::Resize(w, h) => {
                 self.size = (w, h);
             }
-            Event::AppearanceChanged(a) => self.appearance = a,
+            Event::AppearanceChanged(a) => {
+                self.appearance = a;
+                if let Some(portal) = &self.portal {
+                    portal.update(a);
+                }
+            }
             Event::Message(msg) => match msg {
                 PanelMsg::Clock(clock) if self.clock != clock => self.clock = clock,
                 PanelMsg::Layout(layout) if self.layout != layout => self.layout = layout,
@@ -1104,6 +1111,12 @@ pub(super) fn run_panel(
         eprintln!("astra-shell tray service: {err}");
     })
     .ok();
+    app.portal = crate::portal::start(appearance)
+        .map_err(|err| {
+            eprintln!("astra-shell portal settings service: {err}");
+        })
+        .ok();
+    crate::polkit::start_agent(locale.to_owned());
     send_ctl("ensure-dock");
 
     let panel_watch = connect_panel_watch();

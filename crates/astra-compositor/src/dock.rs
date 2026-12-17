@@ -13,6 +13,7 @@ use smithay::{
     utils::{Logical, Point, SERIAL_COUNTER},
     wayland::{
         compositor::with_states,
+        seat::WaylandFocus,
         shell::xdg::{ToplevelSurface, XdgToplevelSurfaceData},
     },
 };
@@ -176,6 +177,76 @@ fn dock_window_id(surface: &ToplevelSurface) -> u64 {
     })
 }
 
+fn dock_window_id_for_window(window: &Window) -> u64 {
+    if let Some(surface) = window.toplevel() {
+        dock_window_id(surface)
+    } else if let Some(x11) = window.x11_surface() {
+        0x8000_0000_0000_0000 | u64::from(x11.window_id())
+    } else {
+        0
+    }
+}
+
+fn x11_dynamic_identity(x11: &smithay::xwayland::X11Surface) -> Option<(String, String)> {
+    if x11.is_override_redirect() {
+        return None;
+    }
+    let class = x11.class();
+    let instance = x11.instance();
+    let title = x11.title();
+    let class_t = class.trim();
+    let inst_t = instance.trim();
+    let title_t = title.trim();
+    let app_id = if !class_t.is_empty() {
+        class_t
+    } else {
+        inst_t
+    };
+    if app_id.is_empty() && title_t.is_empty() {
+        return None;
+    }
+    let key_src = if !app_id.is_empty() { app_id } else { title_t };
+    Some((sanitize_key(key_src), friendly_label(app_id, title_t)))
+}
+
+fn window_identity_any(window: &Window) -> Option<(String, String)> {
+    if let Some(surface) = window.toplevel() {
+        window_app_identity(surface)
+    } else if let Some(x11) = window.x11_surface() {
+        x11_dynamic_identity(x11)
+    } else {
+        None
+    }
+}
+
+fn window_matches_key(window: &Window, key: &str) -> bool {
+    if let Some(surface) = window.toplevel() {
+        matches_app(surface, key)
+    } else if let Some(x11) = window.x11_surface() {
+        x11_dynamic_identity(x11).is_some_and(|(id, _)| id == key)
+    } else {
+        false
+    }
+}
+
+fn window_title_any(window: &Window) -> String {
+    if let Some(surface) = window.toplevel() {
+        crate::decoration::surface_title_and_states(surface.wl_surface()).0
+    } else if let Some(x11) = window.x11_surface() {
+        x11.title()
+    } else {
+        String::new()
+    }
+}
+
+fn send_window_close(window: &Window) {
+    if let Some(surface) = window.toplevel() {
+        surface.send_close();
+    } else if let Some(x11) = window.x11_surface() {
+        let _ = x11.close();
+    }
+}
+
 fn sanitize_window_title(raw: &str, fallback_key: &str) -> String {
     let clean: String = raw
         .chars()
@@ -191,7 +262,7 @@ fn sanitize_window_title(raw: &str, fallback_key: &str) -> String {
 
 #[derive(Default)]
 pub(crate) struct DockState {
-    minimized: Vec<(Window, Point<i32, Logical>)>,
+    pub(crate) minimized: Vec<(Window, Point<i32, Logical>)>,
     watchers: Vec<UnixStream>,
     dirty: bool,
     starting: [Option<Instant>; DockApp::ALL.len()],
@@ -266,11 +337,8 @@ impl Astra {
     fn focused_app_identity(&self) -> Option<(String, String)> {
         let keyboard = self.seat.get_keyboard().and_then(|kb| kb.current_focus())?;
         for window in self.space.elements() {
-            let Some(surface) = window.toplevel() else {
-                continue;
-            };
-            if surface.wl_surface() == &keyboard {
-                return window_app_identity(surface);
+            if window.wl_surface().is_some_and(|s| s.as_ref() == &keyboard) {
+                return window_identity_any(window);
             }
         }
         // Keep the active app while focus temporarily rests on the panel or an open menu/overlay.
@@ -284,8 +352,7 @@ impl Astra {
                 let still_mapped = self
                     .space
                     .elements()
-                    .filter_map(Window::toplevel)
-                    .any(|surface| matches_app(surface, key));
+                    .any(|window| window_matches_key(window, key));
                 if still_mapped {
                     return Some((key.clone(), label.clone()));
                 }
@@ -294,8 +361,7 @@ impl Astra {
                 .space
                 .elements()
                 .last()
-                .and_then(Window::toplevel)
-                .and_then(window_app_identity);
+                .and_then(window_identity_any);
         }
         None
     }
@@ -321,14 +387,29 @@ impl Astra {
         let mut focused = None;
         let mut dynamic: BTreeMap<String, DynamicEntry> = BTreeMap::new();
 
-        for surface in self.space.elements().filter_map(Window::toplevel) {
-            let is_focused = keyboard.as_ref() == Some(surface.wl_surface());
-            if let Some(app) = DockApp::of(surface) {
-                visible[app as usize] += 1;
-                if is_focused {
-                    focused = Some(app);
+        for window in self.space.elements() {
+            let is_focused = keyboard
+                .as_ref()
+                .is_some_and(|kb| window.wl_surface().is_some_and(|s| s.as_ref() == kb));
+            if let Some(surface) = window.toplevel() {
+                if let Some(app) = DockApp::of(surface) {
+                    visible[app as usize] += 1;
+                    if is_focused {
+                        focused = Some(app);
+                    }
+                } else if let Some((key, label)) = dynamic_app_identity(surface) {
+                    let entry = dynamic.entry(key).or_default();
+                    if entry.label.is_empty() {
+                        entry.label = label;
+                    }
+                    entry.visible += 1;
+                    if is_focused {
+                        entry.focused = true;
+                    }
                 }
-            } else if let Some((key, label)) = dynamic_app_identity(surface) {
+            } else if let Some(x11) = window.x11_surface()
+                && let Some((key, label)) = x11_dynamic_identity(x11)
+            {
                 let entry = dynamic.entry(key).or_default();
                 if entry.label.is_empty() {
                     entry.label = label;
@@ -339,15 +420,20 @@ impl Astra {
                 }
             }
         }
-        for surface in self
-            .dock
-            .minimized
-            .iter()
-            .filter_map(|(window, _)| window.toplevel())
-        {
-            if let Some(app) = DockApp::of(surface) {
-                hidden[app as usize] += 1;
-            } else if let Some((key, label)) = dynamic_app_identity(surface) {
+        for (window, _) in &self.dock.minimized {
+            if let Some(surface) = window.toplevel() {
+                if let Some(app) = DockApp::of(surface) {
+                    hidden[app as usize] += 1;
+                } else if let Some((key, label)) = dynamic_app_identity(surface) {
+                    let entry = dynamic.entry(key).or_default();
+                    if entry.label.is_empty() {
+                        entry.label = label;
+                    }
+                    entry.hidden += 1;
+                }
+            } else if let Some(x11) = window.x11_surface()
+                && let Some((key, label)) = x11_dynamic_identity(x11)
+            {
                 let entry = dynamic.entry(key).or_default();
                 if entry.label.is_empty() {
                     entry.label = label;
@@ -407,30 +493,37 @@ impl Astra {
     }
 
     pub(crate) fn minimize_dock_window(&mut self, surface: &ToplevelSurface) {
-        if self.greeter_mode || self.lock_active {
-            return;
-        }
-        let Some(window) = self
+        let window = self
             .space
             .elements()
             .find(|window| window.toplevel() == Some(surface))
-            .cloned()
-        else {
+            .cloned();
+        if let Some(window) = window {
+            self.minimize_window_elem(&window);
+        }
+    }
+
+    pub(crate) fn minimize_window_elem(&mut self, window: &Window) {
+        if self.greeter_mode || self.lock_active {
             return;
-        };
-        let Some(location) = self.space.element_location(&window) else {
+        }
+        let Some(location) = self.space.element_location(window) else {
             return;
         };
         let was_focused = self
             .seat
             .get_keyboard()
             .and_then(|kb| kb.current_focus())
-            .as_ref()
-            == Some(surface.wl_surface());
-        self.space.unmap_elem(&window);
+            .is_some_and(|kb| window.wl_surface().is_some_and(|s| s.as_ref() == &kb));
+        self.space.unmap_elem(window);
         window.set_activated(false);
-        surface.send_pending_configure();
-        self.dock.minimized.push((window, location));
+        if let Some(surface) = window.toplevel() {
+            surface.send_pending_configure();
+        } else if let Some(x11) = window.x11_surface() {
+            let _ = x11.set_activated(false);
+            let _ = x11.set_mapped(false);
+        }
+        self.dock.minimized.push((window.clone(), location));
         if was_focused {
             self.restore_window_focus();
         }
@@ -441,8 +534,8 @@ impl Astra {
     pub(crate) fn minimized_window(&self, surface: &WlSurface) -> Option<&Window> {
         self.dock.minimized.iter().find_map(|(window, _)| {
             window
-                .toplevel()
-                .is_some_and(|top| top.wl_surface() == surface)
+                .wl_surface()
+                .is_some_and(|s| s.as_ref() == surface)
                 .then_some(window)
         })
     }
@@ -468,14 +561,13 @@ impl Astra {
         if self.greeter_mode || self.lock_active {
             return;
         }
-        for surface in self
+        for window in self
             .space
             .elements()
             .chain(self.dock.minimized.iter().map(|(window, _)| window))
-            .filter_map(Window::toplevel)
         {
-            if matches_app(surface, key) {
-                surface.send_close();
+            if window_matches_key(window, key) {
+                send_window_close(window);
             }
         }
     }
@@ -485,11 +577,10 @@ impl Astra {
             .space
             .elements()
             .rev()
-            .filter_map(Window::toplevel)
-            .find(|surface| matches_app(surface, key))
+            .find(|window| window_matches_key(window, key))
             .cloned();
-        if let Some(surface) = top {
-            self.minimize_dock_window(&surface);
+        if let Some(window) = top {
+            self.minimize_window_elem(&window);
         }
     }
 
@@ -502,13 +593,17 @@ impl Astra {
         let mut out = String::new();
         let mut count = 0usize;
 
-        for surface in self.space.elements().rev().filter_map(Window::toplevel) {
-            if !matches_app(surface, &target) {
+        for window in self.space.elements().rev() {
+            if !window_matches_key(window, &target) {
                 continue;
             }
-            let id = dock_window_id(surface);
-            let focused = u8::from(keyboard.as_ref() == Some(surface.wl_surface()));
-            let raw_title = crate::decoration::surface_title_and_states(surface.wl_surface()).0;
+            let id = dock_window_id_for_window(window);
+            let focused = u8::from(
+                keyboard
+                    .as_ref()
+                    .is_some_and(|kb| window.wl_surface().is_some_and(|s| s.as_ref() == kb)),
+            );
+            let raw_title = window_title_any(window);
             let title = sanitize_window_title(&raw_title, &target);
             let _ = writeln!(out, "{id}\tvisible\t{focused}\t{title}");
             count += 1;
@@ -517,18 +612,12 @@ impl Astra {
             }
         }
 
-        for surface in self
-            .dock
-            .minimized
-            .iter()
-            .rev()
-            .filter_map(|(window, _)| window.toplevel())
-        {
-            if !matches_app(surface, &target) {
+        for (window, _) in self.dock.minimized.iter().rev() {
+            if !window_matches_key(window, &target) {
                 continue;
             }
-            let id = dock_window_id(surface);
-            let raw_title = crate::decoration::surface_title_and_states(surface.wl_surface()).0;
+            let id = dock_window_id_for_window(window);
+            let raw_title = window_title_any(window);
             let title = sanitize_window_title(&raw_title, &target);
             let _ = writeln!(out, "{id}\tminimized\t0\t{title}");
             count += 1;
@@ -540,8 +629,73 @@ impl Astra {
         out
     }
 
-    fn restore_minimized_at(&mut self, index: usize) -> Window {
+    pub(crate) fn restore_minimized_window(&mut self, target: &Window) {
+        if let Some(index) = self
+            .dock
+            .minimized
+            .iter()
+            .position(|(w, _)| w == target)
+        {
+            self.restore_minimized_at(index);
+            self.reflow_windows();
+        }
+    }
+
+    pub(crate) fn collect_switcher_entries(&self) -> Vec<crate::switcher::SwitcherEntry> {
+        let mut entries = Vec::new();
+        let meta = |window: &Window| -> (String, String) {
+            if let Some(surface) = window.toplevel() {
+                with_states(surface.wl_surface(), |states| {
+                    states
+                        .data_map
+                        .get::<XdgToplevelSurfaceData>()
+                        .and_then(|d| d.lock().ok())
+                        .map(|guard| {
+                            (
+                                guard.title.clone().unwrap_or_default(),
+                                guard.app_id.clone().unwrap_or_default(),
+                            )
+                        })
+                        .unwrap_or_default()
+                })
+            } else if let Some(x11) = window.x11_surface() {
+                (x11.title(), x11.class())
+            } else {
+                (String::new(), String::new())
+            }
+        };
+        for window in self.space.elements().rev() {
+            if window
+                .x11_surface()
+                .is_some_and(|x11| x11.is_override_redirect())
+            {
+                continue;
+            }
+            let (title, app_id) = meta(window);
+            entries.push(crate::switcher::SwitcherEntry {
+                window: window.clone(),
+                title,
+                app_id,
+                minimized: false,
+            });
+        }
+        for (window, _) in self.dock.minimized.iter().rev() {
+            let (title, app_id) = meta(window);
+            entries.push(crate::switcher::SwitcherEntry {
+                window: window.clone(),
+                title,
+                app_id,
+                minimized: true,
+            });
+        }
+        entries
+    }
+
+    pub(crate) fn restore_minimized_at(&mut self, index: usize) -> Window {
         let (window, mut location) = self.dock.minimized.remove(index);
+        if let Some(x11) = window.x11_surface() {
+            let _ = x11.set_mapped(true);
+        }
         if let Some(area) = work_area(&self.space) {
             let top_inset = self.window_top_inset(&window);
             location.y = location.y.max(area.loc.y + top_inset);
@@ -557,7 +711,7 @@ impl Astra {
         let visible = self
             .space
             .elements()
-            .find(|w| w.toplevel().is_some_and(|s| dock_window_id(s) == id))
+            .find(|w| dock_window_id_for_window(w) == id)
             .cloned();
         if let Some(window) = visible {
             self.focus_window(&window, SERIAL_COUNTER.next_serial());
@@ -568,7 +722,7 @@ impl Astra {
             .dock
             .minimized
             .iter()
-            .position(|(w, _)| w.toplevel().is_some_and(|s| dock_window_id(s) == id))
+            .position(|(w, _)| dock_window_id_for_window(w) == id)
         {
             let window = self.restore_minimized_at(index);
             self.reflow_windows();
@@ -587,10 +741,7 @@ impl Astra {
         let mut restored = Vec::new();
         let mut idx = 0;
         while idx < self.dock.minimized.len() {
-            let matches = self.dock.minimized[idx]
-                .0
-                .toplevel()
-                .is_some_and(|s| matches_app(s, &target));
+            let matches = window_matches_key(&self.dock.minimized[idx].0, &target);
             if matches {
                 restored.push(self.restore_minimized_at(idx));
             } else {
@@ -603,7 +754,7 @@ impl Astra {
         let matching_visible: Vec<Window> = self
             .space
             .elements()
-            .filter(|w| w.toplevel().is_some_and(|s| matches_app(s, &target)))
+            .filter(|w| window_matches_key(w, &target))
             .cloned()
             .collect();
         for window in &matching_visible {
@@ -624,15 +775,14 @@ impl Astra {
             return;
         }
         let target = key.trim().to_ascii_lowercase();
-        let surfaces: Vec<ToplevelSurface> = self
+        let windows: Vec<Window> = self
             .space
             .elements()
-            .filter_map(Window::toplevel)
-            .filter(|surface| matches_app(surface, &target))
+            .filter(|window| window_matches_key(window, &target))
             .cloned()
             .collect();
-        for surface in surfaces {
-            self.minimize_dock_window(&surface);
+        for window in windows {
+            self.minimize_window_elem(&window);
         }
     }
 
@@ -655,11 +805,7 @@ impl Astra {
         }
 
         let target = key.trim().to_ascii_lowercase();
-        let matches = |window: &Window| {
-            window
-                .toplevel()
-                .is_some_and(|surface| matches_app(surface, &target))
-        };
+        let matches = |window: &Window| window_matches_key(window, &target);
         if self.activate_matching_window(&matches) {
             "ok"
         } else {
@@ -677,9 +823,9 @@ impl Astra {
         let target = dock_target(
             self.space.elements().filter(|window| matches(window)),
             |window| {
-                window
-                    .toplevel()
-                    .is_some_and(|s| Some(s.wl_surface()) == active.as_ref())
+                active
+                    .as_ref()
+                    .is_some_and(|kb| window.wl_surface().is_some_and(|s| s.as_ref() == kb))
             },
             minimized,
         );

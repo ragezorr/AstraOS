@@ -6,6 +6,8 @@ mod launcher;
 mod notification_center;
 mod notifications;
 mod panel;
+mod polkit;
+mod portal;
 mod screenshot;
 mod status_popup;
 mod sys;
@@ -48,6 +50,7 @@ enum Mode {
     ScreenshotPreview(PathBuf),
     StatusPopup(status_popup::StatusKind, i32),
     Lock,
+    PolkitPrompt,
     Ctl(String),
     HardwareKey(String),
 }
@@ -183,6 +186,10 @@ fn parse_cli() -> Result<Cli, String> {
                 cli.mode = Mode::Lock;
                 i += 1;
             }
+            "--polkit-prompt" => {
+                cli.mode = Mode::PolkitPrompt;
+                i += 1;
+            }
             "--hardware-key" => {
                 let action = args.get(i + 1).ok_or("missing --hardware-key action")?;
                 cli.mode = Mode::HardwareKey(action.clone());
@@ -288,6 +295,7 @@ fn main() -> ExitCode {
             status_popup::run_status_popup(kind, right, appearance, &locale, cli.snapshot)
         }
         Mode::Lock => run_lock_screen(appearance, &locale, cli.mock_password, cli.snapshot),
+        Mode::PolkitPrompt => polkit::run_polkit_prompt(appearance, &locale, cli.snapshot),
         Mode::HardwareKey(action) => {
             if sys::apply_hardware_key(&action) {
                 ExitCode::SUCCESS

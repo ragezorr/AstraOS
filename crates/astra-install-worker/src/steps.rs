@@ -265,6 +265,11 @@ pub fn configure_system(
         "[terminal]\nvt = 1\n\n[default_session]\ncommand = \"/usr/bin/astra-greeter-session\"\nuser = \"greeter\"\n",
         0o644,
     )?;
+    let greetd_pam_path = target.join("etc/pam.d/greetd");
+    let existing_pam = fs::read_to_string(&greetd_pam_path).unwrap_or_else(|_| {
+        "#%PAM-1.0\n\nauth       required     pam_securetty.so\nauth       requisite    pam_nologin.so\nauth       include      system-local-login\naccount    include      system-local-login\nsession    include      system-local-login\n".to_owned()
+    });
+    write_file_mode(&greetd_pam_path, &patch_greetd_pam(&existing_pam), 0o644)?;
     write_file_mode(
         &target.join("etc/systemd/system/greetd.service.d/astraos.conf"),
         "[Unit]\nWants=seatd.service\nAfter=seatd.service systemd-user-sessions.service plymouth-quit-wait.service\n",
@@ -825,6 +830,38 @@ GRUB_DISABLE_RECOVERY=true
     out
 }
 
+fn patch_greetd_pam(existing: &str) -> String {
+    let mut lines: Vec<String> = existing.lines().map(str::to_owned).collect();
+    let auth_line = "-auth      optional     pam_gnome_keyring.so";
+    let session_line = "-session   optional     pam_gnome_keyring.so auto_start";
+    if !lines
+        .iter()
+        .any(|l| l.contains("pam_gnome_keyring.so") && l.contains("auth"))
+    {
+        if let Some(pos) = lines.iter().rposition(|l| l.trim_start().starts_with("auth")) {
+            lines.insert(pos + 1, auth_line.to_owned());
+        } else {
+            lines.push(auth_line.to_owned());
+        }
+    }
+    if !lines
+        .iter()
+        .any(|l| l.contains("pam_gnome_keyring.so") && l.contains("session"))
+    {
+        if let Some(pos) = lines
+            .iter()
+            .rposition(|l| l.trim_start().starts_with("session"))
+        {
+            lines.insert(pos + 1, session_line.to_owned());
+        } else {
+            lines.push(session_line.to_owned());
+        }
+    }
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -850,5 +887,17 @@ mod tests {
         let fallback = format_grub_default(false, false);
         assert!(!fallback.contains("splash"));
         assert!(!fallback.contains("GRUB_THEME="));
+    }
+
+    #[test]
+    fn patch_greetd_pam_adds_gnome_keyring_idempotently() {
+        let arch_default = "#%PAM-1.0\n\nauth       required     pam_securetty.so\nauth       requisite    pam_nologin.so\nauth       include      system-local-login\naccount    include      system-local-login\nsession    include      system-local-login\n";
+        let once = patch_greetd_pam(arch_default);
+        assert!(once.contains("-auth      optional     pam_gnome_keyring.so"));
+        assert!(once.contains("-session   optional     pam_gnome_keyring.so auto_start"));
+        assert!(once.contains("account    include      system-local-login"));
+
+        let twice = patch_greetd_pam(&once);
+        assert_eq!(once, twice);
     }
 }

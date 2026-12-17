@@ -1,4 +1,7 @@
-use crate::state::{Astra, work_area};
+use crate::{
+    decoration::{SnapSide, surface_title_and_states},
+    state::{Astra, work_area},
+};
 use smithay::{
     desktop::Window,
     input::pointer::{
@@ -15,6 +18,7 @@ pub struct MoveSurfaceGrab {
     pub start_data: PointerGrabStartData<Astra>,
     pub window: Window,
     pub initial_window_location: Point<i32, Logical>,
+    pub moved: bool,
 }
 
 impl PointerGrab<Astra> for MoveSurfaceGrab {
@@ -30,6 +34,9 @@ impl PointerGrab<Astra> for MoveSurfaceGrab {
         handle.motion(data, None, event);
 
         let delta = event.location - self.start_data.location;
+        if delta.x.abs() > 4.0 || delta.y.abs() > 4.0 {
+            self.moved = true;
+        }
         let mut new_location =
             (self.initial_window_location.to_f64() + delta).to_i32_round::<i32>();
         if let Some(area) = work_area(&data.space) {
@@ -65,7 +72,36 @@ impl PointerGrab<Astra> for MoveSurfaceGrab {
 
         if !handle.current_pressed().contains(&BTN_LEFT) {
             // No more buttons are pressed, release the grab.
+            let pointer_loc = handle.current_location();
+            let moved = self.moved;
+            let window = self.window.clone();
             handle.unset_grab(self, data, event.serial, event.time, true);
+            if moved {
+                if let Some(loc) = data.space.element_location(&window)
+                    && let Some(x11) = window.x11_surface()
+                {
+                    let _ = x11.configure(smithay::utils::Rectangle::new(loc, x11.geometry().size));
+                }
+                if let Some(area) = work_area(&data.space) {
+                    let is_fullscreen = window
+                        .toplevel()
+                        .is_some_and(|tl| surface_title_and_states(tl.wl_surface()).2)
+                        || window
+                            .x11_surface()
+                            .is_some_and(|x11| x11.is_fullscreen() || x11.is_override_redirect());
+                    if !is_fullscreen {
+                        let px = pointer_loc.x.round() as i32;
+                        let py = pointer_loc.y.round() as i32;
+                        if px <= area.loc.x + 8 {
+                            data.snap_window(&window, SnapSide::Left);
+                        } else if px >= area.loc.x + area.size.w - 8 {
+                            data.snap_window(&window, SnapSide::Right);
+                        } else if py <= area.loc.y + 4 {
+                            data.maximize_window_elem(&window);
+                        }
+                    }
+                }
+            }
         }
     }
 

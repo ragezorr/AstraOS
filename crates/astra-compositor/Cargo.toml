@@ -10,5 +10,6 @@ bitflags = "2"
 smithay = { version = "0.7", default-features = false, features = [
     "backend_winit", "desktop", "wayland_frontend",
     "backend_drm", "backend_gbm", "backend_libinput", "backend_session_libseat", "backend_udev", "renderer_pixman",
+    "xwayland",
 ] }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -4,6 +4,7 @@ bluez
 dosfstools
 efibootmgr
 git
+gnome-keyring
 greetd
 grub
 inter-font
@@ -16,6 +17,7 @@ mkinitcpio
 mkinitcpio-archiso
 networkmanager
 noto-fonts
+noto-fonts-emoji
 pacman-contrib
 pipewire
 pipewire-alsa
@@ -33,5 +35,8 @@ ttf-jetbrains-mono
 udisks2
 wayland
 wireplumber
+xdg-desktop-portal
+xdg-desktop-portal-gtk
 xdg-utils
 xkeyboard-config
+xorg-xwayland

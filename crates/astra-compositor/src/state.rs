@@ -28,22 +28,24 @@ use smithay::{
     },
     output::{Mode as OutputMode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::{
-        calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
+        calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction, generic::Generic},
         input::Device as LibinputDevice,
         wayland_protocols::xdg::shell::server::xdg_toplevel,
         wayland_server::{
-            Display, DisplayHandle,
+            Display, DisplayHandle, Resource,
             backend::{ClientData, ClientId, DisconnectReason},
             protocol::wl_surface::WlSurface,
         },
     },
     utils::{IsAlive, Logical, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform},
     wayland::{
-        compositor::{CompositorClientState, CompositorState},
+        compositor::{CompositorClientState, CompositorState, get_parent},
         cursor_shape::CursorShapeManagerState,
         dmabuf::{DmabufFeedbackBuilder, DmabufGlobal, DmabufState},
+        idle_inhibit::IdleInhibitManagerState,
         output::OutputManagerState,
         relative_pointer::RelativePointerManagerState,
+        seat::WaylandFocus,
         selection::data_device::DataDeviceState,
         session_lock::{LockSurface, SessionLockManagerState},
         shell::{
@@ -55,7 +57,9 @@ use smithay::{
         socket::ListeningSocketSource,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
+        xwayland_shell::XWaylandShellState,
     },
+    xwayland::X11Wm,
 };
 
 use crate::{
@@ -154,14 +158,19 @@ pub struct Astra {
     pub idle_suspended: bool,
     pub pending_suspend: bool,
     pub idle_disabled: bool,
+    pub idle_inhibitors: Vec<WlSurface>,
+    #[cfg(test)]
+    pub idle_inhibit_test_override: bool,
     pub dock: DockState,
     pub decorations: DecorationManager,
+    pub switcher: crate::switcher::WindowSwitcher,
     pub cursor_status: CursorImageStatus,
     pub grab_cursor: Option<astra_ui::CursorShape>,
 
     // Smithay State
     pub compositor_state: CompositorState,
     pub _cursor_shape_state: CursorShapeManagerState,
+    pub _idle_inhibit_state: IdleInhibitManagerState,
     pub xdg_shell_state: XdgShellState,
     pub _xdg_decoration_state: XdgDecorationState,
     pub xdg_activation_state: XdgActivationState,
@@ -176,22 +185,28 @@ pub struct Astra {
     pub seat_state: SeatState<Astra>,
     pub data_device_state: DataDeviceState,
     pub popups: PopupManager,
+    pub xwayland_shell_state: XWaylandShellState,
+    pub xwm: Option<X11Wm>,
+    pub xdisplay: Option<u32>,
+    pub loop_handle: LoopHandle<'static, CalloopData>,
 
     pub seat: Seat<Self>,
 }
 
 impl Astra {
     pub fn new(
-        event_loop: &mut EventLoop<CalloopData>,
+        event_loop: &mut EventLoop<'static, CalloopData>,
         display: Display<Self>,
         socket: Option<&str>,
         greeter_mode: bool,
     ) -> AppResult<Self> {
         let start_time = std::time::Instant::now();
         let dh = display.handle();
+        let loop_handle = event_loop.handle();
 
         let compositor_state = CompositorState::new::<Self>(&dh);
         let cursor_shape_state = CursorShapeManagerState::new::<Self>(&dh);
+        let idle_inhibit_state = IdleInhibitManagerState::new::<Self>(&dh);
         let xdg_shell_state = XdgShellState::new::<Self>(&dh);
         let xdg_decoration_state = XdgDecorationState::new::<Self>(&dh);
         let xdg_activation_state = XdgActivationState::new::<Self>(&dh);
@@ -203,9 +218,11 @@ impl Astra {
         let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&dh);
         let relative_pointer_state = RelativePointerManagerState::new::<Self>(&dh);
         OutputManagerState::new_with_xdg_output::<Self>(&dh);
-        let mut seat_state = SeatState::new();
+        let seat_state = SeatState::new();
+        let mut seat_state = seat_state;
         let data_device_state = DataDeviceState::new::<Self>(&dh);
         let popups = PopupManager::default();
+        let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
 
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
         let (xkb_layout, xkb_options) = resolve_xkb_config();
@@ -283,13 +300,18 @@ impl Astra {
             idle_suspended: false,
             pending_suspend: false,
             idle_disabled: greeter_mode || std::env::var_os("ASTRA_DISABLE_IDLE").is_some(),
+            idle_inhibitors: Vec::new(),
+            #[cfg(test)]
+            idle_inhibit_test_override: false,
             dock: DockState::default(),
             decorations: DecorationManager::default(),
+            switcher: crate::switcher::WindowSwitcher::default(),
             cursor_status: CursorImageStatus::default_named(),
             grab_cursor: None,
             socket_name,
             compositor_state,
             _cursor_shape_state: cursor_shape_state,
+            _idle_inhibit_state: idle_inhibit_state,
             xdg_shell_state,
             _xdg_decoration_state: xdg_decoration_state,
             xdg_activation_state,
@@ -304,6 +326,10 @@ impl Astra {
             seat_state,
             data_device_state,
             popups,
+            xwayland_shell_state,
+            xwm: None,
+            xdisplay: None,
+            loop_handle,
             seat,
         })
     }
@@ -541,33 +567,50 @@ impl Astra {
         let placements: Vec<_> = self
             .space
             .elements()
-            .map(|window| {
+            .filter_map(|window| {
                 let top_inset = self.window_top_inset(window);
-                let toplevel = window.toplevel().unwrap();
-                let current = self.space.element_location(window).unwrap();
-                let (location, needs_configure) = toplevel.with_pending_state(|state| {
-                    if state.states.contains(xdg_toplevel::State::Fullscreen) {
-                        return (current, false);
-                    }
-                    if state.states.contains(xdg_toplevel::State::Maximized) {
-                        let target_size = (area.size.w, (area.size.h - top_inset).max(120)).into();
-                        let resized = state.size != Some(target_size);
-                        state.size = Some(target_size);
-                        return ((area.loc.x, area.loc.y + top_inset).into(), resized);
-                    }
-                    (
+                let current = self.space.element_location(window)?;
+                if let Some(toplevel) = window.toplevel() {
+                    let snapped = self.decorations.snapped.get(&toplevel.wl_surface().id()).copied();
+                    let (location, needs_configure) = toplevel.with_pending_state(|state| {
+                        if state.states.contains(xdg_toplevel::State::Fullscreen) {
+                            return (current, false);
+                        }
+                        if state.states.contains(xdg_toplevel::State::Maximized) {
+                            let target_size =
+                                (area.size.w, (area.size.h - top_inset).max(120)).into();
+                            let resized = state.size != Some(target_size);
+                            state.size = Some(target_size);
+                            return ((area.loc.x, area.loc.y + top_inset).into(), resized);
+                        }
+                        if let Some(side) = snapped {
+                            let (snap_loc, snap_size) =
+                                crate::decoration::compute_snap_rect(area, top_inset, side);
+                            let resized = state.size != Some(snap_size);
+                            state.size = Some(snap_size);
+                            return (snap_loc, resized);
+                        }
                         (
-                            current.x.max(area.loc.x),
-                            current.y.max(area.loc.y + top_inset),
+                            (
+                                current.x.max(area.loc.x),
+                                current.y.max(area.loc.y + top_inset),
+                            )
+                                .into(),
+                            false,
                         )
-                            .into(),
-                        false,
+                    });
+                    if needs_configure {
+                        toplevel.send_pending_configure();
+                    }
+                    Some((window.clone(), current, location))
+                } else {
+                    let location = (
+                        current.x.max(area.loc.x),
+                        current.y.max(area.loc.y + top_inset),
                     )
-                });
-                if needs_configure {
-                    toplevel.send_pending_configure();
+                        .into();
+                    Some((window.clone(), current, location))
                 }
-                (window.clone(), current, location)
             })
             .collect();
         if placements
@@ -590,10 +633,13 @@ impl Astra {
             if let Some(tb) = self.window_titlebar_rect(window) {
                 geo = geo.merge(tb);
             }
-            let title = window
-                .toplevel()
-                .map(|tl| crate::decoration::surface_title_and_states(tl.wl_surface()).0)
-                .unwrap_or_default();
+            let title = if let Some(tl) = window.toplevel() {
+                crate::decoration::surface_title_and_states(tl.wl_surface()).0
+            } else if let Some(x11) = window.x11_surface() {
+                x11.title()
+            } else {
+                String::new()
+            };
             let clean_title: String = title
                 .chars()
                 .map(|c| if c.is_control() { ' ' } else { c })
@@ -664,14 +710,25 @@ impl Astra {
 
     pub fn focus_window(&mut self, window: &Window, serial: Serial) {
         self.space.raise_element(window, true);
+        if let Some(x11) = window.x11_surface() {
+            if let Some(xwm) = &mut self.xwm {
+                let _ = xwm.raise_window(x11);
+            }
+            let _ = x11.set_activated(true);
+        }
         if let Some(keyboard) = self.seat.get_keyboard() {
-            let target = window
-                .toplevel()
-                .map(|toplevel| toplevel.wl_surface().clone());
+            let target = window.wl_surface().map(|s| s.into_owned());
             keyboard.set_focus(self, target, serial);
         }
-        self.space.elements().for_each(|window| {
-            window.toplevel().unwrap().send_pending_configure();
+        self.space.elements().for_each(|w| {
+            if w != window
+                && let Some(other_x11) = w.x11_surface()
+            {
+                let _ = other_x11.set_activated(false);
+            }
+            if let Some(tl) = w.toplevel() {
+                tl.send_pending_configure();
+            }
         });
         self.needs_redraw = true;
     }
@@ -808,10 +865,34 @@ impl Astra {
     fn client_command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
         cmd.env("WAYLAND_DISPLAY", &self.socket_name);
+        if let Some(display) = self.xdisplay {
+            cmd.env("DISPLAY", format!(":{display}"));
+        }
         if let Some(ctl) = &self.ctl_socket_path {
             cmd.env("ASTRA_COMPOSITOR_CTL", ctl);
         }
         cmd
+    }
+
+    pub fn publish_activation_environment(&self) {
+        if self.greeter_mode || std::env::var_os("ASTRA_DISABLE_ACTIVATION_ENV").is_some() {
+            return;
+        }
+        let mut cmd = Command::new("dbus-update-activation-environment");
+        cmd.arg("--systemd")
+            .arg("WAYLAND_DISPLAY")
+            .arg("XDG_CURRENT_DESKTOP")
+            .arg("XDG_SESSION_TYPE");
+        cmd.env("WAYLAND_DISPLAY", &self.socket_name);
+        cmd.env("XDG_CURRENT_DESKTOP", "AstraOS");
+        cmd.env("XDG_SESSION_TYPE", "wayland");
+        if let Some(display) = self.xdisplay {
+            cmd.arg("DISPLAY");
+            cmd.env("DISPLAY", format!(":{display}"));
+        }
+        std::thread::spawn(move || {
+            let _ = cmd.status();
+        });
     }
 
     pub fn map_output(&mut self, name: &str, mode: OutputMode, transform: Transform) -> Output {
@@ -1049,7 +1130,7 @@ impl Astra {
         let mut roots: Vec<WlSurface> = self
             .space
             .elements()
-            .filter_map(|w| w.toplevel().map(|t| t.wl_surface().clone()))
+            .filter_map(|w| w.wl_surface().map(|s| s.into_owned()))
             .collect();
         for output in self.space.outputs() {
             let map = layer_map_for_output(output);
@@ -1092,8 +1173,32 @@ impl Astra {
         }
     }
 
+    pub fn has_active_idle_inhibitor(&mut self) -> bool {
+        #[cfg(test)]
+        if self.idle_inhibit_test_override {
+            return true;
+        }
+        self.idle_inhibitors.retain(|surface| surface.alive());
+        self.idle_inhibitors.iter().any(|surface| {
+            let mut root = surface.clone();
+            while let Some(parent) = get_parent(&root) {
+                root = parent;
+            }
+            let on_visible_window = self.space.elements().any(|w| {
+                w.wl_surface().is_some_and(|s| s.as_ref() == &root)
+                    && self.minimized_window(&root).is_none()
+            });
+            let on_layer = self.space.outputs().any(|output| {
+                layer_map_for_output(output)
+                    .layers()
+                    .any(|layer| layer.wl_surface() == &root)
+            });
+            on_visible_window || on_layer
+        })
+    }
+
     pub fn evaluate_idle(&mut self, now: std::time::Instant) -> Option<std::time::Instant> {
-        if self.idle_disabled {
+        if self.idle_disabled || self.has_active_idle_inhibitor() {
             return None;
         }
         let elapsed = now.saturating_duration_since(self.last_activity);
@@ -1597,15 +1702,17 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
         } else if trimmed == "reload-power" {
             state.power_config = astra_ui::PowerConfig::current();
             state.note_activity();
-        } else if trimmed == "get-power-config" {
+        } else if matches!(trimmed, "get-power-config" | "power-status") {
+            let inhibited = state.has_active_idle_inhibitor();
             let _ = writeln!(
                 stream,
-                "screen_off={} auto_lock={} suspend={} lock_on_suspend={} lid={}",
+                "screen_off={} auto_lock={} suspend={} lock_on_suspend={} lid={} inhibited={}",
                 state.power_config.screen_off_secs,
                 state.power_config.auto_lock_secs,
                 state.power_config.suspend_secs,
                 state.power_config.lock_on_suspend,
                 state.power_config.lid_close_action.as_str(),
+                inhibited,
             );
         } else if trimmed == "suspend" {
             if !state.greeter_mode {
@@ -1983,6 +2090,54 @@ mod tests {
         state.lock_active = true;
         send(&mut state, b"tray-menu\t:1.42\t/MenuBar\t980\n");
         assert_eq!(state.open_tray_menu, None);
+
+        drop(state);
+        let _ = fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn idle_inhibitor_blocks_deadlines_and_uninhibit_resets_activity() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let runtime =
+            std::env::temp_dir().join(format!("astra-inhibit-test-{}", std::process::id()));
+        std::fs::create_dir_all(&runtime).unwrap();
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+        }
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let mut state = Astra::new(&mut event_loop, display, None, false).unwrap();
+        state.idle_disabled = false;
+        let base = std::time::Instant::now();
+        state.note_activity_at(base);
+        state.power_config = astra_ui::PowerConfig {
+            screen_off_secs: 60,
+            auto_lock_secs: 30,
+            suspend_secs: 120,
+            lock_on_suspend: true,
+            lid_close_action: astra_ui::LidCloseAction::Suspend,
+        };
+
+        state.idle_inhibit_test_override = true;
+        assert!(state.has_active_idle_inhibitor());
+        assert_eq!(
+            state.evaluate_idle(base + Duration::from_secs(180)),
+            None
+        );
+        assert!(!state.open_lock);
+        assert!(!state.display_blanked);
+        assert!(!state.pending_suspend);
+
+        // Removing the inhibitor resets last_activity so timers start fresh.
+        state.idle_inhibit_test_override = false;
+        let uninhibit_time = base + Duration::from_secs(200);
+        state.note_activity_at(uninhibit_time);
+        assert_eq!(
+            state.evaluate_idle(uninhibit_time),
+            Some(uninhibit_time + Duration::from_secs(30))
+        );
+        assert!(!state.open_lock);
 
         drop(state);
         let _ = fs::remove_dir_all(&runtime);

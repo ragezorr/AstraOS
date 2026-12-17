@@ -12,8 +12,10 @@ use crate::state::Astra;
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::wayland::idle_inhibit::IdleInhibitHandler;
 use smithay::wayland::output::OutputHandler;
-use smithay::wayland::selection::SelectionHandler;
+use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
     set_data_device_focus,
@@ -23,8 +25,8 @@ use smithay::wayland::xdg_activation::{
     XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
 };
 use smithay::{
-    delegate_cursor_shape, delegate_data_device, delegate_output, delegate_seat,
-    delegate_xdg_activation,
+    delegate_cursor_shape, delegate_data_device, delegate_idle_inhibit, delegate_output,
+    delegate_seat, delegate_xdg_activation, delegate_xwayland_shell,
 };
 
 impl SeatHandler for Astra {
@@ -73,6 +75,34 @@ delegate_cursor_shape!(Astra);
 
 impl SelectionHandler for Astra {
     type SelectionUserData = ();
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        if ty == SelectionTarget::Clipboard
+            && let Some(xwm) = &mut self.xwm
+        {
+            let _ = xwm.new_selection(ty, source.map(|s| s.mime_types()));
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        ty: SelectionTarget,
+        mime_type: String,
+        fd: std::os::unix::io::OwnedFd,
+        _seat: Seat<Self>,
+        _user_data: &Self::SelectionUserData,
+    ) {
+        if ty == SelectionTarget::Clipboard
+            && let Some(xwm) = &mut self.xwm
+        {
+            let _ = xwm.send_selection(ty, mime_type, fd, self.loop_handle.clone());
+        }
+    }
 }
 
 impl DataDeviceHandler for Astra {
@@ -85,6 +115,23 @@ impl ClientDndGrabHandler for Astra {}
 impl ServerDndGrabHandler for Astra {}
 
 delegate_data_device!(Astra);
+
+impl IdleInhibitHandler for Astra {
+    fn inhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.push(surface);
+    }
+
+    fn uninhibit(&mut self, surface: WlSurface) {
+        if let Some(pos) = self.idle_inhibitors.iter().position(|s| s == &surface) {
+            self.idle_inhibitors.remove(pos);
+        }
+        if !self.has_active_idle_inhibitor() {
+            self.note_activity();
+        }
+    }
+}
+
+delegate_idle_inhibit!(Astra);
 
 //
 // Wl Output & Xdg Output
@@ -114,10 +161,7 @@ impl XdgActivationHandler for Astra {
         let window = self
             .space
             .elements()
-            .find(|w| {
-                w.toplevel()
-                    .is_some_and(|toplevel| toplevel.wl_surface() == &surface)
-            })
+            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &surface))
             .cloned();
         if let Some(window) = window {
             self.focus_window(&window, smithay::utils::SERIAL_COUNTER.next_serial());
@@ -127,3 +171,4 @@ impl XdgActivationHandler for Astra {
 }
 
 delegate_xdg_activation!(Astra);
+delegate_xwayland_shell!(Astra);

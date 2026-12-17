@@ -14,8 +14,10 @@ use smithay::{
             is_sync_subsurface,
         },
         dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier},
+        seat::WaylandFocus,
         shm::{ShmHandler, ShmState},
     },
+    xwayland::XWaylandClientData,
 };
 
 use super::{layer_shell, xdg_shell};
@@ -26,7 +28,13 @@ impl CompositorHandler for Astra {
     }
 
     fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
-        &client.get_data::<ClientState>().unwrap().compositor_state
+        if let Some(state) = client.get_data::<ClientState>() {
+            &state.compositor_state
+        } else if let Some(state) = client.get_data::<XWaylandClientData>() {
+            &state.compositor_state
+        } else {
+            panic!("unknown client data type");
+        }
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -40,7 +48,7 @@ impl CompositorHandler for Astra {
             if let Some(window) = self
                 .space
                 .elements()
-                .find(|w| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
+                .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &root))
             {
                 window.on_commit();
             } else if let Some(window) = self.minimized_window(&root) {
