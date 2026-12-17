@@ -1484,6 +1484,35 @@ impl<'a> Canvas<'a> {
         self.rounded_rgba(rect, Metrics::RADIUS_CARD, image.size(), image.rgba());
     }
 
+    /// Draws a `WallpaperImage` centered and aspect-ratio-preserved (contain-fit) inside `rect`.
+    pub fn image_contain(
+        &mut self,
+        rect: Rect,
+        radius: i32,
+        image: &crate::wallpaper::WallpaperImage,
+    ) {
+        let (sw, sh) = image.size();
+        if rect.2 <= 0 || rect.3 <= 0 || sw == 0 || sh == 0 {
+            return;
+        }
+        let rw = rect.2 as f64;
+        let rh = rect.3 as f64;
+        let iw = f64::from(sw);
+        let ih = f64::from(sh);
+        let scale = (rw / iw).min(rh / ih);
+        let dw = (iw * scale).round().clamp(1.0, rw) as i32;
+        let dh = (ih * scale).round().clamp(1.0, rh) as i32;
+        let dx = rect.0 + (rect.2 - dw) / 2;
+        let dy = rect.1 + (rect.3 - dh) / 2;
+        self.blit_premul_rgba(
+            Rect(dx, dy, dw, dh),
+            radius,
+            (sw, sh),
+            image.rgba(),
+            (0.0, 0.0, sw as f32, sh as f32),
+        );
+    }
+
     pub fn wallpaper_preview_rounded(
         &mut self,
         rect: Rect,
@@ -4732,6 +4761,25 @@ mod tests {
         let surface = render_offscreen(16, 16, 1, |canvas| {
             canvas.clear_transparent();
             canvas.icon_image(Rect(0, 0, 16, 16), &wide);
+        })
+        .unwrap();
+        // Top row (y = 0) and bottom row (y = 15) must remain transparent; center (8, 8) opaque.
+        assert_eq!(surface.pixels[3], 0);
+        assert_eq!(surface.pixels[(15 * 16) * 4 + 3], 0);
+        assert!(surface.pixels[(8 * 16 + 8) * 4 + 3] > 200);
+    }
+
+    #[test]
+    fn image_contain_fits_wide_aspect_without_cropping() {
+        let wide = crate::wallpaper::WallpaperImage::from_opaque_rgba(
+            16,
+            8,
+            [255, 128, 0, 255].repeat(16 * 8),
+        )
+        .unwrap();
+        let surface = render_offscreen(16, 16, 1, |canvas| {
+            canvas.clear_transparent();
+            canvas.image_contain(Rect(0, 0, 16, 16), 0, &wide);
         })
         .unwrap();
         // Top row (y = 0) and bottom row (y = 15) must remain transparent; center (8, 8) opaque.

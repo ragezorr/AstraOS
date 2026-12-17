@@ -2,6 +2,7 @@ mod appearance_page;
 mod backend;
 mod bluetooth_backend;
 mod bluetooth_page;
+mod input_page;
 mod menubar_page;
 mod power_backend;
 mod power_page;
@@ -14,20 +15,21 @@ use astra_i18n::Messages;
 use astra_ui::{
     A11yTree, Action, AlertKind, App, Appearance, ButtonSpec, ButtonVariant, Canvas, Color,
     ControlSize, ControlState, DOCK_ICON_MAX, DOCK_ICON_MIN, DockConfig, DockPosition, DockStyle,
-    Event, Face, KeyEvent, Keysym, MenuItem, MenuState, Metrics, Modifiers, Pointer, PowerConfig,
-    Rect, ScrollState, SearchFieldSpec, SegmentedSpec, SelectSpec, SidebarGroup, SidebarItem,
-    SidebarSpec, SidebarStyle, SliderSpec, SpringValue, TextInputState, TextKeyResult, Theme,
-    ThemeMode, ToggleSpec, ToolbarItemSpec, UiIcon, UpdateCache, UpdateCheckResult, UpdatesConfig,
-    WidgetId, WindowControlsSpec, WindowOptions, WindowSidebar, channel, check_system_updates,
-    draw_alert, draw_button, draw_menu, draw_preference_group, draw_preference_heading,
+    Event, Face, InputConfig, KeyEvent, Keysym, MenuItem, MenuState, Metrics, Modifiers, Pointer,
+    PowerConfig, Rect, ScrollState, SearchFieldSpec, SegmentedSpec, SelectSpec, SidebarGroup,
+    SidebarItem, SidebarSpec, SidebarStyle, SliderSpec, SpringValue, TextInputState, TextKeyResult,
+    Theme, ThemeMode, ToggleSpec, ToolbarItemSpec, UiIcon, UpdateCache, UpdateCheckResult,
+    UpdatesConfig, WidgetId, WindowControlsSpec, WindowOptions, WindowSidebar, XKB_TOGGLE_OPTIONS,
+    channel, check_system_updates, draw_alert, draw_button, draw_menu, draw_preference_group, draw_preference_heading,
     draw_scrollbar, draw_search_field, draw_segmented_control, draw_select, draw_settings_divider,
     draw_sidebar, draw_slider, draw_switch_row, draw_toolbar_group, draw_window_controls,
     render_offscreen, slider_key_step, slider_value_from_x,
 };
 use backend::{
-    AudioState, NetworkState, OutputInfo, SessionLocaleConfig, load_session_locale_from,
-    probe_audio, probe_network, probe_output, save_session_locale_to, send_ctl, session_env_path,
-    set_audio_mute, set_audio_volume, set_wifi_radio, toggle_device_connection,
+    AudioDevice, AudioState, NetworkState, OutputInfo, SessionLocaleConfig,
+    load_session_locale_from, probe_audio, probe_network, probe_output, save_session_locale_to,
+    send_ctl, session_env_path, set_audio_mute, set_audio_volume, set_default_audio_device,
+    set_mic_mute, set_mic_volume, set_wifi_radio, toggle_device_connection,
 };
 
 use wallpaper_page::{
@@ -42,7 +44,7 @@ const CONTENT_PADDING: i32 = 20;
 const DOCK_HEIGHT: i32 = 534;
 const LANGUAGE_HEIGHT: i32 = 240;
 const DISPLAY_HEIGHT: i32 = 240;
-const SOUND_HEIGHT: i32 = 196;
+const SOUND_HEIGHT: i32 = 552;
 const NETWORK_STATUS_HEIGHT: i32 = 112;
 const DEVICES_TOP: i32 = 154;
 const DEVICE_ROW: i32 = 42;
@@ -72,12 +74,13 @@ enum Section {
     Network,
     Bluetooth,
     Sound,
+    Input,
     Power,
     Updates,
 }
 
 impl Section {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Appearance,
         Self::Wallpaper,
         Self::Dock,
@@ -86,6 +89,7 @@ impl Section {
         Self::Network,
         Self::Bluetooth,
         Self::Sound,
+        Self::Input,
         Self::Power,
         Self::Language,
         Self::Updates,
@@ -113,6 +117,7 @@ impl Section {
             Self::Network => "settings-nav-network",
             Self::Bluetooth => "settings-nav-bluetooth",
             Self::Sound => "settings-nav-sound",
+            Self::Input => "settings-nav-input",
             Self::Power => "settings-nav-power",
             Self::Updates => "settings-nav-updates",
         }
@@ -129,6 +134,7 @@ impl Section {
             Self::Network => UiIcon::Wifi,
             Self::Bluetooth => UiIcon::Bluetooth,
             Self::Sound => UiIcon::Volume,
+            Self::Input => UiIcon::Keyboard,
             Self::Power => UiIcon::Power,
             Self::Updates => UiIcon::Download,
         }
@@ -145,6 +151,7 @@ impl Section {
             Self::Network => Color(10, 132, 255),
             Self::Bluetooth => Color(10, 132, 255),
             Self::Sound => Color(255, 69, 96),
+            Self::Input => Color(98, 118, 146),
             Self::Power => Color(52, 199, 89),
             Self::Updates => Color(48, 176, 199),
         }
@@ -160,6 +167,10 @@ enum OpenMenu {
     PowerAutoLock,
     PowerSuspend,
     PowerLid,
+    AudioOutput,
+    AudioInput,
+    InputLayout,
+    InputToggle,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -244,9 +255,14 @@ struct SettingsHits {
     // Bluetooth
     bluetooth: bluetooth_page::BluetoothHits,
     // Sound
+    audio_output_select: Option<Rect>,
     vol_slider: Option<Rect>,
     mute_switch: Option<Rect>,
+    audio_input_select: Option<Rect>,
+    mic_slider: Option<Rect>,
+    mic_mute_switch: Option<Rect>,
     // Power
+    input: input_page::InputHits,
     power: power_page::PowerHits,
     // Updates
     updates: updates_page::UpdatesHits,
@@ -290,6 +306,7 @@ fn parse_cli() -> Result<Cli, String> {
                     "network" => Section::Network,
                     "bluetooth" => Section::Bluetooth,
                     "sound" => Section::Sound,
+                    "input" | "mouse" | "keyboard" => Section::Input,
                     "power" => Section::Power,
                     "updates" => Section::Updates,
                     other => return Err(format!("unknown section: {other}")),
@@ -408,6 +425,44 @@ fn main() -> ExitCode {
             app.battery = mock_battery;
         }
     }
+    if cli.section == Section::Sound && cli.snapshot.is_some() && !app.audio.available {
+        app.audio = AudioState {
+            available: true,
+            volume_pct: 72,
+            muted: false,
+            sink_name: "Built-in Speakers".to_owned(),
+            sinks: vec![
+                AudioDevice {
+                    id: 52,
+                    name: "Built-in Speakers".to_owned(),
+                    active: true,
+                },
+                AudioDevice {
+                    id: 58,
+                    name: "Studio Headphones".to_owned(),
+                    active: false,
+                },
+            ],
+            mic_available: true,
+            mic_volume_pct: 84,
+            mic_muted: false,
+            source_name: "Built-in Microphone".to_owned(),
+            sources: vec![
+                AudioDevice {
+                    id: 60,
+                    name: "Built-in Microphone".to_owned(),
+                    active: true,
+                },
+                AudioDevice {
+                    id: 61,
+                    name: "USB Headset Mic".to_owned(),
+                    active: false,
+                },
+            ],
+        };
+        app.mute_anim.snap(0.0);
+        app.mic_mute_anim.snap(0.0);
+    }
     if cli.section == Section::Updates && cli.snapshot.is_some() {
         app.updates_cache = updates_page::snapshot_mock_cache();
         app.updates_checking = false;
@@ -497,6 +552,7 @@ struct SettingsApp {
     bt_busy_path: Option<String>,
     bt_scanning: std::sync::Arc<std::sync::atomic::AtomicBool>,
     power_config: PowerConfig,
+    input_config: InputConfig,
     power_profiles: power_backend::PowerProfileState,
     battery: power_backend::BatterySummary,
     updates_config: UpdatesConfig,
@@ -505,6 +561,9 @@ struct SettingsApp {
     audio: AudioState,
     dragging_vol: bool,
     dragging_vol_unmuted: bool,
+    dragging_mic_vol: bool,
+    dragging_mic_unmuted: bool,
+    dragging_pointer_speed: bool,
     dragging_dock_size: bool,
     dragging_dock_mag: bool,
     dragging_glass_intensity: bool,
@@ -524,8 +583,12 @@ struct SettingsApp {
     wifi_anim: SpringValue,
     bt_anim: SpringValue,
     mute_anim: SpringValue,
+    mic_mute_anim: SpringValue,
     power_profile_anim: SpringValue,
     lock_on_suspend_anim: SpringValue,
+    tap_click_anim: SpringValue,
+    natural_scroll_anim: SpringValue,
+    dwt_anim: SpringValue,
     updates_auto_anim: SpringValue,
 
     banner: Option<(AlertKind, String)>,
@@ -555,6 +618,8 @@ impl SettingsApp {
                 .unwrap_or(1) as f32,
         );
         app.mute_anim.snap(if app.audio.muted { 1.0 } else { 0.0 });
+        app.mic_mute_anim
+            .snap(if app.audio.mic_muted { 1.0 } else { 0.0 });
         app
     }
 
@@ -591,6 +656,7 @@ impl SettingsApp {
         let network = NetworkState::default();
         let bluetooth = bluetooth_backend::BluetoothAdapterState::default();
         let power_config = PowerConfig::current();
+        let input_config = InputConfig::current();
         let power_profiles = power_backend::PowerProfileState::default();
         let battery = power_backend::BatterySummary::default();
         let updates_config = UpdatesConfig::load();
@@ -659,8 +725,20 @@ impl SettingsApp {
             wifi_anim: SpringValue::gentle(0.0),
             bt_anim: SpringValue::gentle(0.0),
             mute_anim: SpringValue::gentle(0.0),
+            mic_mute_anim: SpringValue::gentle(0.0),
             power_profile_anim: SpringValue::snappy(1.0),
             lock_on_suspend_anim: SpringValue::gentle(if power_config.lock_on_suspend {
+                1.0
+            } else {
+                0.0
+            }),
+            tap_click_anim: SpringValue::gentle(if input_config.tap_to_click { 1.0 } else { 0.0 }),
+            natural_scroll_anim: SpringValue::gentle(if input_config.natural_scroll {
+                1.0
+            } else {
+                0.0
+            }),
+            dwt_anim: SpringValue::gentle(if input_config.disable_while_typing {
                 1.0
             } else {
                 0.0
@@ -675,6 +753,7 @@ impl SettingsApp {
             bt_busy_path: None,
             bt_scanning: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             power_config,
+            input_config,
             power_profiles,
             battery,
             updates_config,
@@ -683,6 +762,9 @@ impl SettingsApp {
             audio,
             dragging_vol: false,
             dragging_vol_unmuted: false,
+            dragging_mic_vol: false,
+            dragging_mic_unmuted: false,
+            dragging_pointer_speed: false,
             dragging_dock_size: false,
             dragging_dock_mag: false,
             dragging_glass_intensity: false,
@@ -746,6 +828,23 @@ impl SettingsApp {
             Section::Bluetooth => self.refresh_bluetooth_async(),
             Section::Sound => self.refresh_audio_async(),
             Section::Power => self.refresh_power_async(),
+            Section::Input => {
+                self.input_config = InputConfig::current();
+                self.tap_click_anim
+                    .snap(if self.input_config.tap_to_click { 1.0 } else { 0.0 });
+                self.natural_scroll_anim
+                    .snap(if self.input_config.natural_scroll {
+                        1.0
+                    } else {
+                        0.0
+                    });
+                self.dwt_anim
+                    .snap(if self.input_config.disable_while_typing {
+                        1.0
+                    } else {
+                        0.0
+                    });
+            }
             Section::Updates => {
                 if self.tx.is_some()
                     && self
@@ -850,6 +949,36 @@ impl SettingsApp {
             Ok(()) => {
                 self.banner = None;
                 send_ctl("reload-power");
+            }
+            Err(err) => {
+                let msg = self
+                    .messages
+                    .get_with_args("settings-err-command", &[("detail", &err.to_string())]);
+                self.banner = Some((AlertKind::Error, msg));
+            }
+        }
+    }
+
+    fn save_input(&mut self, update_xkb: bool) {
+        match self.input_config.save_user() {
+            Ok(()) => {
+                self.banner = None;
+                if update_xkb {
+                    let (_, full_lang, _) = LANGUAGES[self.lang_idx];
+                    let (xkb, _) = LAYOUTS[self.layout_idx];
+                    if let Some(path) = session_env_path() {
+                        let cfg = SessionLocaleConfig {
+                            lang: full_lang.to_owned(),
+                            xkb_layout: xkb.to_owned(),
+                            xkb_options: self.input_config.xkb_toggle.clone(),
+                        };
+                        let _ = save_session_locale_to(&path, &cfg);
+                    }
+                    send_ctl("reload-input");
+                    send_ctl(&format!("set-xkb {xkb}"));
+                } else {
+                    send_ctl("reload-input");
+                }
             }
             Err(err) => {
                 let msg = self
@@ -976,6 +1105,8 @@ impl SettingsApp {
             self.audio = probe_audio();
             self.mute_anim
                 .snap(if self.audio.muted { 1.0 } else { 0.0 });
+            self.mic_mute_anim
+                .snap(if self.audio.mic_muted { 1.0 } else { 0.0 });
         }
     }
 
@@ -1010,6 +1141,41 @@ impl SettingsApp {
         }
     }
 
+    fn select_audio_device_async(&self, id: u32) {
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                if let Err(err) = set_default_audio_device(id) {
+                    let _ = tx.send(SettingsMsg::CommandError(err));
+                } else {
+                    let _ = tx.send(SettingsMsg::Audio(probe_audio()));
+                }
+            });
+        } else {
+            let _ = set_default_audio_device(id);
+        }
+    }
+
+    fn apply_mic_volume_async(&self, pct: u8, unmute: bool) {
+        let available = self.audio.mic_available;
+        if let Some(tx) = self.tx.clone() {
+            std::thread::spawn(move || {
+                if unmute {
+                    let _ = set_mic_mute(false);
+                }
+                if let Err(err) = set_mic_volume(pct)
+                    && available
+                {
+                    let _ = tx.send(SettingsMsg::CommandError(err));
+                }
+            });
+        } else {
+            if unmute {
+                let _ = set_mic_mute(false);
+            }
+            let _ = set_mic_volume(pct);
+        }
+    }
+
     fn has_active_animations(&self) -> bool {
         self.menu.is_animating()
             || self.motion_anim.is_active()
@@ -1027,8 +1193,12 @@ impl SettingsApp {
             || self.wifi_anim.is_active()
             || self.bt_anim.is_active()
             || self.mute_anim.is_active()
+            || self.mic_mute_anim.is_active()
             || self.power_profile_anim.is_active()
             || self.lock_on_suspend_anim.is_active()
+            || self.tap_click_anim.is_active()
+            || self.natural_scroll_anim.is_active()
+            || self.dwt_anim.is_active()
             || self.updates_auto_anim.is_active()
     }
 
@@ -1153,6 +1323,7 @@ impl SettingsApp {
             Section::Network => 44,
             Section::Bluetooth => bluetooth_page::content_height(&self.bluetooth),
             Section::Sound => SOUND_HEIGHT + if self.audio.available { 0 } else { 56 },
+            Section::Input => input_page::HEIGHT,
             Section::Power => power_page::HEIGHT,
             Section::Updates => updates_page::content_height(&self.updates_cache.result),
         };
@@ -1218,6 +1389,7 @@ impl SettingsApp {
             let cfg = SessionLocaleConfig {
                 lang: full_lang.to_owned(),
                 xkb_layout: xkb.to_owned(),
+                xkb_options: self.input_config.xkb_toggle.clone(),
             };
             match save_session_locale_to(&path, &cfg) {
                 Ok(()) => {
@@ -1317,6 +1489,62 @@ impl SettingsApp {
                     separator_before: false,
                 })
                 .collect(),
+            OpenMenu::AudioOutput => self
+                .audio
+                .sinks
+                .iter()
+                .enumerate()
+                .map(|(i, sink)| MenuItem {
+                    id: i as u32,
+                    label: sink.name.clone(),
+                    shortcut: None,
+                    icon: None,
+                    checked: sink.active,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
+            OpenMenu::AudioInput => self
+                .audio
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(i, src)| MenuItem {
+                    id: i as u32,
+                    label: src.name.clone(),
+                    shortcut: None,
+                    icon: None,
+                    checked: src.active,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
+            OpenMenu::InputLayout => LAYOUTS
+                .iter()
+                .enumerate()
+                .map(|(i, (_, label))| MenuItem {
+                    id: 520 + i as u32,
+                    label: (*label).to_owned(),
+                    shortcut: None,
+                    icon: None,
+                    checked: i == self.layout_idx,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
+            OpenMenu::InputToggle => XKB_TOGGLE_OPTIONS
+                .iter()
+                .enumerate()
+                .map(|(i, opt)| MenuItem {
+                    id: 530 + i as u32,
+                    label: input_page::toggle_label(&self.messages, opt),
+                    shortcut: None,
+                    icon: None,
+                    checked: self.input_config.xkb_toggle == *opt,
+                    disabled: false,
+                    separator_before: false,
+                })
+                .collect(),
             OpenMenu::None => Vec::new(),
         };
         self.menu.open_at(anchor, items);
@@ -1347,6 +1575,32 @@ impl SettingsApp {
             OpenMenu::PowerLid if idx < power_page::LID_ACTIONS.len() => {
                 self.power_config.lid_close_action = power_page::LID_ACTIONS[idx];
                 self.save_power();
+            }
+            OpenMenu::AudioOutput if idx < self.audio.sinks.len() => {
+                let id = self.audio.sinks[idx].id;
+                let name = self.audio.sinks[idx].name.clone();
+                for (i, s) in self.audio.sinks.iter_mut().enumerate() {
+                    s.active = i == idx;
+                }
+                self.audio.sink_name = name;
+                self.select_audio_device_async(id);
+            }
+            OpenMenu::AudioInput if idx < self.audio.sources.len() => {
+                let id = self.audio.sources[idx].id;
+                let name = self.audio.sources[idx].name.clone();
+                for (i, s) in self.audio.sources.iter_mut().enumerate() {
+                    s.active = i == idx;
+                }
+                self.audio.source_name = name;
+                self.select_audio_device_async(id);
+            }
+            OpenMenu::InputLayout if idx < LAYOUTS.len() => {
+                self.layout_idx = idx;
+                self.save_input(true);
+            }
+            OpenMenu::InputToggle if idx < XKB_TOGGLE_OPTIONS.len() => {
+                self.input_config.xkb_toggle = XKB_TOGGLE_OPTIONS[idx].to_owned();
+                self.save_input(true);
             }
             _ => {}
         }
@@ -1566,6 +1820,23 @@ impl SettingsApp {
             }
         }
 
+        if self.section == Section::Input
+            && matches!(
+                key.keysym,
+                Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End
+            )
+        {
+            let cur = input_page::speed_to_norm(self.input_config.pointer_speed);
+            if let Some(next) = slider_key_step(cur, key.keysym, 0.05) {
+                let speed = input_page::speed_from_norm(next);
+                if (speed - self.input_config.pointer_speed).abs() > f32::EPSILON {
+                    self.input_config.pointer_speed = speed;
+                    self.save_input(false);
+                }
+                return self.action_for_state();
+            }
+        }
+
         let visible = self.filtered_sections();
         if visible.is_empty() {
             return Action::Ignore;
@@ -1638,6 +1909,25 @@ impl SettingsApp {
                         self.mute_anim.set_target(0.0, reduced);
                     }
                 }
+                if self.dragging_mic_vol
+                    && let Some(sr) = h.mic_slider
+                {
+                    let pct = (slider_value_from_x(sr, x) * 100.0).round() as u8;
+                    if pct != self.audio.mic_volume_pct {
+                        if self.audio.mic_muted {
+                            self.dragging_mic_unmuted = true;
+                        }
+                        self.audio.mic_volume_pct = pct;
+                        self.audio.mic_muted = false;
+                        self.mic_mute_anim.set_target(0.0, reduced);
+                    }
+                }
+                if self.dragging_pointer_speed
+                    && let Some(sr) = h.input.speed_slider
+                {
+                    self.input_config.pointer_speed =
+                        input_page::speed_from_norm(slider_value_from_x(sr, x));
+                }
                 self.action_for_state()
             }
             Pointer::Release => {
@@ -1657,6 +1947,15 @@ impl SettingsApp {
                     self.dragging_vol = false;
                     let unmute = std::mem::take(&mut self.dragging_vol_unmuted);
                     self.apply_volume_async(self.audio.volume_pct, unmute);
+                }
+                if self.dragging_mic_vol {
+                    self.dragging_mic_vol = false;
+                    let unmute = std::mem::take(&mut self.dragging_mic_unmuted);
+                    self.apply_mic_volume_async(self.audio.mic_volume_pct, unmute);
+                }
+                if self.dragging_pointer_speed {
+                    self.dragging_pointer_speed = false;
+                    self.save_input(false);
                 }
                 self.action_for_state()
             }
@@ -2057,6 +2356,20 @@ impl SettingsApp {
                         return Action::Redraw;
                     }
                 }
+                if let Some(r) = h.audio_output_select
+                    && r.contains(x, y)
+                    && !self.audio.sinks.is_empty()
+                {
+                    self.open_dropdown(OpenMenu::AudioOutput, r);
+                    return Action::Animate;
+                }
+                if let Some(r) = h.audio_input_select
+                    && r.contains(x, y)
+                    && !self.audio.sources.is_empty()
+                {
+                    self.open_dropdown(OpenMenu::AudioInput, r);
+                    return Action::Animate;
+                }
                 if let Some(sr) = h.vol_slider
                     && sr.contains(x, y)
                 {
@@ -2085,6 +2398,43 @@ impl SettingsApp {
                             }
                         });
                     } else if let Err(err) = set_audio_mute(next)
+                        && available
+                    {
+                        let msg = self
+                            .messages
+                            .get_with_args("settings-err-command", &[("detail", &err)]);
+                        self.banner = Some((AlertKind::Error, msg));
+                    }
+                    return self.action_for_state();
+                }
+                if let Some(sr) = h.mic_slider
+                    && sr.contains(x, y)
+                {
+                    self.dragging_mic_vol = true;
+                    let pct = (slider_value_from_x(sr, x) * 100.0).round() as u8;
+                    let was_muted = self.audio.mic_muted;
+                    self.dragging_mic_unmuted = was_muted;
+                    self.audio.mic_volume_pct = pct;
+                    self.audio.mic_muted = false;
+                    self.mic_mute_anim.set_target(0.0, reduced);
+                    self.apply_mic_volume_async(pct, was_muted);
+                    return self.action_for_state();
+                }
+                if h.mic_mute_switch.is_some_and(|r| r.contains(x, y)) {
+                    let next = !self.audio.mic_muted;
+                    let available = self.audio.mic_available;
+                    self.audio.mic_muted = next;
+                    self.mic_mute_anim
+                        .set_target(if next { 1.0 } else { 0.0 }, reduced);
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            if let Err(err) = set_mic_mute(next)
+                                && available
+                            {
+                                let _ = tx.send(SettingsMsg::CommandError(err));
+                            }
+                        });
+                    } else if let Err(err) = set_mic_mute(next)
                         && available
                     {
                         let msg = self
@@ -2157,6 +2507,58 @@ impl SettingsApp {
                     && r.contains(x, y)
                 {
                     self.open_dropdown(OpenMenu::PowerLid, r);
+                    return Action::Animate;
+                }
+                if h.input.tap_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.input_config.tap_to_click = !self.input_config.tap_to_click;
+                    self.tap_click_anim.set_target(
+                        if self.input_config.tap_to_click { 1.0 } else { 0.0 },
+                        reduced,
+                    );
+                    self.save_input(false);
+                    return self.action_for_state();
+                }
+                if h.input.natural_scroll_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.input_config.natural_scroll = !self.input_config.natural_scroll;
+                    self.natural_scroll_anim.set_target(
+                        if self.input_config.natural_scroll { 1.0 } else { 0.0 },
+                        reduced,
+                    );
+                    self.save_input(false);
+                    return self.action_for_state();
+                }
+                if h.input.dwt_switch.is_some_and(|r| r.contains(x, y)) {
+                    self.input_config.disable_while_typing =
+                        !self.input_config.disable_while_typing;
+                    self.dwt_anim.set_target(
+                        if self.input_config.disable_while_typing {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        reduced,
+                    );
+                    self.save_input(false);
+                    return self.action_for_state();
+                }
+                if let Some(sr) = h.input.speed_slider
+                    && sr.contains(x, y)
+                {
+                    self.dragging_pointer_speed = true;
+                    self.input_config.pointer_speed =
+                        input_page::speed_from_norm(slider_value_from_x(sr, x));
+                    return self.action_for_state();
+                }
+                if let Some(r) = h.input.layout_select
+                    && r.contains(x, y)
+                {
+                    self.open_dropdown(OpenMenu::InputLayout, r);
+                    return Action::Animate;
+                }
+                if let Some(r) = h.input.toggle_select
+                    && r.contains(x, y)
+                {
+                    self.open_dropdown(OpenMenu::InputToggle, r);
                     return Action::Animate;
                 }
                 if h.updates.check_btn.is_some_and(|r| r.contains(x, y)) && !self.updates_checking
@@ -2249,10 +2651,14 @@ impl App for SettingsApp {
                     self.action_for_state()
                 }
                 SettingsMsg::Audio(audio) => {
-                    if !self.dragging_vol {
+                    if !self.dragging_vol && !self.dragging_mic_vol {
                         self.audio = audio;
                         self.mute_anim.set_target(
                             if self.audio.muted { 1.0 } else { 0.0 },
+                            self.appearance.reduced_motion,
+                        );
+                        self.mic_mute_anim.set_target(
+                            if self.audio.mic_muted { 1.0 } else { 0.0 },
                             self.appearance.reduced_motion,
                         );
                     }
@@ -2415,6 +2821,23 @@ impl App for SettingsApp {
                             0.0
                         },
                     );
+                    self.tap_click_anim.snap(if self.input_config.tap_to_click {
+                        1.0
+                    } else {
+                        0.0
+                    });
+                    self.natural_scroll_anim
+                        .snap(if self.input_config.natural_scroll {
+                            1.0
+                        } else {
+                            0.0
+                        });
+                    self.dwt_anim
+                        .snap(if self.input_config.disable_while_typing {
+                            1.0
+                        } else {
+                            0.0
+                        });
                     self.updates_auto_anim.snap(
                         if self.updates_config.auto_check {
                             1.0
@@ -2440,8 +2863,12 @@ impl App for SettingsApp {
                 self.wifi_anim.advance(dt);
                 self.bt_anim.advance(dt);
                 self.mute_anim.advance(dt);
+                self.mic_mute_anim.advance(dt);
                 self.power_profile_anim.advance(dt);
                 self.lock_on_suspend_anim.advance(dt);
+                self.tap_click_anim.advance(dt);
+                self.natural_scroll_anim.advance(dt);
+                self.dwt_anim.advance(dt);
                 self.updates_auto_anim.advance(dt);
                 self.menu.tick(dt, false);
                 self.action_for_state()
@@ -3366,33 +3793,54 @@ impl SettingsApp {
                     );
                     y += 56;
                 }
-                let card = Rect(main_x, y, main_w, SOUND_HEIGHT);
-                draw_preference_group(canvas, card, theme);
-                let ix = card.0 + 18;
-                let iw = card.2 - 36;
-                let mut cy = card.1 + 18;
 
-                let dev_line = format!(
-                    "{}: {}",
-                    self.messages.get("settings-sound-device"),
-                    self.audio.sink_name
+                // Group 1: Output
+                draw_preference_heading(
+                    canvas,
+                    Rect(main_x + 2, y, main_w - 4, 24),
+                    &self.messages.get("settings-sound-output-group"),
+                    theme,
                 );
-                canvas.label(
-                    Rect(ix, cy, iw, 22),
-                    &dev_line,
-                    Metrics::FONT_BODY,
-                    theme.text,
-                );
-                cy += 38;
+                y += 30;
+                let out_card = Rect(main_x, y, main_w, 236);
+                draw_preference_group(canvas, out_card, theme);
+                let ix = out_card.0 + 18;
+                let iw = out_card.2 - 36;
+                let mut cy = out_card.1 + 16;
 
+                let out_sel_r = Rect(ix, cy, iw, 58);
+                let out_dev_lbl = self.messages.get("settings-sound-device");
+                draw_select(
+                    canvas,
+                    a11y,
+                    out_sel_r,
+                    &SelectSpec {
+                        id: WidgetId(253),
+                        label: &out_dev_lbl,
+                        value: &self.audio.sink_name,
+                        size: ControlSize::Default,
+                        open: self.open_menu == OpenMenu::AudioOutput,
+                        state: ControlState {
+                            hovered: hovered(out_sel_r) && !self.audio.sinks.is_empty(),
+                            disabled: self.audio.sinks.is_empty(),
+                            ..Default::default()
+                        },
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.audio_output_select = Some(out_sel_r);
+                cy += 72;
+
+                draw_settings_divider(canvas, Rect(ix, cy - 6, iw, 1), theme);
                 let vol_lbl = self.messages.get("settings-sound-output");
                 canvas.label(
-                    Rect(ix, cy, iw - 80, 20),
+                    Rect(ix, cy + 4, iw - 80, 20),
                     &vol_lbl,
                     Metrics::FONT_SECONDARY,
                     theme.secondary,
                 );
-                cy += 24;
+                cy += 26;
                 let pct_txt = format!("{}%", self.audio.volume_pct);
                 let slider_r = Rect(ix, cy, iw.min(420), 40);
                 draw_slider(
@@ -3419,9 +3867,9 @@ impl SettingsApp {
                     appearance,
                 );
                 hits.vol_slider = Some(slider_r);
-                cy += 56;
+                cy += 54;
 
-                draw_settings_divider(canvas, Rect(ix, cy - 8, iw, 1), theme);
+                draw_settings_divider(canvas, Rect(ix, cy - 6, iw, 1), theme);
                 let mute_r = Rect(ix, cy + 4, iw, 36);
                 let mute_lbl = self.messages.get("settings-sound-mute");
                 draw_switch_row(
@@ -3445,9 +3893,118 @@ impl SettingsApp {
                     theme,
                 );
                 hits.mute_switch = Some(mute_r);
+
+                // Group 2: Input / Microphone
+                y = out_card.1 + out_card.3 + 20;
+                draw_preference_heading(
+                    canvas,
+                    Rect(main_x + 2, y, main_w - 4, 24),
+                    &self.messages.get("settings-sound-input-group"),
+                    theme,
+                );
+                y += 30;
+                let in_card = Rect(main_x, y, main_w, 236);
+                draw_preference_group(canvas, in_card, theme);
+                let mut iy = in_card.1 + 16;
+
+                let in_sel_r = Rect(ix, iy, iw, 58);
+                let in_dev_lbl = self.messages.get("settings-sound-input-device");
+                let in_val = if self.audio.mic_available || !self.audio.sources.is_empty() {
+                    self.audio.source_name.clone()
+                } else {
+                    self.messages.get("settings-sound-mic-unavailable")
+                };
+                draw_select(
+                    canvas,
+                    a11y,
+                    in_sel_r,
+                    &SelectSpec {
+                        id: WidgetId(254),
+                        label: &in_dev_lbl,
+                        value: &in_val,
+                        size: ControlSize::Default,
+                        open: self.open_menu == OpenMenu::AudioInput,
+                        state: ControlState {
+                            hovered: hovered(in_sel_r) && !self.audio.sources.is_empty(),
+                            disabled: self.audio.sources.is_empty(),
+                            ..Default::default()
+                        },
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.audio_input_select = Some(in_sel_r);
+                iy += 72;
+
+                draw_settings_divider(canvas, Rect(ix, iy - 6, iw, 1), theme);
+                let mic_lbl = self.messages.get("settings-sound-mic-volume");
+                canvas.label(
+                    Rect(ix, iy + 4, iw - 80, 20),
+                    &mic_lbl,
+                    Metrics::FONT_SECONDARY,
+                    theme.secondary,
+                );
+                iy += 26;
+                let mic_pct_txt = format!("{}%", self.audio.mic_volume_pct);
+                let mic_slider_r = Rect(ix, iy, iw.min(420), 40);
+                draw_slider(
+                    canvas,
+                    a11y,
+                    mic_slider_r,
+                    &SliderSpec {
+                        id: WidgetId(255),
+                        label: &mic_lbl,
+                        value: if self.audio.mic_muted {
+                            0.0
+                        } else {
+                            f32::from(self.audio.mic_volume_pct) / 100.0
+                        },
+                        value_text: Some(&mic_pct_txt),
+                        state: ControlState {
+                            pressed: self.dragging_mic_vol,
+                            hovered: hovered(mic_slider_r),
+                            disabled: !self.audio.mic_available,
+                            ..Default::default()
+                        },
+                        pointer: self.pointer,
+                    },
+                    theme,
+                    appearance,
+                );
+                hits.mic_slider = Some(mic_slider_r);
+                iy += 54;
+
+                draw_settings_divider(canvas, Rect(ix, iy - 6, iw, 1), theme);
+                let mic_mute_r = Rect(ix, iy + 4, iw, 36);
+                let mic_mute_lbl = self.messages.get("settings-sound-mic-mute");
+                draw_switch_row(
+                    canvas,
+                    a11y,
+                    mic_mute_r,
+                    &mic_mute_lbl,
+                    None,
+                    &ToggleSpec {
+                        id: WidgetId(256),
+                        label: &mic_mute_lbl,
+                        checked: self.audio.mic_muted,
+                        indeterminate: false,
+                        state: ControlState {
+                            hovered: hovered(mic_mute_r),
+                            disabled: !self.audio.mic_available,
+                            ..Default::default()
+                        },
+                        progress: Some(self.mic_mute_anim.value()),
+                        lift: None,
+                    },
+                    theme,
+                );
+                hits.mic_mute_switch = Some(mic_mute_r);
             }
             Section::Power => {
                 self.draw_power(canvas, a11y, hits, Rect(main_x, y, main_w, 0));
+            }
+            Section::Input => {
+                self.draw_input(canvas, a11y, hits, Rect(main_x, y, main_w, 0));
             }
             Section::Updates => {
                 self.draw_updates(canvas, a11y, hits, Rect(main_x, y, main_w, 0));

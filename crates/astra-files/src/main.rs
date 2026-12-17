@@ -1,5 +1,7 @@
 mod drives;
+mod open_with;
 mod ops;
+mod preview;
 
 use std::{
     cell::{Cell, RefCell},
@@ -19,19 +21,21 @@ use astra_ui::{
     ControlSize, ControlState, DialogSpec, Event, Face, KeyEvent, Keysym, MenuItem, MenuPlacement,
     MenuState, Metrics, ModalSpec, Modifiers, PathBarItem, Pointer, ProgressSpec, Rect,
     ScrollState, SearchFieldSpec, SidebarGroup, SidebarItem, SidebarSpec, SidebarStyle,
-    TextFieldSpec, TextInputState, TextKeyResult, Theme, ThemeMode, ToolbarItemSpec, UiIcon,
-    WidgetId, WindowControlsSpec, WindowOptions, WindowSidebar,
+    TextFieldSpec, TextInputState, TextKeyResult, Theme, ThemeMode, ToggleSpec, ToolbarItemSpec,
+    UiIcon, WidgetId, WindowControlsSpec, WindowOptions, WindowSidebar,
     channel::{self, Sender},
-    draw_alert, draw_button, draw_dialog, draw_menu, draw_modal, draw_path_bar, draw_progress,
-    draw_scroll_edge, draw_scrollbar, draw_search_field, draw_sidebar, draw_text_field,
-    draw_toolbar_group, draw_toolbar_title, draw_window_controls, render_offscreen,
+    draw_alert, draw_button, draw_checkbox, draw_dialog, draw_menu, draw_modal, draw_path_bar,
+    draw_preference_group, draw_progress, draw_scroll_edge, draw_scrollbar, draw_search_field,
+    draw_sidebar, draw_text_field, draw_toolbar_group, draw_toolbar_title, draw_window_controls,
+    render_offscreen,
 };
 use ops::{
-    ConflictPolicy, ExecutableFormat, FileEntry, NameError, OpError, copy_paths_with_progress,
-    create_folder, empty_trash_in, format_size, list_directory, move_to_trash_in, program_command,
-    rename_entry, restore_from_trash_in, search_directory_recursive, set_executable,
-    sniff_executable_format, terminal_command_for_dir, terminal_command_for_program,
-    trash_files_dir, trash_root,
+    ArchiveFormat, ConflictPolicy, ExecutableFormat, FileEntry, NameError, OpError,
+    compress_paths_to_archive, copy_paths_with_progress, create_folder, empty_trash_in,
+    extract_archive_to_dir, format_size, is_archive_path, list_directory, move_to_trash_in,
+    program_command, rename_entry, restore_from_trash_in, search_directory_recursive,
+    set_executable, sniff_executable_format, terminal_command_for_dir,
+    terminal_command_for_program, trash_files_dir, trash_root,
 };
 
 const HEADER: i32 = 52;
@@ -73,6 +77,8 @@ mod ids {
     pub const DIALOG_CONFIRM: WidgetId = WidgetId(43);
     pub const DIALOG_KEEP_BOTH: WidgetId = WidgetId(44);
     pub const MODAL_CLOSE: WidgetId = WidgetId(45);
+    pub const QUICK_LOOK_OPEN: WidgetId = WidgetId(46);
+    pub const OPEN_WITH_ALWAYS: WidgetId = WidgetId(47);
 }
 
 const ACT_OPEN: u32 = 1;
@@ -95,6 +101,11 @@ const ACT_RUN: u32 = 17;
 const ACT_RUN_TERMINAL: u32 = 18;
 const ACT_OPEN_DEFAULT: u32 = 19;
 const ACT_TOGGLE_EXEC: u32 = 20;
+const ACT_QUICK_LOOK: u32 = 21;
+const ACT_OPEN_WITH: u32 = 22;
+const ACT_EXTRACT_ARCHIVE: u32 = 23;
+const ACT_COMPRESS_TAR_GZ: u32 = 24;
+const ACT_COMPRESS_ZIP: u32 = 25;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ViewMode {
@@ -144,6 +155,22 @@ enum Modal {
         in_terminal: bool,
         focus_confirm: bool,
     },
+    QuickLook {
+        target: PathBuf,
+        name: String,
+        data: Option<preview::QuickLookData>,
+        scroll: usize,
+        loading: bool,
+    },
+    OpenWith {
+        path: PathBuf,
+        name: String,
+        mime: String,
+        apps: Vec<open_with::DesktopApp>,
+        selected: usize,
+        set_default: bool,
+        scroll: usize,
+    },
 }
 
 enum WorkerMsg {
@@ -173,6 +200,14 @@ enum WorkerMsg {
         generation: u64,
         entries: Vec<FileEntry>,
         truncated: bool,
+    },
+    QuickLookLoaded {
+        target: PathBuf,
+        data: preview::QuickLookData,
+    },
+    ArchiveFinished {
+        name: String,
+        compressed: bool,
     },
 }
 
@@ -220,6 +255,9 @@ struct HitState {
     modal_close: Option<Rect>,
     modal_confirm: Option<Rect>,
     modal_keep_both: Option<Rect>,
+    open_with_rows: Vec<(usize, Rect)>,
+    open_with_default_check: Option<Rect>,
+    quick_look_open: Option<Rect>,
 }
 
 impl HitState {
@@ -1253,6 +1291,126 @@ impl FilesApp {
         });
     }
 
+    fn toggle_quick_look(&mut self) {
+        if matches!(self.modal, Some(Modal::QuickLook { .. })) {
+            self.modal = None;
+            return;
+        }
+        let Some(entry) = self.single_entry().cloned() else {
+            return;
+        };
+        self.modal = Some(Modal::QuickLook {
+            target: entry.path.clone(),
+            name: entry.name,
+            data: None,
+            scroll: 0,
+            loading: true,
+        });
+        let tx = self.tx.clone();
+        let target = entry.path;
+        std::thread::spawn(move || {
+            let data = preview::load_quick_look(&target);
+            let _ = tx.send(WorkerMsg::QuickLookLoaded { target, data });
+        });
+    }
+
+    fn open_with_modal(&mut self) {
+        let Some(entry) = self.single_entry().cloned() else {
+            return;
+        };
+        if entry.is_dir {
+            return;
+        }
+        let mime = open_with::guess_mime_type(&entry.path);
+        let dirs = open_with::default_application_dirs();
+        let apps = open_with::discover_apps_for_file(&entry.path, &dirs);
+        self.modal = Some(Modal::OpenWith {
+            path: entry.path,
+            name: entry.name,
+            mime,
+            apps,
+            selected: 0,
+            set_default: false,
+            scroll: 0,
+        });
+    }
+
+    fn start_extract_archive(&mut self, archive: PathBuf) {
+        if self.active_op.is_some() {
+            return;
+        }
+        let dest = archive
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(&self.cwd)
+            .to_path_buf();
+        let tx = self.tx.clone();
+        self.active_op = Some(ActiveOp {
+            done: 0,
+            total: 1,
+            deleting: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        std::thread::spawn(move || {
+            match extract_archive_to_dir(&archive, &dest) {
+                Ok(out_path) => {
+                    let name = out_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("archive")
+                        .to_owned();
+                    let _ = tx.send(WorkerMsg::ArchiveFinished {
+                        name,
+                        compressed: false,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerMsg::Failed(err.to_string()));
+                }
+            }
+        });
+    }
+
+    fn start_compress(&mut self, format: ArchiveFormat) {
+        if self.active_op.is_some() {
+            return;
+        }
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let dest = self.cwd.clone();
+        let tx = self.tx.clone();
+        self.active_op = Some(ActiveOp {
+            done: 0,
+            total: paths.len(),
+            deleting: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        std::thread::spawn(move || {
+            match compress_paths_to_archive(&paths, &dest, format) {
+                Ok(out_path) => {
+                    let name = out_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("archive")
+                        .to_owned();
+                    let _ = tx.send(WorkerMsg::ArchiveFinished {
+                        name,
+                        compressed: true,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(WorkerMsg::Failed(err.to_string()));
+                }
+            }
+        });
+    }
+
     fn open_menu(&mut self, anchor: Rect, target: FilesMenu) {
         let in_trash = self.is_in_trash();
         let toolbar = target == FilesMenu::Toolbar;
@@ -1409,6 +1567,23 @@ impl FilesApp {
                             }
                         }
                     }
+                    if !entry.is_dir {
+                        items.push(item(ACT_OPEN_WITH, "files-action-open-with", None, false));
+                    }
+                    items.push(item(
+                        ACT_QUICK_LOOK,
+                        "files-action-quick-look",
+                        Some("Space"),
+                        false,
+                    ));
+                    if !entry.is_dir && is_archive_path(&entry.path) {
+                        items.push(item(
+                            ACT_EXTRACT_ARCHIVE,
+                            "files-action-extract",
+                            None,
+                            false,
+                        ));
+                    }
                     if !self.search.text().trim().is_empty()
                         && !toolbar
                         && entry
@@ -1441,6 +1616,18 @@ impl FilesApp {
                 if single.is_some() {
                     items.push(item(ACT_RENAME, "files-action-rename", Some("F2"), false));
                 }
+                items.push(item(
+                    ACT_COMPRESS_TAR_GZ,
+                    "files-action-compress-tar",
+                    None,
+                    true,
+                ));
+                items.push(item(
+                    ACT_COMPRESS_ZIP,
+                    "files-action-compress-zip",
+                    None,
+                    false,
+                ));
             }
         }
 
@@ -1516,6 +1703,15 @@ impl FilesApp {
                 }
             }
             ACT_TOGGLE_EXEC => self.toggle_selected_executable(),
+            ACT_QUICK_LOOK => self.toggle_quick_look(),
+            ACT_OPEN_WITH => self.open_with_modal(),
+            ACT_EXTRACT_ARCHIVE => {
+                if let Some(first) = self.single_entry().cloned() {
+                    self.start_extract_archive(first.path);
+                }
+            }
+            ACT_COMPRESS_TAR_GZ => self.start_compress(ArchiveFormat::TarGz),
+            ACT_COMPRESS_ZIP => self.start_compress(ArchiveFormat::Zip),
             ACT_OPEN_CONTAINING => self.open_containing_folder(),
             ACT_MOUNT_DRIVE => {
                 if let Some(idx) = self.menu_drive_idx.take() {
@@ -1629,6 +1825,34 @@ impl FilesApp {
                     }
                 }
             }
+            Modal::QuickLook { target, name, .. } => {
+                if target.is_dir() {
+                    self.navigate_to(target, true);
+                } else {
+                    self.open_with_default(&target, &name);
+                }
+            }
+            Modal::OpenWith {
+                path,
+                name,
+                mime,
+                apps,
+                selected,
+                set_default,
+                ..
+            } => {
+                if let Some(app) = apps.get(selected) {
+                    if set_default {
+                        let _ = open_with::set_default_desktop_app(&app.desktop_id, &mime);
+                    }
+                    if let Err(detail) = open_with::launch_with_desktop_app(app, &path) {
+                        let msg = self
+                            .messages
+                            .get_with_args("files-err-launch", &[("name", &name), ("detail", &detail)]);
+                        self.banner = Some((AlertKind::Error, msg));
+                    }
+                }
+            }
         }
     }
 
@@ -1690,6 +1914,59 @@ impl FilesApp {
                     _ => Action::Ignore,
                 }
             }
+            Some(Modal::QuickLook { data, scroll, .. }) => match key.keysym {
+                Keysym::space => {
+                    self.modal = None;
+                    Action::Redraw
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.submit_modal();
+                    Action::Redraw
+                }
+                Keysym::Down | Keysym::Page_Down => {
+                    let max_scroll = quick_look_max_scroll(data.as_ref());
+                    let step = if key.keysym == Keysym::Page_Down { 10 } else { 1 };
+                    *scroll = (*scroll + step).min(max_scroll);
+                    Action::Redraw
+                }
+                Keysym::Up | Keysym::Page_Up => {
+                    let step = if key.keysym == Keysym::Page_Up { 10 } else { 1 };
+                    *scroll = scroll.saturating_sub(step);
+                    Action::Redraw
+                }
+                _ => Action::Ignore,
+            },
+            Some(Modal::OpenWith {
+                apps,
+                selected,
+                set_default,
+                scroll,
+                ..
+            }) => match key.keysym {
+                Keysym::Up if !apps.is_empty() => {
+                    *selected = selected.saturating_sub(1);
+                    if *selected < *scroll {
+                        *scroll = *selected;
+                    }
+                    Action::Redraw
+                }
+                Keysym::Down if !apps.is_empty() => {
+                    *selected = (*selected + 1).min(apps.len() - 1);
+                    if *selected >= *scroll + 6 {
+                        *scroll = *selected - 5;
+                    }
+                    Action::Redraw
+                }
+                Keysym::space => {
+                    *set_default = !*set_default;
+                    Action::Redraw
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    self.submit_modal();
+                    Action::Redraw
+                }
+                _ => Action::Ignore,
+            },
             None => Action::Ignore,
         }
     }
@@ -1878,6 +2155,10 @@ impl FilesApp {
                 self.open_selected();
                 Action::Redraw
             }
+            Keysym::space => {
+                self.toggle_quick_look();
+                Action::Redraw
+            }
             Keysym::Up | Keysym::Down | Keysym::Left | Keysym::Right
                 if !self.entries.is_empty() =>
             {
@@ -1977,6 +2258,29 @@ impl FilesApp {
                 if self.menu.is_visible() {
                     return Action::Ignore;
                 }
+                if let Some(modal) = &mut self.modal {
+                    let step = if amount > 0.0 { 3 } else { -3 };
+                    match modal {
+                        Modal::QuickLook { data, scroll, .. } => {
+                            let max_scroll = quick_look_max_scroll(data.as_ref());
+                            let next = (*scroll as isize + step).clamp(0, max_scroll as isize) as usize;
+                            if next != *scroll {
+                                *scroll = next;
+                                return Action::Redraw;
+                            }
+                        }
+                        Modal::OpenWith { apps, scroll, .. } => {
+                            let max_scroll = apps.len().saturating_sub(6);
+                            let next = (*scroll as isize + step).clamp(0, max_scroll as isize) as usize;
+                            if next != *scroll {
+                                *scroll = next;
+                                return Action::Redraw;
+                            }
+                        }
+                        _ => {}
+                    }
+                    return Action::Ignore;
+                }
                 if self.modal.is_none()
                     && !self.menu.is_visible()
                     && hits.content_rect.contains(x, y)
@@ -2031,6 +2335,22 @@ impl FilesApp {
                         || hits.modal_close.is_some_and(|r| r.contains(x, y))
                     {
                         self.modal = None;
+                        return Action::Redraw;
+                    }
+                    if hits.open_with_default_check.is_some_and(|r| r.contains(x, y))
+                        && let Modal::OpenWith { set_default, .. } = modal
+                    {
+                        *set_default = !*set_default;
+                        return Action::Redraw;
+                    }
+                    if let Some((idx, _)) = hits.open_with_rows.iter().find(|(_, r)| r.contains(x, y))
+                        && let Modal::OpenWith { selected, .. } = modal
+                    {
+                        *selected = *idx;
+                        return Action::Redraw;
+                    }
+                    if hits.quick_look_open.is_some_and(|r| r.contains(x, y)) {
+                        self.submit_modal();
                         return Action::Redraw;
                     }
                     if hits.modal_keep_both.is_some_and(|r| r.contains(x, y))
@@ -2328,6 +2648,30 @@ impl App for FilesApp {
                             self.scroll.get_mut().offset = 0;
                             self.columns_preview.borrow_mut().take();
                         }
+                    }
+                    WorkerMsg::QuickLookLoaded { target, data } => {
+                        if let Some(Modal::QuickLook {
+                            target: cur_target,
+                            data: cur_data,
+                            loading,
+                            ..
+                        }) = &mut self.modal
+                            && *cur_target == target
+                        {
+                            *cur_data = Some(data);
+                            *loading = false;
+                        }
+                    }
+                    WorkerMsg::ArchiveFinished { name, compressed } => {
+                        self.active_op = None;
+                        let key = if compressed {
+                            "files-status-compressed"
+                        } else {
+                            "files-status-extracted"
+                        };
+                        let msg = self.messages.get_with_args(key, &[("name", &name)]);
+                        self.banner = Some((AlertKind::Success, msg));
+                        self.reload_dir();
                     }
                 }
                 Action::Redraw
@@ -3289,6 +3633,9 @@ impl App for FilesApp {
         let mut modal_close = None;
         let mut modal_confirm = None;
         let mut modal_keep_both = None;
+        let mut open_with_rows = Vec::new();
+        let mut open_with_default_check = None;
+        let mut quick_look_open = None;
 
         if let Some(modal) = &self.modal {
             match modal {
@@ -3429,6 +3776,58 @@ impl App for FilesApp {
                     modal_cancel = Some(layout.cancel_rect);
                     modal_confirm = Some(layout.confirm_rect);
                 }
+                Modal::QuickLook {
+                    name,
+                    data,
+                    scroll,
+                    loading,
+                    ..
+                } => {
+                    let (cl, close_r, open_r) = draw_quick_look_modal(
+                        canvas,
+                        &mut a11y,
+                        name,
+                        data.as_ref(),
+                        *scroll,
+                        *loading,
+                        &self.messages,
+                        self.pointer,
+                        theme,
+                        appearance,
+                    );
+                    modal_close = Some(cl);
+                    modal_cancel = Some(close_r);
+                    quick_look_open = Some(open_r);
+                }
+                Modal::OpenWith {
+                    name,
+                    mime,
+                    apps,
+                    selected,
+                    set_default,
+                    scroll,
+                    ..
+                } => {
+                    let (cl, c_r, ok_r, rows, check_r) = draw_open_with_modal(
+                        canvas,
+                        &mut a11y,
+                        name,
+                        mime,
+                        apps,
+                        *selected,
+                        *set_default,
+                        *scroll,
+                        &self.messages,
+                        self.pointer,
+                        theme,
+                        appearance,
+                    );
+                    modal_close = Some(cl);
+                    modal_cancel = Some(c_r);
+                    modal_confirm = ok_r;
+                    open_with_rows = rows;
+                    open_with_default_check = Some(check_r);
+                }
             }
         }
 
@@ -3458,6 +3857,9 @@ impl App for FilesApp {
             modal_close,
             modal_confirm,
             modal_keep_both,
+            open_with_rows,
+            open_with_default_check,
+            quick_look_open,
         };
     }
 }
@@ -3570,6 +3972,339 @@ fn draw_input_modal(
         appearance,
     );
     (field_r, layout.close_rect, c_rect, ok_rect)
+}
+
+fn quick_look_max_scroll(data: Option<&preview::QuickLookData>) -> usize {
+    match data.map(|d| &d.content) {
+        Some(preview::PreviewContent::Text { lines, .. }) => lines.len().saturating_sub(14),
+        Some(preview::PreviewContent::Archive { entries, .. }) => entries.len().saturating_sub(12),
+        _ => 0,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_quick_look_modal(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    name: &str,
+    data: Option<&preview::QuickLookData>,
+    scroll: usize,
+    loading: bool,
+    messages: &Messages,
+    pointer: Option<(i32, i32)>,
+    theme: Theme,
+    appearance: Appearance,
+) -> (Rect, Rect, Rect) {
+    let subtitle = if loading || data.is_none() {
+        messages.get("files-quicklook-loading")
+    } else if let Some(d) = data {
+        format!("{} · {}", d.mime_hint, format_size(d.size))
+    } else {
+        String::new()
+    };
+    let layout = draw_modal(
+        canvas,
+        a11y,
+        &ModalSpec {
+            id: ids::DIALOG,
+            close_id: ids::MODAL_CLOSE,
+            title: name,
+            subtitle: Some(&subtitle),
+            width: 620,
+            height: 450,
+            pointer,
+            close_hovered: false,
+        },
+        theme,
+        appearance,
+    );
+
+    let body = layout.body_rect;
+    draw_preference_group(canvas, body, theme);
+
+    if loading || data.is_none() {
+        let lbl = messages.get("files-quicklook-loading");
+        canvas.text_centered(body, &lbl, Face::Interface, 13, theme.secondary);
+    } else if let Some(d) = data {
+        match &d.content {
+            preview::PreviewContent::Image(img) => {
+                let inset = Rect(
+                    body.0 + 8,
+                    body.1 + 8,
+                    (body.2 - 16).max(1),
+                    (body.3 - 16).max(1),
+                );
+                canvas.image_contain(inset, 8, img);
+            }
+            preview::PreviewContent::Text { lines, truncated } => {
+                let line_h = 18;
+                let max_lines = ((body.3 - 20) / line_h).max(1) as usize;
+                let mut y = body.1 + 10;
+                for line in lines.iter().skip(scroll).take(max_lines) {
+                    canvas.label_with_face(
+                        Rect(body.0 + 12, y, body.2 - 24, line_h),
+                        line,
+                        Face::Mono,
+                        12,
+                        theme.text,
+                    );
+                    y += line_h;
+                }
+                if *truncated && scroll + max_lines >= lines.len() {
+                    let note = messages.get("files-quicklook-truncated");
+                    canvas.label(
+                        Rect(body.0 + 12, body.1 + body.3 - 22, body.2 - 24, 16),
+                        &note,
+                        11,
+                        theme.secondary,
+                    );
+                }
+            }
+            preview::PreviewContent::Archive { entries, total } => {
+                let count_s = total.to_string();
+                let header =
+                    messages.get_with_args("files-quicklook-archive-count", &[("count", &count_s)]);
+                canvas.label_semibold(
+                    Rect(body.0 + 12, body.1 + 10, body.2 - 24, 20),
+                    &header,
+                    12,
+                    theme.secondary,
+                );
+                let line_h = 18;
+                let max_lines = ((body.3 - 42) / line_h).max(1) as usize;
+                let mut y = body.1 + 34;
+                for entry in entries.iter().skip(scroll).take(max_lines) {
+                    canvas.label_with_face(
+                        Rect(body.0 + 12, y, body.2 - 24, line_h),
+                        entry,
+                        Face::Mono,
+                        12,
+                        theme.text,
+                    );
+                    y += line_h;
+                }
+            }
+            preview::PreviewContent::Directory { item_count } => {
+                let count_s = item_count.to_string();
+                let lbl = messages.get_with_args("files-quicklook-folder", &[("count", &count_s)]);
+                canvas.text_centered(body, &lbl, Face::Interface, 14, theme.text);
+            }
+            preview::PreviewContent::Binary => {
+                let lbl = messages.get("files-quicklook-binary");
+                canvas.text_centered(body, &lbl, Face::Interface, 13, theme.secondary);
+            }
+        }
+    }
+
+    let bw = ((layout.footer_rect.2 - 12) / 2).min(160);
+    let open_r = Rect(
+        layout.footer_rect.0 + layout.footer_rect.2 - bw,
+        layout.footer_rect.1,
+        bw,
+        layout.footer_rect.3,
+    );
+    let close_r = Rect(
+        open_r.0 - bw - 12,
+        layout.footer_rect.1,
+        bw,
+        layout.footer_rect.3,
+    );
+    draw_button(
+        canvas,
+        a11y,
+        close_r,
+        &ButtonSpec {
+            id: ids::DIALOG_CANCEL,
+            label: &messages.get("files-dialog-close"),
+            variant: ButtonVariant::Glass,
+            size: ControlSize::Large,
+            icon: None,
+            state: ControlState {
+                hovered: pointer.is_some_and(|(px, py)| close_r.contains(px, py)),
+                ..Default::default()
+            },
+            spinner_tick: 0,
+        },
+        theme,
+        appearance,
+    );
+    draw_button(
+        canvas,
+        a11y,
+        open_r,
+        &ButtonSpec {
+            id: ids::QUICK_LOOK_OPEN,
+            label: &messages.get("files-action-open"),
+            variant: ButtonVariant::Primary,
+            size: ControlSize::Large,
+            icon: None,
+            state: ControlState {
+                hovered: pointer.is_some_and(|(px, py)| open_r.contains(px, py)),
+                focused: true,
+                ..Default::default()
+            },
+            spinner_tick: 0,
+        },
+        theme,
+        appearance,
+    );
+    (layout.close_rect, close_r, open_r)
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn draw_open_with_modal(
+    canvas: &mut Canvas<'_>,
+    a11y: &mut A11yTree,
+    name: &str,
+    mime: &str,
+    apps: &[open_with::DesktopApp],
+    selected: usize,
+    set_default: bool,
+    scroll: usize,
+    messages: &Messages,
+    pointer: Option<(i32, i32)>,
+    theme: Theme,
+    appearance: Appearance,
+) -> (Rect, Rect, Option<Rect>, Vec<(usize, Rect)>, Rect) {
+    let title = messages.get_with_args("files-open-with-title", &[("name", name)]);
+    let layout = draw_modal(
+        canvas,
+        a11y,
+        &ModalSpec {
+            id: ids::DIALOG,
+            close_id: ids::MODAL_CLOSE,
+            title: &title,
+            subtitle: Some(mime),
+            width: 460,
+            height: 410,
+            pointer,
+            close_hovered: false,
+        },
+        theme,
+        appearance,
+    );
+
+    let body = layout.body_rect;
+    let check_h = 30;
+    let list_r = Rect(body.0, body.1, body.2, (body.3 - check_h - 10).max(80));
+    draw_preference_group(canvas, list_r, theme);
+
+    let mut rows = Vec::new();
+    if apps.is_empty() {
+        let empty = messages.get("files-open-with-empty");
+        canvas.text_centered(list_r, &empty, Face::Interface, 13, theme.secondary);
+    } else {
+        let row_h = 34;
+        let visible = ((list_r.3 - 8) / row_h).max(1) as usize;
+        let mut ry = list_r.1 + 4;
+        for (idx, app) in apps.iter().enumerate().skip(scroll).take(visible) {
+            let rr = Rect(list_r.0 + 6, ry, list_r.2 - 12, row_h - 2);
+            let is_sel = idx == selected;
+            let is_hov = pointer.is_some_and(|(px, py)| rr.contains(px, py));
+            if is_sel {
+                canvas.alpha_rounded(rr, 8, theme.accent, 38);
+            } else if is_hov {
+                canvas.alpha_rounded(rr, 8, theme.text, 16);
+            }
+            canvas.label_semibold(
+                Rect(rr.0 + 12, rr.1 + 7, (rr.2 / 2).max(100), 18),
+                &app.name,
+                13,
+                theme.text,
+            );
+            canvas.label(
+                Rect(rr.0 + rr.2 / 2 + 6, rr.1 + 8, (rr.2 / 2 - 16).max(40), 16),
+                &app.desktop_id,
+                11,
+                theme.secondary,
+            );
+            rows.push((idx, rr));
+            ry += row_h;
+        }
+    }
+
+    let check_r = Rect(body.0, body.1 + body.3 - check_h, body.2, check_h);
+    let always_lbl = messages.get("files-open-with-always");
+    draw_checkbox(
+        canvas,
+        a11y,
+        check_r,
+        &ToggleSpec {
+            id: ids::OPEN_WITH_ALWAYS,
+            label: &always_lbl,
+            checked: set_default,
+            indeterminate: false,
+            state: ControlState {
+                hovered: pointer.is_some_and(|(px, py)| check_r.contains(px, py)),
+                ..Default::default()
+            },
+            progress: None,
+            lift: None,
+        },
+        theme,
+    );
+
+    let bw = (layout.footer_rect.2 - 12) / 2;
+    let c_rect = Rect(
+        layout.footer_rect.0,
+        layout.footer_rect.1,
+        bw,
+        layout.footer_rect.3,
+    );
+    let ok_rect = Rect(
+        layout.footer_rect.0 + bw + 12,
+        layout.footer_rect.1,
+        bw,
+        layout.footer_rect.3,
+    );
+    draw_button(
+        canvas,
+        a11y,
+        c_rect,
+        &ButtonSpec {
+            id: ids::DIALOG_CANCEL,
+            label: &messages.get("files-dialog-cancel"),
+            variant: ButtonVariant::Glass,
+            size: ControlSize::Large,
+            icon: None,
+            state: ControlState {
+                hovered: pointer.is_some_and(|(px, py)| c_rect.contains(px, py)),
+                ..Default::default()
+            },
+            spinner_tick: 0,
+        },
+        theme,
+        appearance,
+    );
+    let can_open = !apps.is_empty();
+    draw_button(
+        canvas,
+        a11y,
+        ok_rect,
+        &ButtonSpec {
+            id: ids::DIALOG_CONFIRM,
+            label: &messages.get("files-action-open"),
+            variant: ButtonVariant::Primary,
+            size: ControlSize::Large,
+            icon: None,
+            state: ControlState {
+                hovered: can_open && pointer.is_some_and(|(px, py)| ok_rect.contains(px, py)),
+                disabled: !can_open,
+                focused: can_open,
+                ..Default::default()
+            },
+            spinner_tick: 0,
+        },
+        theme,
+        appearance,
+    );
+    (
+        layout.close_rect,
+        c_rect,
+        can_open.then_some(ok_rect),
+        rows,
+        check_r,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3974,9 +4709,12 @@ mod tests {
             actions(&app),
             [
                 ACT_OPEN,
+                ACT_QUICK_LOOK,
                 ACT_FOLDER_TERMINAL,
                 ACT_COPY,
                 ACT_RENAME,
+                ACT_COMPRESS_TAR_GZ,
+                ACT_COMPRESS_ZIP,
                 ACT_TRASH
             ]
         );
@@ -3986,7 +4724,19 @@ mod tests {
 
         let Rect(x, y, _, _) = hits.entry_rects[1].1;
         app.handle_pointer(Pointer::SecondaryPress, x + 2, y + 2);
-        assert_eq!(actions(&app), [ACT_OPEN, ACT_COPY, ACT_RENAME, ACT_TRASH]);
+        assert_eq!(
+            actions(&app),
+            [
+                ACT_OPEN,
+                ACT_OPEN_WITH,
+                ACT_QUICK_LOOK,
+                ACT_COPY,
+                ACT_RENAME,
+                ACT_COMPRESS_TAR_GZ,
+                ACT_COMPRESS_ZIP,
+                ACT_TRASH
+            ]
+        );
         assert!(app.menu.items.iter().all(|item| item.shortcut.is_none()));
         app.handle_key(key(Keysym::Escape), Modifiers::default());
 
@@ -3996,7 +4746,10 @@ mod tests {
         };
         app.handle_key(key(Keysym::Up), shift);
         app.handle_key(key(Keysym::F10), shift);
-        assert_eq!(actions(&app), [ACT_COPY, ACT_TRASH]);
+        assert_eq!(
+            actions(&app),
+            [ACT_COPY, ACT_COMPRESS_TAR_GZ, ACT_COMPRESS_ZIP, ACT_TRASH]
+        );
         assert_eq!(app.selected, BTreeSet::from([0, 1]));
         app.handle_key(key(Keysym::Escape), Modifiers::default());
         app.handle_key(key(Keysym::Down), shift);
@@ -4243,8 +4996,12 @@ mod tests {
                 ACT_RUN,
                 ACT_RUN_TERMINAL,
                 ACT_TOGGLE_EXEC,
+                ACT_OPEN_WITH,
+                ACT_QUICK_LOOK,
                 ACT_COPY,
                 ACT_RENAME,
+                ACT_COMPRESS_TAR_GZ,
+                ACT_COMPRESS_ZIP,
                 ACT_TRASH
             ]
         );
@@ -4263,8 +5020,12 @@ mod tests {
                 ACT_RUN,
                 ACT_RUN_TERMINAL,
                 ACT_TOGGLE_EXEC,
+                ACT_OPEN_WITH,
+                ACT_QUICK_LOOK,
                 ACT_COPY,
                 ACT_RENAME,
+                ACT_COMPRESS_TAR_GZ,
+                ACT_COMPRESS_ZIP,
                 ACT_TRASH
             ]
         );
@@ -4277,6 +5038,78 @@ mod tests {
             .unwrap();
         app.select_entry(idx_plain, false);
         app.open_menu(Rect(100, 100, 1, 1), FilesMenu::Selection);
-        assert_eq!(actions(&app), [ACT_OPEN, ACT_COPY, ACT_RENAME, ACT_TRASH]);
+        assert_eq!(
+            actions(&app),
+            [
+                ACT_OPEN,
+                ACT_OPEN_WITH,
+                ACT_QUICK_LOOK,
+                ACT_COPY,
+                ACT_RENAME,
+                ACT_COMPRESS_TAR_GZ,
+                ACT_COMPRESS_ZIP,
+                ACT_TRASH
+            ]
+        );
+    }
+
+    #[test]
+    fn space_toggles_quick_look_and_zip_menu_offers_extract() {
+        let tmp = tempfile::tempdir().unwrap();
+        let note = tmp.path().join("readme.txt");
+        std::fs::write(&note, "hello world").unwrap();
+        let zip = compress_paths_to_archive(&[note], tmp.path(), ArchiveFormat::Zip).unwrap();
+
+        let (tx, _rx) = channel::channel();
+        let mut app = FilesApp::new(
+            tmp.path().to_path_buf(),
+            Appearance::default(),
+            Messages::new("en"),
+            tx,
+        );
+
+        let zip_idx = app
+            .entries
+            .iter()
+            .position(|e| e.path == zip)
+            .unwrap();
+        app.select_entry(zip_idx, false);
+        app.open_menu(Rect(100, 100, 1, 1), FilesMenu::Selection);
+        assert!(app.menu.items.iter().any(|i| i.id == ACT_EXTRACT_ARCHIVE));
+        assert!(app.menu.items.iter().any(|i| i.id == ACT_COMPRESS_TAR_GZ));
+        app.menu.close();
+
+        let key = |keysym| KeyEvent {
+            raw_code: 0,
+            keysym,
+            utf8: None,
+            time: 0,
+        };
+        let txt_idx = app
+            .entries
+            .iter()
+            .position(|e| e.name == "readme.txt")
+            .unwrap();
+        app.select_entry(txt_idx, false);
+        app.handle_key(key(Keysym::space), Modifiers::default());
+        assert!(matches!(app.modal, Some(Modal::QuickLook { .. })));
+
+        // Populate loaded preview and render both QuickLook and OpenWith modals offscreen.
+        let txt_path = app.entries[txt_idx].path.clone();
+        let ql_data = preview::load_quick_look(&txt_path);
+        app.event(Event::Message(WorkerMsg::QuickLookLoaded {
+            target: txt_path.clone(),
+            data: ql_data,
+        }));
+        let ql_surface = render_offscreen(WIDTH, HEIGHT, 1, |canvas| app.draw(canvas)).unwrap();
+        assert_eq!(ql_surface.width, WIDTH);
+
+        app.handle_key(key(Keysym::space), Modifiers::default());
+        assert!(app.modal.is_none());
+
+        app.open_with_modal();
+        assert!(matches!(app.modal, Some(Modal::OpenWith { .. })));
+        let ow_surface = render_offscreen(WIDTH, HEIGHT, 1, |canvas| app.draw(canvas)).unwrap();
+        assert_eq!(ow_surface.width, WIDTH);
     }
 }

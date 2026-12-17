@@ -721,6 +721,229 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    TarGz,
+    Zip,
+}
+
+const ARCHIVE_SUFFIXES: &[&str] = &[
+    ".tar.gz",
+    ".tar.xz",
+    ".tar.zst",
+    ".tar.bz2",
+    ".tgz",
+    ".txz",
+    ".tzst",
+    ".tbz2",
+    ".tar",
+    ".zip",
+    ".7z",
+    ".rar",
+];
+
+pub fn is_archive_path(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    ARCHIVE_SUFFIXES.iter().any(|ext| lower.ends_with(ext))
+}
+
+pub fn archive_stem(path: &Path) -> String {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return "archive".to_owned();
+    };
+    let lower = name.to_ascii_lowercase();
+    for ext in ARCHIVE_SUFFIXES {
+        if lower.ends_with(ext) && name.len() > ext.len() {
+            return name[..name.len() - ext.len()].to_owned();
+        }
+    }
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("archive")
+        .to_owned()
+}
+
+fn validate_archive_members(archive: &Path) -> Result<(), OpError> {
+    let out = Command::new("bsdtar").arg("-tf").arg(archive).output()?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(OpError::Io(io::Error::other(if msg.is_empty() {
+            "bsdtar failed reading archive".to_owned()
+        } else {
+            msg
+        })));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut has_entry = false;
+    for line in text.lines() {
+        let entry = line.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        has_entry = true;
+        let p = Path::new(entry);
+        if p.is_absolute()
+            || p.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(OpError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe archive path: {entry}"),
+            )));
+        }
+    }
+    if !has_entry {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "archive is empty",
+        )));
+    }
+    Ok(())
+}
+
+pub fn extract_archive_to_dir(archive: &Path, dest_parent: &Path) -> Result<PathBuf, OpError> {
+    validate_archive_members(archive)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".astra-extract-")
+        .tempdir_in(dest_parent)?;
+    let out = Command::new("bsdtar")
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(staging.path())
+        .output()?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        return Err(OpError::Io(io::Error::other(if msg.is_empty() {
+            "bsdtar extraction failed".to_owned()
+        } else {
+            msg
+        })));
+    }
+
+    let mut top: Vec<fs::DirEntry> = Vec::new();
+    for entry in fs::read_dir(staging.path())? {
+        top.push(entry?);
+    }
+    if top.len() == 1 {
+        let only = top.remove(0);
+        let name = only.file_name().to_string_lossy().into_owned();
+        let target = unique_copy_path(dest_parent, &name);
+        fs::rename(only.path(), &target)?;
+        Ok(target)
+    } else {
+        let target = unique_copy_path(dest_parent, &archive_stem(archive));
+        let staging_path = staging.keep();
+        if let Err(err) = fs::rename(&staging_path, &target) {
+            let _ = fs::remove_dir_all(&staging_path);
+            return Err(OpError::Io(err));
+        }
+        Ok(target)
+    }
+}
+
+pub fn compress_paths_to_archive(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    format: ArchiveFormat,
+) -> Result<PathBuf, OpError> {
+    if sources.is_empty() {
+        return Err(OpError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no source paths to compress",
+        )));
+    }
+    let stem = if sources.len() == 1 {
+        let p = &sources[0];
+        if p.is_dir() {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("archive")
+                .to_owned()
+        } else {
+            archive_stem(p)
+        }
+    } else {
+        dest_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("archive")
+            .to_owned()
+    };
+    let ext = match format {
+        ArchiveFormat::TarGz => "tar.gz",
+        ArchiveFormat::Zip => "zip",
+    };
+    let target = unique_copy_path(dest_dir, &format!("{stem}.{ext}"));
+    let tmp_name = format!(
+        ".astra-pack-{}.part",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("archive")
+    );
+    let tmp = dest_dir.join(tmp_name);
+
+    let mut cmd = Command::new("bsdtar");
+    match format {
+        ArchiveFormat::TarGz => {
+            cmd.arg("-czf").arg(&tmp);
+        }
+        ArchiveFormat::Zip => {
+            cmd.arg("--format").arg("zip").arg("-cf").arg(&tmp);
+        }
+    }
+    for src in sources {
+        let parent = src
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/"));
+        let name = src.file_name().ok_or_else(|| {
+            OpError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source path missing filename",
+            ))
+        })?;
+        cmd.arg("-C").arg(parent).arg(name);
+    }
+
+    let out = cmd.output();
+    match out {
+        Ok(output) if output.status.success() => {
+            if let Err(err) = fs::rename(&tmp, &target) {
+                let _ = fs::remove_file(&tmp);
+                return Err(OpError::Io(err));
+            }
+            Ok(target)
+        }
+        Ok(output) => {
+            let _ = fs::remove_file(&tmp);
+            let msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            Err(OpError::Io(io::Error::other(if msg.is_empty() {
+                "bsdtar compression failed".to_owned()
+            } else {
+                msg
+            })))
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            Err(OpError::Io(err))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1111,5 +1334,56 @@ mod tests {
         assert_eq!(args[3], "/bin/sh");
         assert!(args.contains(&bin.as_os_str()));
         assert!(args.contains(&std::ffi::OsStr::new("Press Enter")));
+    }
+
+    #[test]
+    fn compresses_and_extracts_tar_gz_and_zip_safely() {
+        assert!(is_archive_path(Path::new("/tmp/foo.tar.gz")));
+        assert!(is_archive_path(Path::new("/tmp/FOO.ZIP")));
+        assert!(!is_archive_path(Path::new("/tmp/readme.txt")));
+        assert_eq!(archive_stem(Path::new("/tmp/project.tar.gz")), "project");
+        assert_eq!(archive_stem(Path::new("/tmp/photos.zip")), "photos");
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("bundle");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("hello.txt"), "Привіт AstraOS\n").unwrap();
+        let second = tmp.path().join("notes.md");
+        fs::write(&second, "# Release notes\n").unwrap();
+
+        // Single directory -> .tar.gz -> extract -> collision-safe rename on second extract
+        let tgz = compress_paths_to_archive(
+            std::slice::from_ref(&src_dir),
+            tmp.path(),
+            ArchiveFormat::TarGz,
+        )
+        .expect("tar.gz compression");
+        assert!(tgz.exists());
+        assert_eq!(tgz.file_name().unwrap(), "bundle.tar.gz");
+
+        let extract_dir = tmp.path().join("out");
+        fs::create_dir_all(&extract_dir).unwrap();
+        let first_out = extract_archive_to_dir(&tgz, &extract_dir).expect("extract 1");
+        assert_eq!(first_out.file_name().unwrap(), "bundle");
+        assert_eq!(
+            fs::read_to_string(first_out.join("hello.txt")).unwrap(),
+            "Привіт AstraOS\n"
+        );
+        let second_out = extract_archive_to_dir(&tgz, &extract_dir).expect("extract 2");
+        assert_ne!(second_out, first_out);
+        assert!(second_out.join("hello.txt").exists());
+
+        // Multi-file -> .zip -> extract into stem folder
+        let zip = compress_paths_to_archive(&[src_dir, second], tmp.path(), ArchiveFormat::Zip)
+            .expect("zip compression");
+        assert!(zip.exists());
+        assert!(zip.file_name().unwrap().to_string_lossy().ends_with(".zip"));
+
+        let zip_out = extract_archive_to_dir(&zip, &extract_dir).expect("zip extract");
+        assert!(zip_out.join("bundle/hello.txt").exists());
+        assert_eq!(
+            fs::read_to_string(zip_out.join("notes.md")).unwrap(),
+            "# Release notes\n"
+        );
     }
 }

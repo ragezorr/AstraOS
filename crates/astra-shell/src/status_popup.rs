@@ -16,10 +16,11 @@ use crate::{
     sys::{
         AudioSink, AudioSummary, BluetoothDevice, BluetoothSummary, KeyboardLayoutOption,
         NetworkSummary, WifiError, WifiNetwork, connect_bluetooth_device, connect_wifi_network,
-        disconnect_bluetooth_device, probe_audio, probe_audio_sinks, probe_bluetooth_devices,
-        probe_keyboard_layouts, probe_low_power, probe_network, probe_wifi_networks,
-        select_keyboard_layout, send_ctl, set_audio_volume, set_bluetooth_enabled,
-        set_default_audio_sink, set_low_power, set_wifi_enabled, spawn_app, toggle_audio_mute,
+        disconnect_bluetooth_device, probe_audio, probe_audio_sinks, probe_audio_sources,
+        probe_bluetooth_devices, probe_keyboard_layouts, probe_low_power, probe_mic_audio,
+        probe_network, probe_wifi_networks, select_keyboard_layout, send_ctl, set_audio_volume,
+        set_bluetooth_enabled, set_default_audio_sink, set_low_power, set_mic_mute,
+        set_wifi_enabled, spawn_app, toggle_audio_mute,
     },
 };
 
@@ -31,8 +32,8 @@ enum PopupMessage {
     WifiToggled(bool, NetworkSummary, Vec<WifiNetwork>),
     InitialBluetooth(BluetoothSummary, Vec<BluetoothDevice>),
     BluetoothUpdated(bool, BluetoothSummary, Vec<BluetoothDevice>),
-    InitialSound(AudioSummary, Vec<AudioSink>),
-    SoundUpdated(bool, AudioSummary, Option<Vec<AudioSink>>),
+    InitialSound(AudioSummary, Vec<AudioSink>, AudioSummary, Vec<AudioSink>),
+    SoundUpdated(bool, AudioSummary, Option<Vec<AudioSink>>, Option<AudioSummary>, Option<Vec<AudioSink>>),
     InitialLowPower(Option<bool>),
     LowPowerUpdated(bool, Option<bool>),
     Battery(Option<Battery>),
@@ -44,6 +45,7 @@ const POPOVER_WIDTH: i32 = 296;
 const WIFI_ROW_HEIGHT: i32 = 34;
 const WIFI_VISIBLE_ROWS: usize = 4;
 const MAX_AUDIO_SINKS: usize = 4;
+const MAX_AUDIO_SOURCES: usize = 3;
 const MAX_BLUETOOTH_ROWS: usize = 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,6 +97,8 @@ enum Control {
     MuteToggle,
     VolumeSlider,
     AudioSink(usize),
+    MicMuteToggle,
+    AudioSource(usize),
     KeyboardLayout(usize),
     Settings,
 }
@@ -109,10 +113,12 @@ impl Control {
             Self::VolumeSlider => 6,
             Self::Settings => 7,
             Self::BluetoothSwitch => 8,
+            Self::MicMuteToggle => 9,
             Self::WifiNetwork(i) => (1 << 32) | i as u64,
             Self::OtherWifiNetwork(i) => (2 << 32) | i as u64,
             Self::BluetoothDevice(i) => 200 + i as u64,
             Self::AudioSink(i) => 300 + i as u64,
+            Self::AudioSource(i) => 350 + i as u64,
             Self::KeyboardLayout(i) => 400 + i as u64,
         })
     }
@@ -143,6 +149,8 @@ struct StatusPopup {
     audio: AudioSummary,
     volume_preview: Option<u8>,
     sinks: Vec<AudioSink>,
+    mic: AudioSummary,
+    sources: Vec<AudioSink>,
     layouts: Vec<KeyboardLayoutOption>,
     error: bool,
     controls: Controls<Control>,
@@ -168,6 +176,8 @@ impl StatusPopup {
         let mut low_power = None;
         let mut audio = AudioSummary::default();
         let mut sinks = Vec::new();
+        let mut mic = AudioSummary::default();
+        let mut sources = Vec::new();
         let mut layouts = Vec::new();
 
         if live {
@@ -199,6 +209,8 @@ impl StatusPopup {
                 StatusKind::Sound => {
                     audio = probe_audio();
                     sinks = probe_audio_sinks();
+                    mic = probe_mic_audio();
+                    sources = probe_audio_sources();
                 }
                 StatusKind::Input => {
                     layouts = probe_keyboard_layouts();
@@ -232,6 +244,8 @@ impl StatusPopup {
             audio,
             volume_preview: None,
             sinks,
+            mic,
+            sources,
             layouts,
             error: false,
             controls: Controls::default(),
@@ -339,7 +353,13 @@ impl StatusPopup {
         if let Some(tx) = self.tx.clone() {
             std::thread::spawn(move || {
                 let ok = set_audio_volume(value);
-                let _ = tx.send(PopupMessage::SoundUpdated(ok, probe_audio(), None));
+                let _ = tx.send(PopupMessage::SoundUpdated(
+                    ok,
+                    probe_audio(),
+                    None,
+                    None,
+                    None,
+                ));
             });
             true
         } else {
@@ -495,7 +515,13 @@ impl StatusPopup {
                 if let Some(tx) = self.tx.clone() {
                     std::thread::spawn(move || {
                         let ok = toggle_audio_mute();
-                        let _ = tx.send(PopupMessage::SoundUpdated(ok, probe_audio(), None));
+                        let _ = tx.send(PopupMessage::SoundUpdated(
+                            ok,
+                            probe_audio(),
+                            None,
+                            None,
+                            None,
+                        ));
                     });
                 } else {
                     self.error = !toggle_audio_mute();
@@ -511,12 +537,61 @@ impl StatusPopup {
                             let ok = set_default_audio_sink(id);
                             let sinks = probe_audio_sinks();
                             let audio = probe_audio();
-                            let _ = tx.send(PopupMessage::SoundUpdated(ok, audio, Some(sinks)));
+                            let _ = tx.send(PopupMessage::SoundUpdated(
+                                ok,
+                                audio,
+                                Some(sinks),
+                                None,
+                                None,
+                            ));
                         });
                     } else {
                         self.error = !set_default_audio_sink(id);
                         self.sinks = probe_audio_sinks();
                         self.audio = probe_audio();
+                    }
+                }
+                Action::Redraw
+            }
+            Control::MicMuteToggle => {
+                let next_mute = !self.mic.muted;
+                self.mic.muted = next_mute;
+                if let Some(tx) = self.tx.clone() {
+                    std::thread::spawn(move || {
+                        let ok = set_mic_mute(next_mute);
+                        let _ = tx.send(PopupMessage::SoundUpdated(
+                            ok,
+                            probe_audio(),
+                            None,
+                            Some(probe_mic_audio()),
+                            None,
+                        ));
+                    });
+                } else {
+                    self.error = !set_mic_mute(next_mute);
+                    self.mic = probe_mic_audio();
+                }
+                Action::Redraw
+            }
+            Control::AudioSource(idx) => {
+                if let Some(id) = self.sources.get(idx).map(|s| s.id) {
+                    if let Some(tx) = self.tx.clone() {
+                        std::thread::spawn(move || {
+                            let ok = set_default_audio_sink(id);
+                            let sources = probe_audio_sources();
+                            let mic = probe_mic_audio();
+                            let _ = tx.send(PopupMessage::SoundUpdated(
+                                ok,
+                                probe_audio(),
+                                None,
+                                Some(mic),
+                                Some(sources),
+                            ));
+                        });
+                    } else {
+                        self.error = !set_default_audio_sink(id);
+                        self.sources = probe_audio_sources();
+                        self.mic = probe_mic_audio();
                     }
                 }
                 Action::Redraw
@@ -534,7 +609,7 @@ impl StatusPopup {
                     StatusKind::Bluetooth => Some("bluetooth"),
                     StatusKind::Battery => Some("power"),
                     StatusKind::Sound => Some("sound"),
-                    StatusKind::Input => Some("language"),
+                    StatusKind::Input => Some("input"),
                 };
                 if let Some(sec) = section {
                     spawn_app("astra-settings", &["--section", sec]);
@@ -583,7 +658,12 @@ impl StatusPopup {
             }
             StatusKind::Sound => {
                 let sink_rows = self.sinks.len().clamp(1, MAX_AUDIO_SINKS) as i32;
-                30 + div_h + sec_h + sink_rows * row_h + div_h + footer_h + err_h
+                let mut h = 30 + div_h + sec_h + sink_rows * row_h + div_h + footer_h + err_h;
+                if !self.sources.is_empty() || self.mic.available {
+                    let source_rows = self.sources.len().clamp(1, MAX_AUDIO_SOURCES) as i32;
+                    h += sec_h + row_h + source_rows * row_h + div_h;
+                }
+                h
             }
             StatusKind::Input => self.layouts.len().max(1) as i32 * row_h + div_h + footer_h,
         };
@@ -1227,6 +1307,103 @@ impl StatusPopup {
         draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
         y += 11;
 
+        if !self.sources.is_empty() || self.mic.available {
+            draw_popover_section(
+                canvas,
+                Rect(inner.0, y, inner.2, 20),
+                &self.messages.get("shell-sound-input"),
+                theme,
+            );
+            y += 20;
+
+            let mic_row = Rect(inner.0, y, inner.2, 34);
+            let mic_label = if self.mic.muted {
+                self.messages.get("shell-sound-mic-muted")
+            } else {
+                let pct_s = self.mic.volume_pct.to_string();
+                self.messages
+                    .get_with_args("shell-sound-mic-active", &[("pct", &pct_s)])
+            };
+            draw_popover_row(
+                canvas,
+                a11y,
+                mic_row,
+                &PopoverRowSpec {
+                    id: Control::MicMuteToggle.id(),
+                    label: &mic_label,
+                    icon: Some(if self.mic.muted {
+                        UiIcon::VolumeMute
+                    } else {
+                        UiIcon::Volume
+                    }),
+                    badge_text: None,
+                    badge_active: !self.mic.muted && self.mic.available,
+                    badge_warning: self.mic.muted,
+                    trailing_icon: None,
+                    trailing_text: None,
+                    muted: self.mic.muted,
+                    state: self.controls.state(
+                        Control::MicMuteToggle,
+                        Control::MicMuteToggle.id(),
+                        mic_row,
+                        self.mic.available,
+                    ),
+                },
+                theme,
+            );
+            y += 34;
+
+            if self.sources.is_empty() {
+                let row = Rect(inner.0, y, inner.2, 34);
+                draw_popover_row(
+                    canvas,
+                    a11y,
+                    row,
+                    &PopoverRowSpec {
+                        id: WidgetId(398),
+                        label: &self.messages.get("shell-sound-no-input"),
+                        icon: Some(UiIcon::VolumeMute),
+                        badge_text: None,
+                        badge_active: false,
+                        badge_warning: false,
+                        trailing_icon: None,
+                        trailing_text: None,
+                        muted: true,
+                        state: ControlStateDisabled(),
+                    },
+                    theme,
+                );
+                y += 34;
+            } else {
+                for (i, source) in self.sources.iter().take(MAX_AUDIO_SOURCES).enumerate() {
+                    let row = Rect(inner.0, y, inner.2, 34);
+                    let ctrl = Control::AudioSource(i);
+                    draw_popover_row(
+                        canvas,
+                        a11y,
+                        row,
+                        &PopoverRowSpec {
+                            id: ctrl.id(),
+                            label: &source.name,
+                            icon: Some(UiIcon::VolumeMid),
+                            badge_text: None,
+                            badge_active: source.active,
+                            badge_warning: false,
+                            trailing_icon: source.active.then_some(UiIcon::Check),
+                            trailing_text: None,
+                            muted: false,
+                            state: self.controls.state(ctrl, ctrl.id(), row, true),
+                        },
+                        theme,
+                    );
+                    y += 34;
+                }
+            }
+
+            draw_popover_divider(canvas, inner.0, y + 5, inner.2, theme);
+            y += 11;
+        }
+
         let footer = Rect(inner.0, y, inner.2, 32);
         draw_popover_row(
             canvas,
@@ -1387,14 +1564,16 @@ impl App for StatusPopup {
                 self.bt = summary;
                 self.bt_devices = devices;
             }
-            Event::Message(PopupMessage::InitialSound(audio, sinks)) => {
+            Event::Message(PopupMessage::InitialSound(audio, sinks, mic, sources)) => {
                 let mut cache = ShellCache::load();
                 cache.audio = audio.clone();
                 cache.save();
                 self.audio = audio;
                 self.sinks = sinks;
+                self.mic = mic;
+                self.sources = sources;
             }
-            Event::Message(PopupMessage::SoundUpdated(ok, audio, sinks)) => {
+            Event::Message(PopupMessage::SoundUpdated(ok, audio, sinks, mic, sources)) => {
                 self.error = !ok;
                 let mut cache = ShellCache::load();
                 cache.audio = audio.clone();
@@ -1402,6 +1581,12 @@ impl App for StatusPopup {
                 self.audio = audio;
                 if let Some(sinks) = sinks {
                     self.sinks = sinks;
+                }
+                if let Some(mic) = mic {
+                    self.mic = mic;
+                }
+                if let Some(sources) = sources {
+                    self.sources = sources;
                 }
             }
             Event::Message(PopupMessage::InitialLowPower(low_power)) => {
@@ -1672,6 +1857,23 @@ pub fn run_status_popup(
                         active: false,
                     },
                 ];
+                app.mic = AudioSummary {
+                    available: true,
+                    volume_pct: 85,
+                    muted: false,
+                };
+                app.sources = vec![
+                    AudioSink {
+                        id: 60,
+                        name: "Built-in Microphone".into(),
+                        active: true,
+                    },
+                    AudioSink {
+                        id: 61,
+                        name: "USB Headset Mic".into(),
+                        active: false,
+                    },
+                ];
             }
             _ => {}
         }
@@ -1712,12 +1914,19 @@ pub fn run_status_popup(
             StatusKind::Sound => {
                 let tx = tx.clone();
                 std::thread::spawn(move || {
-                    let (audio, sinks) = std::thread::scope(|s| {
+                    let (audio, sinks, mic, sources) = std::thread::scope(|s| {
                         let a = s.spawn(probe_audio);
                         let k = s.spawn(probe_audio_sinks);
-                        (a.join().unwrap_or_default(), k.join().unwrap_or_default())
+                        let m = s.spawn(probe_mic_audio);
+                        let r = s.spawn(probe_audio_sources);
+                        (
+                            a.join().unwrap_or_default(),
+                            k.join().unwrap_or_default(),
+                            m.join().unwrap_or_default(),
+                            r.join().unwrap_or_default(),
+                        )
                     });
-                    let _ = tx.send(PopupMessage::InitialSound(audio, sinks));
+                    let _ = tx.send(PopupMessage::InitialSound(audio, sinks, mic, sources));
                 });
             }
             StatusKind::Battery => {
@@ -1906,6 +2115,16 @@ mod tests {
                 popup.sinks = vec![AudioSink {
                     id: 1,
                     name: "Speakers".into(),
+                    active: true,
+                }];
+                popup.mic = AudioSummary {
+                    available: true,
+                    volume_pct: 80,
+                    muted: false,
+                };
+                popup.sources = vec![AudioSink {
+                    id: 2,
+                    name: "Microphone".into(),
                     active: true,
                 }];
                 render_offscreen(1280, 800, 1, |canvas| popup.draw(canvas)).unwrap();

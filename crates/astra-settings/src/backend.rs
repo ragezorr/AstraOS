@@ -9,8 +9,9 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionLocaleConfig {
-    pub lang: String,       // e.g. "en_US.UTF-8", "uk_UA.UTF-8", "ru_RU.UTF-8"
-    pub xkb_layout: String, // e.g. "us", "us,ua", "us,ru"
+    pub lang: String,        // e.g. "en_US.UTF-8", "uk_UA.UTF-8", "ru_RU.UTF-8"
+    pub xkb_layout: String,  // e.g. "us", "us,ua", "us,ru"
+    pub xkb_options: String, // e.g. "grp:alt_shift_toggle"
 }
 
 impl Default for SessionLocaleConfig {
@@ -18,6 +19,7 @@ impl Default for SessionLocaleConfig {
         Self {
             lang: "en_US.UTF-8".to_owned(),
             xkb_layout: "us".to_owned(),
+            xkb_options: "grp:alt_shift_toggle".to_owned(),
         }
     }
 }
@@ -71,11 +73,24 @@ pub struct NetworkState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioDevice {
+    pub id: u32,
+    pub name: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioState {
     pub available: bool,
     pub volume_pct: u8,
     pub muted: bool,
     pub sink_name: String,
+    pub sinks: Vec<AudioDevice>,
+    pub mic_available: bool,
+    pub mic_volume_pct: u8,
+    pub mic_muted: bool,
+    pub source_name: String,
+    pub sources: Vec<AudioDevice>,
 }
 
 impl Default for AudioState {
@@ -85,6 +100,12 @@ impl Default for AudioState {
             volume_pct: 65,
             muted: false,
             sink_name: "Built-in Audio".to_owned(),
+            sinks: Vec::new(),
+            mic_available: false,
+            mic_volume_pct: 80,
+            mic_muted: false,
+            source_name: "Built-in Microphone".to_owned(),
+            sources: Vec::new(),
         }
     }
 }
@@ -107,6 +128,10 @@ pub fn load_session_locale_from(path: &Path) -> SessionLocaleConfig {
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "us".to_owned()),
+        xkb_options: std::env::var("XKB_DEFAULT_OPTIONS")
+            .ok()
+            .map(|s| astra_ui::sanitize_xkb_toggle(&s).to_owned())
+            .unwrap_or_else(|| "grp:alt_shift_toggle".to_owned()),
     };
     if let Ok(text) = fs::read_to_string(path) {
         for line in text.lines() {
@@ -115,6 +140,8 @@ pub fn load_session_locale_from(path: &Path) -> SessionLocaleConfig {
                 cfg.lang = v.trim_matches('"').to_owned();
             } else if let Some(v) = t.strip_prefix("XKB_DEFAULT_LAYOUT=") {
                 cfg.xkb_layout = v.trim_matches('"').to_owned();
+            } else if let Some(v) = t.strip_prefix("XKB_DEFAULT_OPTIONS=") {
+                cfg.xkb_options = astra_ui::sanitize_xkb_toggle(v.trim_matches('"')).to_owned();
             }
         }
     }
@@ -126,7 +153,7 @@ pub fn save_session_locale_to(path: &Path, cfg: &SessionLocaleConfig) -> std::io
         fs::create_dir_all(parent)?;
     }
     let options = if cfg.xkb_layout.contains(',') {
-        "grp:alt_shift_toggle"
+        astra_ui::sanitize_xkb_toggle(&cfg.xkb_options)
     } else {
         ""
     };
@@ -326,6 +353,73 @@ pub fn parse_wpctl_sink_name(raw: &str) -> Option<String> {
     None
 }
 
+pub fn parse_wpctl_audio_devices(raw: &str) -> (Vec<AudioDevice>, Vec<AudioDevice>) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        None,
+        Sinks,
+        Sources,
+        Other,
+    }
+    let mut in_audio = false;
+    let mut section = Section::None;
+    let mut sinks = Vec::new();
+    let mut sources = Vec::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed == "Audio" {
+            in_audio = true;
+            section = Section::None;
+            continue;
+        }
+        if !in_audio {
+            continue;
+        }
+        if trimmed == "Video" || trimmed == "Settings" {
+            break;
+        }
+        let clean = trimmed.trim_start_matches(['│', '├', '└', '─', ' ']).trim();
+        if clean == "Sinks:" {
+            section = Section::Sinks;
+            continue;
+        }
+        if clean == "Sources:" {
+            section = Section::Sources;
+            continue;
+        }
+        if clean.ends_with(':') {
+            section = Section::Other;
+            continue;
+        }
+        if clean.is_empty() || !matches!(section, Section::Sinks | Section::Sources) {
+            continue;
+        }
+        let (active, rest) = if let Some(after) = clean.strip_prefix('*') {
+            (true, after.trim())
+        } else {
+            (false, clean)
+        };
+        let Some((id_str, tail)) = rest.split_once('.') else {
+            continue;
+        };
+        let Ok(id) = id_str.trim().parse::<u32>() else {
+            continue;
+        };
+        let name = tail.split("[vol:").next().unwrap_or(tail).trim().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let dev = AudioDevice { id, name, active };
+        match section {
+            Section::Sinks => sinks.push(dev),
+            Section::Sources => sources.push(dev),
+            Section::None | Section::Other => {}
+        }
+    }
+    (sinks, sources)
+}
+
 pub fn probe_audio() -> AudioState {
     let Ok(out) = Command::new("wpctl")
         .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
@@ -340,18 +434,74 @@ pub fn probe_audio() -> AudioState {
     let Some((volume_pct, muted)) = parse_wpctl_volume(&text) else {
         return AudioState::default();
     };
-    let sink_name = Command::new("wpctl")
-        .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
+    let (sinks, sources) = Command::new("wpctl")
+        .arg("status")
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .and_then(|o| parse_wpctl_sink_name(&String::from_utf8_lossy(&o.stdout)))
+        .map(|o| parse_wpctl_audio_devices(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+
+    let sink_name = sinks
+        .iter()
+        .find(|s| s.active)
+        .map(|s| s.name.clone())
+        .or_else(|| {
+            Command::new("wpctl")
+                .args(["inspect", "@DEFAULT_AUDIO_SINK@"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_wpctl_sink_name(&String::from_utf8_lossy(&o.stdout)))
+        })
         .unwrap_or_else(|| "Default Audio Output".to_owned());
+
+    let (mic_available, mic_volume_pct, mic_muted) = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_wpctl_volume(&String::from_utf8_lossy(&o.stdout)))
+        .map_or((false, 80, false), |(vol, m)| (true, vol, m));
+
+    let source_name = sources
+        .iter()
+        .find(|s| s.active)
+        .map(|s| s.name.clone())
+        .or_else(|| {
+            Command::new("wpctl")
+                .args(["inspect", "@DEFAULT_AUDIO_SOURCE@"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| parse_wpctl_sink_name(&String::from_utf8_lossy(&o.stdout)))
+        })
+        .unwrap_or_else(|| "Default Audio Input".to_owned());
+
     AudioState {
         available: true,
         volume_pct,
         muted,
         sink_name,
+        sinks,
+        mic_available,
+        mic_volume_pct,
+        mic_muted,
+        source_name,
+        sources,
+    }
+}
+
+pub fn set_default_audio_device(id: u32) -> Result<(), String> {
+    let out = Command::new("wpctl")
+        .args(["set-default", &id.to_string()])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        send_ctl("panel-refresh");
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
     }
 }
 
@@ -386,6 +536,37 @@ pub fn set_audio_mute(mute: bool) -> Result<(), String> {
     }
 }
 
+pub fn set_mic_volume(pct: u8) -> Result<(), String> {
+    let frac = format!("{:.2}", f32::from(pct.min(100)) / 100.0);
+    let out = Command::new("wpctl")
+        .args(["set-volume", "@DEFAULT_AUDIO_SOURCE@", &frac])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        send_ctl("panel-refresh");
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
+pub fn set_mic_mute(mute: bool) -> Result<(), String> {
+    let out = Command::new("wpctl")
+        .args([
+            "set-mute",
+            "@DEFAULT_AUDIO_SOURCE@",
+            if mute { "1" } else { "0" },
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        send_ctl("panel-refresh");
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -397,12 +578,13 @@ mod tests {
         let cfg = SessionLocaleConfig {
             lang: "uk_UA.UTF-8".to_owned(),
             xkb_layout: "us,ua".to_owned(),
+            xkb_options: "grp:win_space_toggle".to_owned(),
         };
         save_session_locale_to(&path, &cfg).unwrap();
         let loaded = load_session_locale_from(&path);
         assert_eq!(loaded, cfg);
         let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("grp:alt_shift_toggle"));
+        assert!(text.contains("grp:win_space_toggle"));
     }
 
     #[test]
@@ -433,5 +615,28 @@ mod tests {
             parse_wpctl_sink_name("  * node.description = \"Virtio Sound\"\n"),
             Some("Virtio Sound".to_owned())
         );
+
+        let status = "\
+Audio
+ ├─ Devices:
+ │      40. Built-in Audio
+ ├─ Sinks:
+ │  *   45. Built-in Speakers                   [vol: 0.65]
+ │      52. WH-1000XM5 Bluetooth                [vol: 0.80]
+ ├─ Sources:
+ │  *   46. Built-in Microphone                 [vol: 0.85]
+ │      53. USB Headset Mic                     [vol: 1.00]
+Video
+ └─ Devices:
+";
+        let (sinks, sources) = parse_wpctl_audio_devices(status);
+        assert_eq!(sinks.len(), 2);
+        assert!(sinks[0].active);
+        assert_eq!(sinks[1].id, 52);
+        assert_eq!(sinks[1].name, "WH-1000XM5 Bluetooth");
+        assert_eq!(sources.len(), 2);
+        assert!(sources[0].active);
+        assert_eq!(sources[1].id, 53);
+        assert_eq!(sources[1].name, "USB Headset Mic");
     }
 }

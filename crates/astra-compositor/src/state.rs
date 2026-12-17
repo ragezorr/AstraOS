@@ -141,6 +141,7 @@ pub struct Astra {
     pub open_lock: bool,
     pub pending_spawns: Vec<(String, Vec<String>)>,
     pub(crate) keyboards: Vec<LibinputDevice>,
+    pub(crate) pointer_devices: Vec<LibinputDevice>,
     hardware_keys: Option<mpsc::SyncSender<Command>>,
     pub greeter_mode: bool,
 
@@ -149,6 +150,7 @@ pub struct Astra {
     pub lock_surfaces: Vec<(Output, LockSurface)>,
     pub output_modes: Vec<OutputMode>,
     pub current_xkb: String,
+    pub input_config: astra_ui::InputConfig,
     pub power_config: astra_ui::PowerConfig,
     pub last_activity: std::time::Instant,
     pub display_blanked: bool,
@@ -225,7 +227,8 @@ impl Astra {
         let xwayland_shell_state = XWaylandShellState::new::<Self>(&dh);
 
         let mut seat: Seat<Self> = seat_state.new_wl_seat(&dh, "seat0");
-        let (xkb_layout, xkb_options) = resolve_xkb_config();
+        let input_config = astra_ui::InputConfig::current();
+        let (xkb_layout, xkb_options) = resolve_xkb_config(&input_config);
         seat.add_keyboard(
             XkbConfig {
                 layout: &xkb_layout,
@@ -285,12 +288,14 @@ impl Astra {
             open_lock: false,
             pending_spawns: Vec::new(),
             keyboards: Vec::new(),
+            pointer_devices: Vec::new(),
             hardware_keys: None,
             greeter_mode,
             lock_active: false,
             lock_surfaces: Vec::new(),
             output_modes: Vec::new(),
             current_xkb: xkb_layout,
+            input_config,
             power_config: astra_ui::PowerConfig::current(),
             last_activity: start_time,
             display_blanked: false,
@@ -376,7 +381,7 @@ impl Astra {
             return Err("empty keyboard layout".to_owned());
         }
         let options = if clean.contains(',') {
-            Some("grp:alt_shift_toggle".to_owned())
+            Some(astra_ui::sanitize_xkb_toggle(&self.input_config.xkb_toggle).to_owned())
         } else {
             None
         };
@@ -398,6 +403,18 @@ impl Astra {
         self.notify_panel_refresh();
         self.needs_redraw = true;
         Ok(())
+    }
+
+    pub fn reload_input_config(&mut self) {
+        self.input_config = astra_ui::InputConfig::current();
+        for device in &mut self.pointer_devices {
+            crate::drm::apply_input_config_to_device(device, &self.input_config);
+        }
+        if self.current_xkb.contains(',') {
+            let layout = self.current_xkb.clone();
+            let _ = self.set_xkb_layout(&layout);
+        }
+        self.needs_redraw = true;
     }
 
     pub fn set_xkb_active(&mut self, target: &str) -> Result<(), String> {
@@ -1699,6 +1716,18 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
             if !state.greeter_mode && !state.lock_active {
                 state.open_notification_banner = true;
             }
+        } else if trimmed == "reload-input" {
+            state.reload_input_config();
+        } else if trimmed == "get-input-config" {
+            let _ = writeln!(
+                stream,
+                "tap={} natural_scroll={} dwt={} pointer_speed={:.2} xkb_toggle={}",
+                state.input_config.tap_to_click,
+                state.input_config.natural_scroll,
+                state.input_config.disable_while_typing,
+                state.input_config.pointer_speed,
+                state.input_config.xkb_toggle,
+            );
         } else if trimmed == "reload-power" {
             state.power_config = astra_ui::PowerConfig::current();
             state.note_activity();
@@ -1748,7 +1777,7 @@ fn handle_control_payload(state: &mut Astra, payload: &[u8], mut stream: UnixStr
     }
 }
 
-pub fn resolve_xkb_config() -> (String, Option<String>) {
+pub fn resolve_xkb_config(input_config: &astra_ui::InputConfig) -> (String, Option<String>) {
     let env_layout = std::env::var("XKB_DEFAULT_LAYOUT")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -1762,7 +1791,7 @@ pub fn resolve_xkb_config() -> (String, Option<String>) {
         .filter(|s| !s.is_empty());
     let options = env_options.or_else(|| {
         if layout.contains(',') {
-            Some("grp:alt_shift_toggle".to_owned())
+            Some(astra_ui::sanitize_xkb_toggle(&input_config.xkb_toggle).to_owned())
         } else {
             None
         }
@@ -2141,5 +2170,65 @@ mod tests {
 
         drop(state);
         let _ = fs::remove_dir_all(&runtime);
+    }
+
+    #[test]
+    fn reload_input_updates_config_and_get_input_config_reports_it() {
+        let _guard = TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("astra-input-ctl-test-{}", std::process::id()));
+        let runtime = root.join("run");
+        let config = root.join("cfg");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::create_dir_all(&config).unwrap();
+        let prev_runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        let prev_config = std::env::var_os("XDG_CONFIG_HOME");
+        // SAFETY: serialized by TEST_ENV_LOCK in unit tests.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+            std::env::set_var("XDG_CONFIG_HOME", &config);
+        }
+
+        let mut event_loop = EventLoop::try_new().unwrap();
+        let display = Display::new().unwrap();
+        let mut state = Astra::new(&mut event_loop, display, None, false).unwrap();
+        state.set_xkb_layout("us,ua").unwrap();
+
+        let cfg = astra_ui::InputConfig {
+            tap_to_click: false,
+            natural_scroll: false,
+            disable_while_typing: false,
+            pointer_speed: 0.45,
+            xkb_toggle: "grp:win_space_toggle".to_owned(),
+        };
+        cfg.save_user().expect("save input.toml");
+
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"reload-input\nget-input-config\n").unwrap();
+        let _ = client.shutdown(std::net::Shutdown::Write);
+        handle_control_stream(&mut state, server);
+
+        let mut reply = String::new();
+        let _ = client.read_to_string(&mut reply);
+        assert_eq!(
+            reply.trim(),
+            "tap=false natural_scroll=false dwt=false pointer_speed=0.45 xkb_toggle=grp:win_space_toggle"
+        );
+        assert_eq!(state.input_config, cfg);
+
+        drop(state);
+        // SAFETY: serialized by TEST_ENV_LOCK.
+        unsafe {
+            if let Some(prev) = prev_runtime {
+                std::env::set_var("XDG_RUNTIME_DIR", prev);
+            } else {
+                std::env::remove_var("XDG_RUNTIME_DIR");
+            }
+            if let Some(prev) = prev_config {
+                std::env::set_var("XDG_CONFIG_HOME", prev);
+            } else {
+                std::env::remove_var("XDG_CONFIG_HOME");
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

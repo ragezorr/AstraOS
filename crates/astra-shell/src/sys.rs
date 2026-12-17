@@ -622,15 +622,15 @@ pub fn parse_wpctl_volume(output: &str) -> Option<(u8, bool)> {
     Some((pct, muted))
 }
 
-pub fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
+fn parse_wpctl_section(output: &str, header: &str) -> Vec<AudioSink> {
     let mut in_audio = false;
-    let mut in_sinks = false;
-    let mut sinks = Vec::new();
+    let mut in_target = false;
+    let mut items = Vec::new();
     for raw in output.lines() {
         let trimmed = raw.trim();
         if trimmed == "Audio" {
             in_audio = true;
-            in_sinks = false;
+            in_target = false;
             continue;
         }
         if !in_audio {
@@ -640,14 +640,14 @@ pub fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
             break;
         }
         let clean = trimmed.trim_start_matches(['│', '├', '└', '─', ' ']).trim();
-        if clean == "Sinks:" {
-            in_sinks = true;
+        if clean == header {
+            in_target = true;
             continue;
         }
-        if in_sinks && clean.ends_with(':') {
+        if in_target && clean.ends_with(':') {
             break;
         }
-        if !in_sinks || clean.is_empty() {
+        if !in_target || clean.is_empty() {
             continue;
         }
         let (active, rest) = if let Some(after) = clean.strip_prefix('*') {
@@ -663,10 +663,18 @@ pub fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
         };
         let name = tail.split("[vol:").next().unwrap_or(tail).trim().to_owned();
         if !name.is_empty() {
-            sinks.push(AudioSink { id, name, active });
+            items.push(AudioSink { id, name, active });
         }
     }
-    sinks
+    items
+}
+
+pub fn parse_wpctl_sinks(output: &str) -> Vec<AudioSink> {
+    parse_wpctl_section(output, "Sinks:")
+}
+
+pub fn parse_wpctl_sources(output: &str) -> Vec<AudioSink> {
+    parse_wpctl_section(output, "Sources:")
 }
 
 pub fn probe_audio_sinks() -> Vec<AudioSink> {
@@ -677,6 +685,53 @@ pub fn probe_audio_sinks() -> Vec<AudioSink> {
         .filter(|o| o.status.success())
         .map(|o| parse_wpctl_sinks(&String::from_utf8_lossy(&o.stdout)))
         .unwrap_or_default()
+}
+
+pub fn probe_audio_sources() -> Vec<AudioSink> {
+    Command::new("wpctl")
+        .arg("status")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| parse_wpctl_sources(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default()
+}
+
+pub fn probe_mic_audio() -> AudioSummary {
+    let Ok(out) = Command::new("wpctl")
+        .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+        .output()
+    else {
+        return AudioSummary::default();
+    };
+    if !out.status.success() {
+        return AudioSummary::default();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    match parse_wpctl_volume(&text) {
+        Some((volume_pct, muted)) => AudioSummary {
+            available: true,
+            volume_pct,
+            muted,
+        },
+        None => AudioSummary::default(),
+    }
+}
+
+pub fn set_mic_mute(mute: bool) -> bool {
+    let ok = Command::new("wpctl")
+        .args([
+            "set-mute",
+            "@DEFAULT_AUDIO_SOURCE@",
+            if mute { "1" } else { "0" },
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok {
+        send_ctl("panel-refresh");
+    }
+    ok
 }
 
 pub fn set_default_audio_sink(id: u32) -> bool {
@@ -1705,6 +1760,12 @@ Video
         assert!(sinks[0].active);
         assert_eq!(sinks[1].id, 58);
         assert!(!sinks[1].active);
+
+        let sources = parse_wpctl_sources(status);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].id, 60);
+        assert_eq!(sources[0].name, "Built-in Microphone");
+        assert!(sources[0].active);
     }
 
     #[test]

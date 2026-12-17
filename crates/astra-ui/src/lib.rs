@@ -4,6 +4,7 @@ mod cursor;
 mod dock;
 #[cfg(feature = "icon-loader")]
 mod icon_loader;
+mod input;
 mod launcher;
 mod power;
 mod screenshot;
@@ -32,6 +33,7 @@ pub use icon_loader::{
     astraos_brand_icon, load_desktop_icon, load_desktop_icon_with_theme_path, load_icon_from_path,
     load_png_image, load_svg_icon_bytes, resolve_icon_path, save_rgba_png,
 };
+pub use input::{InputConfig, XKB_TOGGLE_OPTIONS, sanitize_xkb_toggle};
 pub use launcher::{
     LauncherCategory, LauncherCategoryChip, LauncherDir, LauncherItem, LauncherLayout,
     LauncherMetrics, LauncherSort, LauncherSpec, LauncherView, classify_app_category,
